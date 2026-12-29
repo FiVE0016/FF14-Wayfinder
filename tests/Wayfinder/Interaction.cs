@@ -122,11 +122,24 @@ internal static partial class Program
             answers.Match(["看海", "看山。"], prompt, 1) == -1 &&
             answers.Match(["看海", " "], prompt, 2) == -1,
             "重复标签、近似文本及空行拒绝");
+        Check(answers.Match(display, "", 1, 1) == 1 && answers.Match(display, "", 1, -1) < 0 &&
+            answers.Match(display, "", 1, 2) < 0, "普通菜单要求上一句紧邻本题，不能使用无效行或另一题");
+        Check(AdjacentQuestion(1, 4500, true, true, false, 0, 0), "同一交互的短时选项可继续核验");
+        Check(!AdjacentQuestion(-1, 0, true, true, false, 0, 0) &&
+            !AdjacentQuestion(1, 4501, true, true, false, 0, 0) &&
+            !AdjacentQuestion(1, -1, true, true, false, 0, 0) &&
+            !AdjacentQuestion(1, 0, false, true, false, 0, 0) &&
+            !AdjacentQuestion(1, 0, true, false, false, 0, 0) &&
+            !AdjacentQuestion(1, 0, true, true, true, 0, 0) &&
+            !AdjacentQuestion(1, 0, true, true, false, 1, 0) &&
+            !AdjacentQuestion(1, 0, true, true, false, 0, 1),
+            "对话结束、超时、离开、演员冲突和其他事件均不能凭原文作答");
         const string other = "要说什么？";
         answers.Read(question, other);
         answers.Read(first, "看山");
         answers.Read(last, "看海");
-        Check(answers.Match(display, "", 1) == -1, "无题头时不能区分同一组文字的两个问题");
+        Check(answers.Match(display, "", 1) == -1 && answers.Match(display, "", 1, 1) == -1,
+            "无题头时不能区分同一组文字的两个问题");
         Check(answers.Match(display, other, 1) == 0 && answers.Match(display, prompt, 1) == 1,
             "有题头时仅使用精确对应的分组");
         answers.Read(question, prompt);

@@ -130,8 +130,54 @@ internal static partial class Program
             "没有原文印证时保留多地点保护");
     }
 
+    private static void VillagerMenus(GameData game, Quest quest)
+    {
+        var script = game.Excel.GetSheet<RawRow>(null, $"quest/{(ushort)quest.RowId / 100:000}/{quest.Id}");
+        var speakers = game.Excel.GetSheet<ENpcResident>();
+        var answers = new QuestAnswers();
+        var dialogue = new QuestDialogue();
+        List<(string Key, string Text)> rows = [];
+        // Mirror LoadText exactly. Do not compact empty rows, headers or choices.
+        foreach (var line in script)
+        {
+            var key = line.ReadStringColumn(0).ToString();
+            var text = QuestInteraction.ScriptBody(line.ReadStringColumn(1).AsSpan(), "测试冒险者");
+            answers.Read(key, text);
+            dialogue.Read(key, text);
+            rows.Add((key, text));
+        }
+        for (var n = 6; n <= 10; n++)
+        {
+            var question = rows.FindIndex(row => row.Key.EndsWith($"_Q{n}_000_000", StringComparison.Ordinal));
+            Check(question > 0 && question + 3 < rows.Count &&
+                rows[question + 1].Key.EndsWith($"_A{n}_000_001", StringComparison.Ordinal) &&
+                rows[question + 2].Key.EndsWith($"_A{n}_000_002", StringComparison.Ordinal),
+                $"村民 Q{n} 有两个紧邻的完整答复");
+            var speaker = speakers.GetRow((uint)(1035144 + n - 6)).Singular.ToString();
+            var prompt = rows[question].Text;
+            string[] labels = [rows[question + 1].Text, rows[question + 2].Text];
+            string[] reversed = [labels[1], labels[0]];
+            dialogue.Observed(speaker, rows[question - 1].Text);
+            var anchor = dialogue.NextQuestionRow;
+            Check(anchor == question, $"村民 Q{n} 的上一页能唯一定位问题");
+            Check(answers.Match(labels, "", 0, anchor) == -1 &&
+                answers.Match(labels, "", 1, anchor) == 0 && answers.Match(labels, "", 2, anchor) == 1,
+                $"村民 Q{n} 普通菜单无标题时仍遵守回复偏好");
+            Check(answers.Match(reversed, prompt, 1, anchor) == 1 &&
+                answers.Match(reversed, prompt, 2, anchor) == 0, $"村民 Q{n} 反序菜单按原文映射");
+            var other = rows.FindIndex(row => row.Key.EndsWith($"_Q{(n == 10 ? 6 : n + 1)}_000_000", StringComparison.Ordinal));
+            Check(answers.Match([rows[other + 1].Text, rows[other + 2].Text], "", 1, anchor) == -1 &&
+                answers.Match([labels[0], rows[other + 2].Text], "", 1, anchor) == -1 &&
+                answers.Match([labels[0]], "", 1, anchor) == -1, $"村民 Q{n} 拒绝串题、混拼与不完整选项");
+            dialogue.Break();
+            Check(dialogue.NextQuestionRow == -1 && answers.Match(labels, "", 1, dialogue.NextQuestionRow) == -1,
+                $"村民 Q{n} 已释放的对白不再授权选项");
+        }
+    }
+
     private static void DialogueSheets(GameData game, ExcelSheet<Quest> quests)
     {
+        VillagerMenus(game, quests.GetRow(69572));
         QuestAnswers Load(uint id, params string[] required)
         {
             var quest = quests.GetRow(id);

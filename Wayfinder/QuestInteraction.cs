@@ -40,6 +40,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
     private bool seen, completeSent;
     private readonly HashSet<int> menus = [];
     private QuestAnswers? answers;
+    private int questionRow = -1;
     private QuestDialogue? dialogue;
     private MovieLink? movie;
     private bool resumed;
@@ -63,6 +64,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         candidate = last = null;
         seen = completeSent = false;
         menus.Clear();
+        questionRow = -1;
         answers = null;
         dialogue = null;
         movie = null;
@@ -167,7 +169,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         quest != 0 && quest == eventId && target is not (0 or 0xE0000000 or ulong.MaxValue) &&
         (owner == target || (owner is 0 or 0xE0000000 && scene == target));
 
-    internal enum Proof { None, Native, Handler, Menu, Script, Cinematic, Continuation }
+    internal enum Proof { None, Native, Handler, Menu, Script, Cinematic, Continuation, AdjacentQuestion }
 
     internal static bool DifferentQuest(uint quest, uint id) =>
         (id >> 16) == 1 && (id & 0xffff) != 0 && id != quest;
@@ -354,7 +356,14 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         return bound;
     }
 
-    private Proof Scene(QuestEntry quest, Objective goal, bool menu, AddonTalk* box, out string evidence)
+    // This admits a candidate only. FindChoice must independently match the
+    // entire enabled answer set to exactly this question in the quest sheet.
+    internal static bool AdjacentQuestion(int row, long elapsed, bool occupied, bool close,
+        bool conflict, uint first, uint second) =>
+        row >= 0 && elapsed is >= 0 and <= 4500 && occupied && close && !conflict && first == 0 && second == 0;
+
+    private Proof Scene(QuestEntry quest, Objective goal, bool menu, AddonTalk* box, out string evidence,
+        bool plainQuestion, long now)
     {
         evidence = "原生事件未就绪";
         var fw = EventFramework.Instance();
@@ -392,6 +401,10 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
                 exact = first != npc && MatchesText(quest, first) || second != npc && MatchesText(quest, second);
         }
         var proof = Verify(conflict, bound, menu, targetMatch, box != null, close, occupied, speaker, exact);
+        if (proof == Proof.None && plainQuestion && AdjacentQuestion(questionRow, now - submitted,
+                occupied, close, conflict || OtherActor(a.ObjectId.Id, target) || OtherActor(b.ObjectId.Id, target),
+                a.EventId.Id, b.EventId.Id))
+            return Proof.AdjacentQuestion;
         if (proof == Proof.None && Diagnostics?.Invoke() != false)
             evidence = $"事件 {a.EventId.Id}/{b.EventId.Id}，冲突 {conflict}，对象 {targetMatch}，近距 {close}，事件占用 {occupied}，演员 {speaker}，正文 {exact}";
         return proof;
@@ -410,6 +423,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
     {
         if (!Active) return;
         movie?.Exit();
+        questionRow = -1;
         resumed = true;
         // The last movie line can remain visible as the cutscene flags drop.
         // Preserve its fingerprint and the verified adjacent script line.
@@ -437,8 +451,10 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         if (UnsafeScene(cinematic)) return End("进入剧情、转场或战斗，停止自动交互。", true);
         var trusted = cinematic && trustedCinematic;
         if (!trusted && !Current(quest)) return End("任务阶段已变化，重新核对任务日志。", cinematic);
+        if (cinematic || !InEvent) questionRow = -1;
         if (Blocker() is { } name)
         {
+            questionRow = -1;
             if (!daily.Wait(name, 0, now, DailyEnabled)) return End($"请手动处理当前窗口（{name}）。", true);
             Status = $"等待 Daily Routines 处理 {name}，WAYFINDER 不代点此窗口。";
             return DialogState.Waiting;
@@ -450,6 +466,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         var talk = Find("Talk");
         if (results == null && icon == null && text == null && talk == null && sceneList == null)
         {
+            if (candidate is { Name: "SelectString" }) questionRow = -1;
             candidate = null;
             unverified = 0;
             var afterTalk = resumed || (last is { Name: "Talk" } || observedTalk != null) && verified != Proof.None;
@@ -477,6 +494,8 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
             results != null && (icon != null || text != null || sceneList != null || trusted))
             return End("有多个任务窗口，暂停以避免误选。", true);
         var menu = icon != null || text != null || sceneList != null;
+        var plainQuestion = !cinematic && text != null && talk == null;
+        if (!plainQuestion && (menu || results != null)) questionRow = -1;
         if (cinematic && !trusted && menu) return End("未核实过场选项所属任务，请手动选择。", true);
         var unit = results != null ? results : sceneList != null ? sceneList : icon != null ? icon : text != null ? text : talk;
         if (!unit->IsReady || unit->RootNode == null || unit->UiFlagsHideCount != 0 || unit->Alpha == 0)
@@ -503,9 +522,10 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         // A direct interaction may explain a cutscene flag, but only native
         // quest evidence can authorize its choices. Verify Talk separately.
         var proof = trusted ? Proof.Cinematic :
-            Scene(quest, goal, menu, !menu && results == null ? (AddonTalk*)talk : null, out evidence);
+            Scene(quest, goal, menu, !menu && results == null ? (AddonTalk*)talk : null, out evidence, plainQuestion, now);
         if (proof == Proof.None)
         {
+            questionRow = -1;
             candidate = null;
             if (unverified == 0) unverified = now;
             if (now - unverified < 3500) return DialogState.Waiting;
@@ -515,10 +535,6 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
             return End("无法确认当前对话属于本次任务和对象，已交还操作。", true);
         }
         unverified = 0;
-        if (verified != proof && Diagnostics?.Invoke() != false)
-            log.Information("[WAYFINDER] 任务 {Quest} 阶段 {Seq} 界面 {Window} 归属核验通过 {Proof}。",
-                quest.Id, quest.Sequence, unit->NameString, proof);
-        verified = proof;
         if (pages >= 360 || now - started > 180000) return End("本次交互超过限制，请手动检查。", true);
 
         int choice = -1;
@@ -537,11 +553,16 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         {
             var box = (AddonTalk*)talk;
             fingerprint = PageHash(box);
+            if (last != (title, fingerprint)) questionRow = -1;
             if (fingerprint == 0)
                 return now - submitted > 6500 ? End("未读取到有效对话文本，未尝试盲点。", true) : DialogState.Waiting;
         }
         else fingerprint = 1;
 
+        if (verified != proof && Diagnostics?.Invoke() != false)
+            log.Information("[WAYFINDER] 任务 {Quest} 阶段 {Seq} 界面 {Window} 归属核验通过 {Proof}。",
+                quest.Id, quest.Sequence, unit->NameString, proof);
+        verified = proof;
         var current = (title, fingerprint);
         var yielding = daily.Wait(title, fingerprint, now, DailyEnabled);
         if (candidate != current)
@@ -575,6 +596,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         pages++;
         if (menu)
         {
+            questionRow = -1;
             menus.Add(fingerprint);
             if (sceneList != null)
             {
@@ -607,6 +629,12 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
             if (!Advance(talk, fingerprint)) return End("对话变化或暂不可推进，已交还操作。", true);
             LoadText(quest);
             dialogue?.Observed(first, second);
+            // Never carry this evidence across a new interaction, a changed
+            // speaker, a cinematic, or a page advanced by another plugin.
+            var speaker = goal.Name.Trim();
+            if (!cinematic && goal.Kind == GoalKind.Talk && speaker.Length > 0 &&
+                (first == speaker || second == speaker))
+                questionRow = dialogue?.NextQuestionRow ?? -1;
             movie?.ObserveTalk(now);
             Status = skip ? "正在快速跳过当前任务对白。" : "已请求推进一页对话。";
         }
@@ -657,6 +685,11 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
             disabled |= list->GetItemDisabledState(i);
         }
         fingerprint = hash.ToHashCode();
+        if (proof == Proof.AdjacentQuestion)
+        {
+            if (disabled || text == null || scene != null || icon != null || questionRow < 0) return -1;
+            return answers?.Match(names, question, preference, questionRow) ?? -1;
+        }
         if (scene == null && UniqueChoice(quest.Name, names) is >= 0 and var title)
             return list->GetItemDisabledState(title) ? -1 : title;
         if (!CanReply(disabled, proof)) return -1;
@@ -710,7 +743,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         if (goal.Kind != GoalKind.TurnIn || quest.Sequence != byte.MaxValue || Data == null ||
             Data.GetExcelSheet<QuestRow>().GetRowOrDefault(quest.Id) is not { } row ||
             row.TargetEnd.RowId != goal.DataId || row.Name.ToString() != quest.Name ||
-            !Current(quest) || Scene(quest, goal, false, null, out _) == Proof.None) return false;
+            !Current(quest) || Scene(quest, goal, false, null, out _, false, 0) == Proof.None) return false;
         foreach (var optional in row.OptionalItemReward)
             if (optional.RowId != 0) return false;
         foreach (var quantity in row.OptionalItemCountReward)

@@ -85,18 +85,26 @@ internal sealed class QuestDialogue
         body.Length >= 8 && index.TryGetValue(body, out var i) && i >= 0 &&
         rows[i] is { } line && Matches(line, actor, body) ? i : -1;
 
+    // Both indexes consume every sheet row, even blank rows. Only a unique
+    // long line may identify the question immediately after this page.
+    internal int NextQuestionRow => previous >= 0 && previous + 1 < rows.Count &&
+        rows[previous] is { } line && line.Body.Length >= 8 &&
+        index.TryGetValue(line.Body, out var at) && at == previous ? previous + 1 : -1;
+
     internal void Break() => previous = -1;
 }
 
 // Group by contiguous rows. Q1 may be reused and the A suffix is not an answer index.
 internal sealed class QuestAnswers
 {
-    private readonly List<(string Question, List<string> Labels)> groups = [];
+    private readonly List<(int Row, string Question, List<string> Labels)> groups = [];
+    private int rows;
     private List<string>? current;
 
     internal void Read(string key, string text)
     {
         var parts = key.Split('_');
+        var row = rows++;
         var token = parts.Length >= 6 && key.StartsWith("TEXT_", StringComparison.Ordinal) &&
             int.TryParse(parts[^1], out _) && int.TryParse(parts[^2], out _) ? parts[^3] : "";
         var code = token.Length >= 2 && uint.TryParse(token.AsSpan(1), out _) ? token[0] : '\0';
@@ -109,7 +117,7 @@ internal sealed class QuestAnswers
         if (code == 'Q' && (text is "如何作答？" or "要说什么？" or "要说些什么？" or "怎么回答？" ||
             text.StartsWith("要对", StringComparison.Ordinal) &&
             (text.EndsWith("说什么？", StringComparison.Ordinal) || text.EndsWith("说些什么？", StringComparison.Ordinal))))
-            groups.Add((text, current = []));
+            groups.Add((row, text, current = []));
     }
 
     private static readonly string[] Restricted =
@@ -121,7 +129,7 @@ internal sealed class QuestAnswers
 
     // Map the player's preference back to an actual enabled row. Only a
     // complete, unique group from this quest is evidence for a story reply.
-    internal int Match(string[] values, string question, int preference)
+    internal int Match(string[] values, string question, int preference, int? questionRow = null)
     {
         if (preference is < 0 or > 2 || values.Length is < 1 or > 16 || preference == 0 && values.Length != 1 ||
             values.Any(v => string.IsNullOrWhiteSpace(v) || v.Length > 256 || Restricted.Any(v.Contains)) ||
@@ -132,7 +140,8 @@ internal sealed class QuestAnswers
             var labels = group.Labels;
             if (labels.Count != values.Length || question.Length > 0 && question != group.Question ||
                 !values.All(labels.Contains)) continue;
-            if (found >= 0) return -1;
+            // An identical group elsewhere in this quest is still ambiguous.
+            if (found >= 0 || questionRow.HasValue && questionRow.Value != group.Row) return -1;
             found = Array.IndexOf(values, preference == 2 ? labels[^1] : labels[0]);
         }
         return found;
