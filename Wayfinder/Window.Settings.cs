@@ -62,8 +62,12 @@ public sealed partial class Plugin
         Section("任务对话与剧情");
         Toggle("过场或界面隐藏时自动处理", options.AutoHandleScenes, static (s,v) => s.AutoHandleScenes = v,
             "主动执行时可从正在播放的过场开始。缺少事件编号也按下方选项处理。界面隐藏时接续可见对白，恢复后重新核对进度。");
-        Toggle("关闭窗口后继续执行", options.KeepRunningWhenHidden, static (s,v) => s.KeepRunningWhenHidden = v,
+        Toggle("仅从插件内停止", options.PluginStopOnly, static (s,v) => s.PluginStopOnly = v,
+            "默认关闭。默认只有按 WASD 移动会主动停止任务，打字时除外。开启后移动和关闭窗口也不会停止。点「停止执行」或输入 /wf stop 随时停止。");
+        ImGui.BeginDisabled(options.PluginStopOnly);
+        Toggle("关闭窗口后继续执行", options.KeepRunningWhenHidden || options.PluginStopOnly, static (s,v) => s.KeepRunningWhenHidden = v,
             "开启后点右上角 × 只隐藏 WAYFINDER。输入 /wf 可重新打开，/wf stop 随时停止。关闭本项后点 × 会停止当前行程。");
+        ImGui.EndDisabled();
         Toggle("接取任务后立刻开始做接取的任务", options.StartOnAccept, static (s,v) => s.StartOnAccept = v,
             "默认开启。待命时确认新接到一项普通任务，接取剧情结束后自动选中它并连续执行，沿用当前传送和费用设置。手动接取也生效，输入 /wf stop 可停止。");
         Toggle("完成后自动接取并继续后续任务", options.ContinueChain, static (s,v) => s.ContinueChain = v,

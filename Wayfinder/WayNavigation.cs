@@ -142,13 +142,6 @@ internal sealed partial class WayNavigation : IDisposable
         finally { if (observe && current == null) ForgetProviders(); }
     }
 
-    private static readonly InputId[] Keys =
-    [
-        InputId.MOVE_FORE, InputId.MOVE_BACK, InputId.MOVE_LEFT, InputId.MOVE_RIGHT,
-        InputId.MOVE_STRIFE_L, InputId.MOVE_STRIFE_R, InputId.MOVE_AND_STEER,
-        InputId.AUTORUN_KEY, InputId.AUTORUN_PAD, InputId.ESC, InputId.PAD_CANCEL, InputId.JUMP,
-    ];
-
     internal bool FreeForInteraction(long now)
     {
         if (Running || Stopping || disposed) return false;
@@ -164,36 +157,75 @@ internal sealed partial class WayNavigation : IDisposable
 
     internal static unsafe bool InputAvailable => UIInputData.Instance() != null;
 
-    internal static bool ManualMovement(bool loading = false) => Movement(loading) != 0;
-
-    // Only these overlapping bindings can be consumed by a Talk page.
-    // Escape, autorun and real movement remain explicit interruptions.
-    internal static bool PageBinding(InputId key) => key is InputId.PAD_CANCEL or InputId.JUMP;
-
-    internal static unsafe uint Movement(bool loading = false, bool paging = false)
+    // Only a game-recognized direction bound to a physical W/A/S/D can
+    // stop a journey. Retain the origin of each held key until release.
+    internal struct MovementGate
     {
-        var input = UIInputData.Instance();
-        if (input == null) return loading ? 0 : uint.MaxValue;
-        uint held = 0;
-        for (var i = 0; i < Keys.Length; i++)
+        private uint ignored;
+        internal static uint Bit(SeVirtualKey key) => key switch
         {
-            var key = Keys[i];
-            if (paging && PageBinding(key)) continue;
-            if (!input->IsInputIdDownIgnoreGamepadModifier(key)) continue;
-            if (key is InputId.AUTORUN_KEY or InputId.AUTORUN_PAD or InputId.ESC or InputId.PAD_CANCEL or InputId.JUMP)
-                return uint.MaxValue;
-            held |= 1u << i;
+            SeVirtualKey.W => 1, SeVirtualKey.A => 2, SeVirtualKey.S => 4, SeVirtualKey.D => 8, _ => 0,
+        };
+
+        internal uint Read(uint held, uint movement, bool textOrInactive, bool pluginStopOnly)
+        {
+            held &= 15;
+            if (textOrInactive || pluginStopOnly)
+            {
+                // Native chat may swallow all game key states until it closes.
+                ignored = 15;
+                return 0;
+            }
+            ignored &= held;
+            return held & movement & ~ignored;
         }
-        const MouseButtonFlags both = MouseButtonFlags.LBUTTON | MouseButtonFlags.RBUTTON;
-        if ((input->CursorInputs.MouseButtonHeldFlags & both) == both ||
-            !loading && FFXIVClientStructs.FFXIV.Client.Game.Control.InputManager.IsAutoRunning())
-            return uint.MaxValue;
-        ref var pad = ref input->GamepadInputs;
-        if (pad.LeftStickLeft > .15f) held |= 1u << 16;
-        if (pad.LeftStickRight > .15f) held |= 1u << 17;
-        if (pad.LeftStickDown > .15f) held |= 1u << 18;
-        if (pad.LeftStickUp > .15f) held |= 1u << 19;
-        return held;
+    }
+
+    private MovementGate keyGate;
+    internal uint Movement { get; private set; }
+    internal bool ManualMovement => Movement != 0;
+    private static readonly InputId[] Directions =
+    [
+        InputId.MOVE_FORE, InputId.MOVE_BACK, InputId.MOVE_LEFT, InputId.MOVE_RIGHT,
+        InputId.MOVE_STRIFE_L, InputId.MOVE_STRIFE_R,
+    ];
+
+    internal unsafe void SampleMovement(bool textInput, bool pluginStopOnly)
+    {
+        Movement = 0;
+        var game = FFXIVClientStructs.FFXIV.Client.System.Framework.Framework.Instance();
+        var input = UIInputData.Instance();
+        var ui = RaptureAtkModule.Instance();
+        if (pluginStopOnly || textInput || game == null || game->WindowInactive || input == null ||
+            ui == null || ui->IsTextInputActive())
+        {
+            keyGate.Read(0, 0, true, pluginStopOnly);
+            return;
+        }
+        uint held = 0, movement = 0;
+        if (input->IsKeyDown(SeVirtualKey.W)) held |= 1;
+        if (input->IsKeyDown(SeVirtualKey.A)) held |= 2;
+        if (input->IsKeyDown(SeVirtualKey.S)) held |= 4;
+        if (input->IsKeyDown(SeVirtualKey.D)) held |= 8;
+        if (held != 0 && InputData.MemberFunctionPointers.IsInputIdDownIgnoreGamepadModifier != null)
+        {
+            foreach (var direction in Directions)
+            {
+                if (!input->IsInputIdDownIgnoreGamepadModifier(direction)) continue;
+                // A missing binding service must not turn a harmless input
+                // into a framework exception. Still require both an actual
+                // movement action and an actual W/A/S/D key in this frame.
+                if (input->Keybinds == null || InputData.MemberFunctionPointers.GetKeybind == null)
+                {
+                    movement = held;
+                    break;
+                }
+                var binding = input->GetKeybind(direction);
+                if (binding == null) continue;
+                foreach (var key in binding->KeySettings) movement |= MovementGate.Bit(key.Key);
+            }
+        }
+        Movement = keyGate.Read(held, movement, false, false);
     }
 
     private bool ordinaryFactoryRoute;
@@ -206,7 +238,7 @@ internal sealed partial class WayNavigation : IDisposable
     {
         if (crossing is { } active)
         {
-            if (ManualMovement() || Territory?.Invoke() != area || area != 896) return Halt("手动操作或区域已变化。");
+            if (ManualMovement || Territory?.Invoke() != area || area != 896) return Halt("手动操作或区域已变化。");
             if (active.Departed(player))
             {
                 Stop();
@@ -255,7 +287,7 @@ internal sealed partial class WayNavigation : IDisposable
             Status = $"已到第 {link.Index} 段通道，等待地面寻路释放。";
             return TravelState.Waiting;
         }
-        if (Stopping || disposed || Territory?.Invoke() != 896 || ManualMovement())
+        if (Stopping || disposed || Territory?.Invoke() != 896 || ManualMovement)
             return Halt("区域或移动输入发生变化，未进入通道。");
         var state = Snapshot(now);
         if (state.SelectFor(NavigationScene.Direct) != NavigationEngine.Vnav || vnm == null)
@@ -311,7 +343,7 @@ internal sealed partial class WayNavigation : IDisposable
             if (!WayRoute.Valid(player, destination, tolerance)) return Halt("目标坐标或到达距离无效");
             var current = Territory?.Invoke() ?? 0;
             if (current == 0 || zone != 0 && current != zone) return Halt("所在区域变化，请重新核对目标");
-            if (ManualMovement()) return Halt("检测到手动移动，已让出控制");
+            if (ManualMovement) return Halt("检测到手动移动，已让出控制");
             if (!adjust && Vector3.DistanceSquared(player, destination) <= tolerance * tolerance)
             {
                 if (!CanReleaseAtGoal(player, now)) return Halt("导航已暂停、取消或被接管。");

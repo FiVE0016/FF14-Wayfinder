@@ -50,6 +50,7 @@ public sealed partial class Plugin
     private void Draw()
     {
         if (disposed) return;
+        CaptureTyping(ImGui.GetIO().WantTextInput);
         if (!open)
         {
             if (Executing || dialog?.Accepting == true || options.FreeEnabled) dialog?.CaptureMouse(ImGui.GetIO().WantCaptureMouse);
@@ -94,7 +95,7 @@ public sealed partial class Plugin
         finally { ImGui.PopStyleVar(4); ImGui.PopStyleColor(Palette.Length); }
         if (!open && Executing)
         {
-            if (options.KeepRunningWhenHidden) HideWindow();
+            if (options.PluginStopOnly || options.KeepRunningWhenHidden) HideWindow();
             else Stop("已关闭窗口，本次操作停止。");
         }
     }
@@ -291,7 +292,7 @@ public sealed partial class Plugin
         }
         if (run.Active && lastEvent.Length > 0 && lastEvent != run.Status) ImGui.TextWrapped(lastEvent);
         Section("下一步");
-        Help("仅带路到目标附近。单步执行到首次确认进度变化。连续执行只处理所选任务。传送和换区不消耗单步次数。按移动键、取消或输入 /wf stop 可停止后续操作。点 × 默认只隐藏窗口，已被游戏接受的传送可能仍会完成。");
+        Help("仅带路到目标附近。单步执行到首次确认进度变化。连续执行可自动接续后续任务。传送和换区不消耗单步次数。" + StopHelp + "点 × 默认只隐藏窗口，已被游戏接受的传送可能仍会完成。");
         var standard = run.ForMode(RouteMode.Continuous, goals, zone, position);
         if (!run.Active && standard != null && !Expedition.CanAct(standard, standard.Territory))
             ImGui.TextColored(Gold, "连续执行会先到标记处，等任务进度更新后继续。");
@@ -333,6 +334,10 @@ public sealed partial class Plugin
         finally { ImGui.PopStyleColor(); }
     }
 
+    private string StopHelp => options.PluginStopOnly
+        ? "已开启仅从插件内停止。点击停止执行或输入 /wf stop 可停止。"
+        : "按 WASD 移动、点击停止执行或输入 /wf stop 可停止。打字时的 WASD 不计入移动。";
+
     private void Records()
     {
         Section("执行记录");
@@ -340,10 +345,10 @@ public sealed partial class Plugin
         foreach (var item in history.Reverse()) ImGui.TextWrapped(item);
         Section("使用说明");
         ImGui.TextWrapped("已接任务支持按搜索结果批量执行。「当前地图」按接取地统计，自动执行覆盖整张地图，不受浏览筛选影响。");
-        ImGui.TextWrapped("选择一项已接任务，查看地点和判断依据。「仅带路」到达后停止，「单步执行」推进一次任务进度，「连续执行」仅继续已选任务。");
+        ImGui.TextWrapped("选择一项已接任务，查看地点和判断依据。「仅带路」到达后停止，「单步执行」推进一次任务进度，「连续执行」可自动接续后续任务。");
         ImGui.TextWrapped("查看任务或在目标旁交互无需寻路插件。短途步行优先 Navex，其次 vnavmesh，最后 MappingTheRealm（MTR）。50 米及以上地面路线优先 MTR，无法通行时依次尝试 Navex 和 vnavmesh。请在卫月插件安装器中搜索并启用可用的导航插件。");
         ImGui.TextWrapped("同区地面骑乘可使用任一导航插件。飞行、水域和完整跨区需要 MTR。没有 MTR 时，跨区需要有符合费用策略的直达水晶。");
-        ImGui.TextWrapped("进度以游戏任务日志为准。接取后默认自动连续执行，可在设置中关闭。按移动键、取消或输入 /wf stop 可停止，已提交的操作仍可能完成。");
+        ImGui.TextWrapped("进度以游戏任务日志为准。接取后默认自动连续执行，可在设置中关闭。" + StopHelp + "已提交的操作仍可能完成。");
         ImGui.TextWrapped(alias ? "/wf 打开任务，/wf settings 打开设置，/wf stop 停止。" : "请使用 /wayfinder、/wayfinder settings 或 /wayfinder stop。");
     }
 

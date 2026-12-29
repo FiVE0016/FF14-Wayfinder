@@ -68,7 +68,7 @@ internal sealed partial class WayNavigation
         bool flight, bool teleport, long now, bool afterFerry = false, bool swim = false, bool cityNetwork = false,
         bool party = false)
     {
-        if (!Inspect(now, out var ready, out _, out _) || !ready || mtr == null || world == null || ManualMovement())
+        if (!Inspect(now, out var ready, out _, out _) || !ready || mtr == null || world == null || ManualMovement)
             return false;
         if (cityNetwork && (!localOnly || swim || afterFerry || target.Territory != Territory?.Invoke())) return false;
         if (swim && (!localOnly || afterFerry || target.Territory != Territory?.Invoke() ||

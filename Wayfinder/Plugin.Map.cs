@@ -187,8 +187,8 @@ public sealed partial class Plugin
         }
         if (loading || identity.ContentId != expected || catalogArea == 0 ||
             !WayNavigation.InputAvailable || objects.LocalPlayer is not { } player) return;
-        if (dialog.ManualMovement() || dialog.ReadInput() == QuestInteraction.InputState.Takeover)
-        { Stop("手动操作优先，停止地图任务。"); return; }
+        if (nav.ManualMovement)
+        { Stop("收到 WASD 移动输入，停止地图任务。"); return; }
         if (now < mapTick) return;
         mapTick = now + (offerSession == null ? 200 : 75);
         zone = catalogArea;
@@ -417,8 +417,7 @@ public sealed partial class Plugin
         if (state == TravelState.Blocked) { Stop(trip.Detail); return; }
         if (loading || player == null || identity.ContentId == 0 || catalogArea == 0) return;
         if (seeking == null || seeking.Territory != trip.Target.Territory || player.IsDead ||
-            flags[ConditionFlag.InCombat] || !WayNavigation.InputAvailable || dialog.ManualMovement() ||
-            dialog.ReadInput() == QuestInteraction.InputState.Takeover)
+            flags[ConditionFlag.InCombat] || nav.ManualMovement)
         { Stop("接取地或操作状态变化，停止地图任务，已提交的传送仍可能生效。"); return; }
         if (state == TravelState.Waiting || now < mapTick) return;
         mapTick = now + 200;
@@ -429,9 +428,10 @@ public sealed partial class Plugin
         owner = player.EntityId;
         if (!trip.Submitted)
         {
+            if (dialog.ReadInput() != QuestInteraction.InputState.Clear) return;
             if (reader.Completed(seeking.Id) || reader.ReadJournal().Any(q => q.Id == seeking.Id) ||
                 InMovie || gui.GameUiHidden || dialog.OpenDialogue || dialog.InEvent || player.IsCasting ||
-                Unsafe(false, travelling: true) != null || dialog.ReadInput() != QuestInteraction.InputState.Clear)
+                Unsafe(false, travelling: true) != null)
             { Stop("下马期间接取状态变化，未发起传送。"); return; }
             SubmitCrystal(trip, now);
             return;

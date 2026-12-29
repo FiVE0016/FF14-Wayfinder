@@ -61,6 +61,8 @@ internal static unsafe class Program
             Write(legacy, "FreeAdvance", !advance);
             Write(legacy, "FreeChoices", advance);
             Write(legacy, "AutoHandleScenes", false);
+            Check(Read(legacy, "PluginStopOnly") is false, "默认允许 WASD 移动停止");
+            Write(legacy, "PluginStopOnly", true);
             Write(legacy, "KeepRunningWhenHidden", false);
             Check(Read(legacy, "ContinueChain") is true, "连续执行默认接取后续");
             Write(legacy, "ContinueChain", false);
@@ -77,6 +79,8 @@ internal static unsafe class Program
             Upgrade(updated);
             Check(Read(updated, "AutoHandleScenes") is false && Read(updated, "KeepRunningWhenHidden") is false,
                 "关闭自动处理或关窗继续后升级仍保留");
+            Check(Read(updated, "PluginStopOnly") is true && Read(updated, "KeepRunningWhenHidden") is false,
+                "仅从插件停止独立保留原关窗偏好");
             Check(Read(updated, "ContinueChain") is false, "后续任务开关可单独关闭并保留");
             Check(Read(updated, "StartOnAccept") is false, "关闭接取后启动后升级与复制仍保留");
             Check(Read(updated, "SkipOnAccept") is true && Read(updated, "AdvanceOnAccept") is false, "接取时跳过与正常推进独立保存");

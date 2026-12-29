@@ -280,7 +280,7 @@ internal sealed unsafe class FerryTransfer(IDataManager data, IObjectTable objec
             Note("原窗口已关闭或更换，等待核对实际落点，不重复确认。");
             return TravelState.Waiting;
         }
-        if (ManualInput()) return Pause("检测到手动确认或鼠标输入，交还船票操作。");
+        if (ManualInput()) return TravelState.Waiting;
         if (!info.AtSource(me.Position) || OtherMenu() || gui.GameUiHidden || flags[ConditionFlag.Mounted] ||
             flags[ConditionFlag.Mounting] || flags[ConditionFlag.Mounting71] || flags[ConditionFlag.InFlight] ||
             flags[ConditionFlag.MountOrOrnamentTransition] || flags[ConditionFlag.WatchingCutscene] ||

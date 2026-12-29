@@ -134,8 +134,8 @@ public sealed partial class Plugin
         if (loading || current == 0 || client.TerritoryType is 0 or > ushort.MaxValue ||
             !WayNavigation.InputAvailable || objects.LocalPlayer is not { } actor) return true;
         var input = dialog.ReadInput();
-        if (dialog.ManualMovement() || input == QuestInteraction.InputState.Takeover)
-        { Stop("收到手动操作，停止列表执行。"); return true; }
+        if (nav.ManualMovement)
+        { Stop("收到 WASD 移动输入，停止列表执行。"); return true; }
         if (now < nextBatch || input != QuestInteraction.InputState.Clear) return true;
         nextBatch = now + 200;
         if (Unsafe(false) != null || actor.IsCasting || dialog.OpenDialogue || dialog.InEvent ||
@@ -186,8 +186,7 @@ public sealed partial class Plugin
     {
         if (exhausted && BatchActive && !ride.Transition && !ride.Flying && !dialog.InEvent &&
             !dialog.OpenDialogue && !crystals.ConfirmPending && !ferry.Occupied &&
-            dialog.AcceptanceBlocker() == null && !dialog.ManualMovement() &&
-            dialog.ReadInput() != QuestInteraction.InputState.Takeover)
+            dialog.AcceptanceBlocker() == null && !nav.ManualMovement)
             FinishBatchItem(now, false, reason);
         else Stop(reason);
     }

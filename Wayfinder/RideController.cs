@@ -145,9 +145,9 @@ internal sealed unsafe class RideController(ICondition flags, IObjectTable objec
         var inAir = Flying || flags[ConditionFlag.Jumping] || flags[ConditionFlag.Jumping61] || c->IsJumping();
         var riding = Mounted;
         var changing = Transition || flags[ConditionFlag.Mounted] != (c->Mount.MountId != 0);
-        var manual = queued || manager->AreaTargetingActionId != 0 || WayNavigation.ManualMovement();
+        busy |= queued || manager->AreaTargetingActionId != 0;
         var sample = new RideSample(p.EntityId, client.TerritoryType, riding, changing, inAir, busy, Restricted,
-            map->IsPlayerMoving, manual, !mount || riding || MayMount, manager->AnimationLock > 0);
+            map->IsPlayerMoving, false, !mount || riding || MayMount, manager->AnimationLock > 0);
         switch (policy.Observe(mount, sample, now))
         {
             case RideDecision.Wait: return TravelState.Waiting;
@@ -160,7 +160,7 @@ internal sealed unsafe class RideController(ICondition flags, IObjectTable objec
         if (code != 0) return Halt($"游戏拒绝骑乘动作 {id}，状态码 {code}。");
         if (manager->ActionQueued || manager->AreaTargetingActionId != 0 || p.IsCasting || Flying || c->IsJumping() ||
             flags[ConditionFlag.Jumping] || flags[ConditionFlag.Jumping61] || manager->AnimationLock > 0 ||
-            Restricted || Transition || Mounted == mount || map->IsPlayerMoving || WayNavigation.ManualMovement())
+            Restricted || Transition || Mounted == mount || map->IsPlayerMoving)
             return Halt("检测到手动输入、动作或地面状态变化，未提交。");
         var accepted = manager->UseAction(type, id, NoTarget);
         policy.Receipt(accepted);

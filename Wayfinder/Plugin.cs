@@ -24,6 +24,7 @@ public sealed class Settings : IPluginConfiguration
     public bool UseRoulette { get; set; }
     public bool AutoHandleScenes { get; set; } = true;
     public bool KeepRunningWhenHidden { get; set; } = true;
+    public bool PluginStopOnly { get; set; }
     public bool ContinueChain { get; set; } = true;
     public bool StartOnAccept { get; set; } = true;
     public bool SkipOnAccept { get; set; }
@@ -260,7 +261,7 @@ public sealed partial class Plugin : IDisposable
         var mount = options.Mount && options.MountId != 0 && RideController.Unlocked(options.MountId) &&
             data.GetExcelSheet<Lumina.Excel.Sheets.Mount>().GetRowOrDefault(options.MountId) != null ? options.MountId : 0;
         initialMount = ride.Stable ? ride.CurrentMount : 0;
-        heldOnStart = initialMount == 0 ? 0 : WayNavigation.Movement();
+        heldOnStart = initialMount == 0 ? 0 : nav.Movement;
         releaseBy = Environment.TickCount64 + 1500;
         nav.MountId = ride.MountId = mount;
         nav.AutoPayFares = options.AutoPayFares;
@@ -340,7 +341,6 @@ public sealed partial class Plugin : IDisposable
     {
         var input = dialog.ReadInput();
         if (input == QuestInteraction.InputState.Wait) { pendingInteraction = now + 100; return; }
-        if (input == QuestInteraction.InputState.Takeover) { Stop("手动确认或对话操作优先，未发起交互。"); return; }
         if (!nav.FreeForInteraction(now))
         {
             pendingInteraction = now + 600;
@@ -498,7 +498,7 @@ public sealed partial class Plugin : IDisposable
         if (flags[ConditionFlag.LoggingOut] || !client.IsLoggedIn && !loading || client.IsPvP ||
             flags[ConditionFlag.InCombat] || flags[ConditionFlag.Unconscious] ||
             flags[ConditionFlag.BoundByDuty] || flags[ConditionFlag.BoundByDuty56] ||
-            flags[ConditionFlag.BoundByDuty95] || dialog.ManualMovement(loading || !WayNavigation.InputAvailable))
+            flags[ConditionFlag.BoundByDuty95] || nav.ManualMovement)
         {
             Stop("转场期间收到手动输入或角色状态改变，已停止。");
             return true;
@@ -574,7 +574,7 @@ public sealed partial class Plugin : IDisposable
         }
         if (instance != 0 && QuestEmote.TrySend(objects, client, flags, data, journeyOwner, identity.ContentId,
                 owner, zone, quest.Id, quest.Sequence, goal.DataId, instance, (ushort)action.EmoteId,
-                WayNavigation.ManualMovement() || Unsafe(false) != null))
+                nav.ManualMovement || Unsafe(false) != null))
         {
             emoteSent = true;
             Note($"已向任务对象 {goal.DataId} 做出「{action.Name}」，等待任务进度确认。");
@@ -601,10 +601,18 @@ public sealed partial class Plugin : IDisposable
         if (client.IsPvP || flags[ConditionFlag.InCombat] || flags[ConditionFlag.TradeOpen] ||
             flags[ConditionFlag.Unconscious] || flags[ConditionFlag.PlayingMiniGame] ||
             !options.AutoHandleScenes && (InMovie || gui.GameUiHidden) || player.IsCasting ||
-            WayNavigation.ManualMovement())
+            nav.ManualMovement)
         { free.Pause(); return; }
         daily.Poll(now, options.CoordinateDaily, options.Diagnostics);
         dialog.PollFree(now, options.FreeAdvance, options.FreeChoices, options.AnswerStyle, InMovie);
+    }
+
+    private long typingUntil;
+
+    // ImGui is only queried by Draw, even while WAYFINDER itself is hidden.
+    private void CaptureTyping(bool typing)
+    {
+        if (typing) typingUntil = Environment.TickCount64 + 100;
     }
 
     private void Update(IFramework f)
@@ -613,6 +621,7 @@ public sealed partial class Plugin : IDisposable
         var now = Environment.TickCount64;
         try
         {
+            nav.SampleMovement(now < typingUntil, options.PluginStopOnly);
             CheckPartyTravel(now);
             UpdateCatalog(now);
             // All three completion paths (normal, travel and scene change)
@@ -638,7 +647,7 @@ public sealed partial class Plugin : IDisposable
                 if (FollowSceneLoad(now)) return;
                 if (objects.LocalPlayer is not { } actor || actor.EntityId != owner || zone != client.TerritoryType)
                 { Stop("角色不可用或地图已经变化。"); return; }
-                var held = WayNavigation.InputAvailable ? dialog.Movement() : 0;
+                var held = WayNavigation.InputAvailable ? nav.Movement : 0;
                 if (held != 0)
                 {
                     if (RidePolicy.AwaitRelease(heldOnStart, held, releaseBy - now) && Unsafe(false) == null)
@@ -647,7 +656,7 @@ public sealed partial class Plugin : IDisposable
                         Note("松开启动时已按住的方向键后将继续，尚未请求导航。");
                         return;
                     }
-                    Stop("收到手动移动或取消输入，已停止。");
+                    Stop("收到 WASD 移动输入，已停止。");
                     return;
                 }
                 heldOnStart = 0;
@@ -658,8 +667,6 @@ public sealed partial class Plugin : IDisposable
                     screen.Active || InMovie || gui.GameUiHidden))
                 {
                     var input = dialog.ReadInput();
-                    if (input == QuestInteraction.InputState.Takeover)
-                    { Stop("收到手动确认、取消或游戏对话点击，已交还操作。"); return; }
                     if (input == QuestInteraction.InputState.Wait)
                     {
                         if (Unsafe(true, allowMovie: true) is { } refuse) Stop(refuse);
@@ -866,7 +873,6 @@ public sealed partial class Plugin : IDisposable
         framework.Update -= Update;
         lifecycle.UnregisterListener(OnDockWindow);
         lifecycle.UnregisterListener(OnAcceptWindow);
-        lifecycle.UnregisterListener(OnTalkClosed);
         ResetAcceptance();
         pi.UiBuilder.Draw -= Draw;
         pi.UiBuilder.OpenMainUi -= Open;

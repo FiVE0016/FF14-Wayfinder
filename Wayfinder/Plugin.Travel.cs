@@ -105,7 +105,7 @@ public sealed partial class Plugin
             zone != quote.Origin || quote.Territory != leg.Target.Territory || owner != quote.Owner ||
             ride.Flying || ride.InWater || ride.Restricted || crystals.ConfirmPending || ferry.Occupied ||
             (ride.Mounted && ride.CurrentMount != 0 && ride.CurrentMount != leg.Mount) ||
-            WayNavigation.ManualMovement() || !nav.Inspect(now, out var realm, out var ground, out var snapshot) ||
+            nav.ManualMovement || !nav.Inspect(now, out var realm, out var ground, out var snapshot) ||
             !(realm || ground) || (leg.Fare != FareMode.FreeOnly && snapshot.Realm.State != LocalToolkit.NavigationState.Missing))
         { Stop("直达水晶、费用策略或角色状态变化，未发起传送。"); return; }
         if (leg.Mount != 0)
@@ -266,7 +266,7 @@ public sealed partial class Plugin
         { Stop("登录状态变化，行程结束。"); return; }
         var between = flags[ConditionFlag.BetweenAreas] || flags[ConditionFlag.BetweenAreas51] ||
             client.TerritoryType == 0 || client.TerritoryType > ushort.MaxValue;
-        if (!between && dialog.CapturedClick && !dialog.ManualMovement() &&
+        if (!between && dialog.CapturedClick && !nav.ManualMovement &&
             !flags[ConditionFlag.InCombat] && !flags[ConditionFlag.Unconscious] && !client.IsPvP) return;
         if (trip.Mode == Transport.Realm && trip.CrossZone && !between && QuestInteraction.ManualInput()) lastDockInput = now;
         if (trip.Mode == Transport.Realm && trip.CrossZone && !trip.FerryUsed && !dockWatch.Vetoed && AllowFerry)
@@ -276,10 +276,8 @@ public sealed partial class Plugin
         }
         if (trip.FerryActive && (!AllowFerry || !ferry.Submitted && (between || dockWatch.Vetoed)))
         { Stop("渡船授权、窗口或转场状态改变，未继续购票。"); return; }
-        if (trip.FerryActive && !between && QuestInteraction.ManualInput())
-        { Stop("收到手动输入，已交还渡船操作。已确认的船票仍可能生效。"); return; }
-        if (dialog.ManualMovement(between))
-        { Stop("手动移动或取消，结束本次行程。已交给游戏的传送可能仍会完成。"); return; }
+        if (nav.ManualMovement)
+        { Stop("收到 WASD 移动输入，结束本次行程。已交给游戏的传送可能仍会完成。"); return; }
         if (!between && flags[ConditionFlag.InCombat] && (trip.Mode == Transport.Ride || trip.PreferredFlight) &&
             !trip.CrossZone && run.Mode != RouteMode.Lead && !flags[ConditionFlag.Unconscious] &&
             !client.IsPvP && !crystals.ConfirmPending && !trip.FerryActive && identity.ContentId == journeyOwner &&
@@ -424,7 +422,11 @@ public sealed partial class Plugin
             else trip.ProgressConfirmed(0, now);
         }
 
-        if (trip.FerryActive) { FollowFerry(trip, now); return; }
+        if (trip.FerryActive)
+        {
+            if (dialog.ReadInput() == QuestInteraction.InputState.Clear) FollowFerry(trip, now);
+            return;
+        }
         if (!trip.Arrived)
         {
             if (trip.Mode == Transport.Direct)

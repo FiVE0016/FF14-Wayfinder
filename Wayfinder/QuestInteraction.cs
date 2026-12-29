@@ -104,36 +104,29 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         return blocked ? DialogState.NeedsUser : DialogState.Finished;
     }
 
-    internal enum InputState { Clear, Wait, Takeover }
+    internal enum InputState { Clear, Wait }
 
     private const MouseButtonFlags Clicks = MouseButtonFlags.LBUTTON | MouseButtonFlags.RBUTTON;
     private readonly InputGate inputGate = new();
 
-    internal static bool DialogueWindow(string? name) => name is "Talk" or "SelectString" or
-        "SelectIconString" or "CutSceneSelectString" or "SelectString2" or "SelectIconString2" or
-        "JournalAccept" or "JournalResult" or "SelectYesno" or "SelectYesNo" or "SelectOk" or
-        "Request" or "RequestItem";
-
     internal sealed class InputGate
     {
         private uint? frame, capture;
-        private MouseButtonFlags capturedButtons, pageButtons;
-        internal bool PageKey { get; private set; }
+        private MouseButtonFlags capturedButtons;
         internal bool CapturedClick { get; private set; }
         internal InputState State { get; private set; }
         internal bool Sampled(uint number) => frame == number;
         internal InputState Unavailable()
         {
             frame = capture = null;
-            capturedButtons = pageButtons = 0;
-            CapturedClick = PageKey = false;
+            capturedButtons = 0;
+            CapturedClick = false;
             return State = InputState.Wait;
         }
         internal void Capture(uint number, bool claimed) => capture = claimed ? number : null;
 
         internal InputState Read(uint number, bool command, bool available, MouseButtonFlags down,
-            MouseButtonFlags pressed, MouseButtonFlags released, string? hit, bool talking = false,
-            bool justClosed = false, bool jump = false, bool escape = false)
+            MouseButtonFlags pressed, MouseButtonFlags released)
         {
             if (Sampled(number)) return State;
             if (frame is not { } previous || unchecked(number - previous) != 1) capturedButtons = 0;
@@ -145,22 +138,15 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
             // Preserve the origin of a press when its ImGui window disappears
             // underneath the mouse. A fresh press must establish its own origin.
             capturedButtons &= down & ~pressed;
-            // A page can disappear during the down event, revealing a choice
-            // or a reward underneath. Keep the press with its original window
-            // through release, even when the offer watcher samples less often.
-            pageButtons &= down & ~pressed;
-            if (hit == "Talk" || justClosed || talking && hit == null)
-                pageButtons |= down & ~capturedButtons;
-            PageKey = available && (command || jump) && (talking || justClosed || hit == "Talk" || PageKey);
-            if (escape || command && !PageKey) return State = InputState.Takeover;
-            if (!available || PageKey) return State = InputState.Wait;
+            // A click or confirm is never a request to stop the task. Wait
+            // for release and inspect the resulting page before acting again.
+            if (!available || command) return State = InputState.Wait;
             if (down == 0)
                 return State = (released & Clicks) != 0 ? InputState.Wait : InputState.Clear;
             // Framework updates and rendering may be a frame apart.
             if (capture is { } at && unchecked(number - at) <= 1) capturedButtons |= down;
             CapturedClick = (down & ~capturedButtons) == 0;
-            return State = (down & ~(capturedButtons | pageButtons)) != 0 && DialogueWindow(hit)
-                ? InputState.Takeover : InputState.Wait;
+            return State = InputState.Wait;
         }
     }
 
@@ -173,18 +159,6 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
 
     internal bool CapturedClick => ReadInput() == InputState.Wait && inputGate.CapturedClick;
 
-    private long talkClosedAt;
-    internal void TalkClosed(long now) => talkClosedAt = now;
-    internal static bool ClosingPage(long closed, long now) => closed > 0 && now - closed is >= 0 and <= 150;
-
-    internal uint Movement(bool loading = false)
-    {
-        var paging = ReadInput() == InputState.Wait && inputGate.PageKey;
-        return WayNavigation.Movement(loading, paging);
-    }
-
-    internal bool ManualMovement(bool loading = false) => Movement(loading) != 0;
-
     internal InputState ReadInput()
     {
         var game = ClientFramework.Instance();
@@ -192,7 +166,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         var frame = game->FrameCounter;
         if (inputGate.Sampled(frame)) return inputGate.State;
         var input = UIInputData.Instance();
-        if (input == null) return inputGate.Read(frame, false, false, 0, 0, 0, null);
+        if (input == null) return inputGate.Read(frame, false, false, 0, 0, 0);
         var command = input->IsInputIdDownIgnoreGamepadModifier(InputId.PAD_OK) ||
             input->IsInputIdDownIgnoreGamepadModifier(InputId.OK) ||
             input->IsInputIdDownIgnoreGamepadModifier(InputId.PAD_CANCEL) ||
@@ -205,24 +179,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         var held = cursor.MouseButtonHeldFlags | filtered.MouseButtonHeldFlags | raw.MouseButtonHeldFlags;
         var pressed = cursor.MouseButtonPressedFlags | filtered.MouseButtonPressedFlags | raw.MouseButtonPressedFlags;
         var released = cursor.MouseButtonReleasedFlags | filtered.MouseButtonReleasedFlags | raw.MouseButtonReleasedFlags;
-        string? hit = null;
-        if (!command && ((held | pressed) & Clicks) != 0 && (cursor.IsGameWindowFocused || raw.IsGameWindowFocused))
-        {
-            var stage = AtkStage.Instance();
-            var collision = stage == null ? null : stage->AtkCollisionManager;
-            if (collision != null && collision->IntersectingCollisionNode != null)
-            {
-                var unit = collision->IntersectingAddon;
-                if (unit != null && unit->IsReady && unit->Alpha != 0 && unit->UiFlagsHideCount == 0)
-                {
-                    var name = unit->NameString;
-                    if (DialogueWindow(name) && Find(name) == unit) hit = name;
-                }
-            }
-        }
-        var talking = (command || jump || ((held | pressed) & Clicks) != 0) && Find("Talk") != null;
-        return inputGate.Read(frame, command, true, held, pressed, released, hit, talking,
-            ClosingPage(talkClosedAt, Environment.TickCount64), jump, escape);
+        return inputGate.Read(frame, command || escape || jump, true, held, pressed, released);
     }
 
     // Ferry transfers retain their existing, broader manual-payment guard.
@@ -318,7 +275,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         return false;
     }
 
-    // Used only after the player explicitly starts a whole-map batch.
+    // Used by map batches and verified quest continuations.
     // An ordinary acceptance watcher never requests a quest on its own.
     internal bool RequestOffer(CatalogQuest entry, Objective issuer)
     {
@@ -885,7 +842,6 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
     {
         if (active is not { } quest || selected is not { } goal) return DialogState.Finished;
         var input = ReadInput();
-        if (input == InputState.Takeover) return End("手动操作对话优先，已交还操作。", true);
         if (input == InputState.Wait) return DialogState.Waiting;
         if (UnsafeScene(cinematic, allowHidden)) return End("进入剧情、转场或战斗，停止自动交互。", true);
         var trusted = cinematic && trustedCinematic;

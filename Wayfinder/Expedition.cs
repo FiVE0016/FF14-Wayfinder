@@ -580,7 +580,7 @@ internal sealed class Expedition
             State = Journey.AwaitProgress;
             limit = now + 180_000;
             Revision++;
-            return Wait("已到任务标记附近，等待当前条件达成。进度更新后自动继续，移动或取消可停止。");
+            return Wait("已到任务标记附近，等待当前条件达成。进度更新后自动继续，可用 /wf stop 停止。");
         }
         if (atGoal == 0) atGoal = now;
         if (now - atGoal < 450) return Wait("已到附近，复核目标身份。");
