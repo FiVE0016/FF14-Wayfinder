@@ -2,7 +2,7 @@
   "Author": "FiVE0016",
   "Name": "WAYFINDER",
   "InternalName": "Wayfinder",
-  "AssemblyVersion": "1.0.0.23",
+  "AssemblyVersion": "1.0.0.24",
   "Punchline": "根据当前任务进度自动寻路、交互并继续下一步",
   "Description": "输入 /wayfinder 或 /wf 打开 WAYFINDER。选择已接任务，按游戏进度推导目标，自动传送、换区、骑乘飞行和续接。交通费用可选最快、最低费用或禁止付费。支持仅分析、单步及连续执行。/wf settings 设置任务对白、过场、剧情选项及坐骑偏好。未知分支、可选奖励和特殊机制交还手动操作。/wf stop 停止。本地解析，独立配置，启动时不自动执行。",
   "ApplicableVersion": "any",

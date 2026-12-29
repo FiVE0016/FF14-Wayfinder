@@ -11,10 +11,10 @@ namespace Wayfinder;
 internal sealed unsafe partial class QuestReader
 {
     // A single search circle is not an interactable object. Require the exact
-    // task layer, one plain listener, its script key and one matching placement.
+    // task layer, plain listeners, and a unique script key and placement per actor.
     internal static Site[] WithSingleArea(Quest row, byte sequence, Site[] sites, ExcelSheet<Level> levels,
         ExcelSheet<TerritoryType> zones, Func<string, LgbFile?> load,
-        Func<string, ExcelSheet<RawRow>> script, Func<uint, string?> npcName)
+        Func<string, ExcelSheet<RawRow>> script, Func<uint, string?> npcName, Func<uint, string?> objectName)
     {
         if (sequence is 0 or 255 || sites is not [{ Kind: GoalKind.Unknown, BaseId: 0 } site] ||
             levels.GetRowOrDefault(site.LevelId) is not { Type: 51 } level || level.Object.RowId != 0 ||
@@ -22,43 +22,47 @@ internal sealed unsafe partial class QuestReader
             level.Territory.RowId != site.Territory || level.EventId.RowId != 0 && level.EventId.RowId != row.RowId)
             return sites;
         var index = -1;
+        int quantity = 0, locations = 0;
         for (var i = 0; i < row.TodoParams.Count; i++)
         {
             var todo = row.TodoParams[i];
             if (todo.ToDoCompleteSeq != sequence) continue;
-            if (index != -1 || todo.ToDoQty != 1) return sites;
+            if (index != -1 || todo.ToDoQty is 0 or > 8) return sites;
+            quantity = todo.ToDoQty;
             index = i;
-            var seen = false;
             foreach (var l in todo.ToDoLocation)
             {
                 if (l.RowId == 0) continue;
-                if (seen || l.RowId != site.LevelId) return sites;
-                seen = true;
+                if (l.RowId != site.LevelId) return sites;
+                locations++;
             }
-            if (!seen) return sites;
+            if (locations == 0) return sites;
         }
         if (index < 0) return sites;
-        uint actor = 0;
+        HashSet<uint> actors = [];
         foreach (var l in row.QuestListenerParams)
         {
             if (l.ActorSpawnSeq != sequence || l.Listener == 0 || l.ActorDespawnSeq == 255) continue;
-            if (actor != 0 || l.Listener is < 1000000 or >= 3000000 || l.QuestUInt8A != 1 || l.ItemBool ||
+            if (l.Listener is < 1000000 or >= 3000000 || l.QuestUInt8A != 1 || l.ItemBool ||
                 l.AcceptBool || l.BehaviorBool || l.QualifiedBool || l.ConditionType != 0 || l.ConditionValue != 0 ||
                 l.Behavior != 0) return sites;
-            actor = l.Listener;
+            if (!actors.Add(l.Listener)) return sites;
         }
-        if (actor == 0) return sites;
-        var talk = actor < 2000000;
+        if (actors.Count is 0 or > 8 || locations != actors.Count ||
+            quantity != 1 && quantity != actors.Count) return sites;
+        var talk = actors.Any(id => id < 2000000);
+        if (talk && actors.Count != 1) return sites;
         var prefix = talk ? "ACTOR" : "EOBJECT";
-        var aliases = 0;
+        HashSet<uint> aliases = [];
         foreach (var p in row.QuestParams)
         {
-            if (p.ScriptArg != actor) continue;
+            if (!actors.Contains(p.ScriptArg)) continue;
             var key = p.ScriptInstruction.ToString();
             if (key.StartsWith(prefix, StringComparison.Ordinal) && key.Length > prefix.Length &&
-                key.AsSpan(prefix.Length).IndexOfAnyExceptInRange('0', '9') < 0) aliases++;
+                key.AsSpan(prefix.Length).IndexOfAnyExceptInRange('0', '9') < 0 && !aliases.Add(p.ScriptArg))
+                return sites;
         }
-        if (aliases != 1) return sites;
+        if (aliases.Count != actors.Count) return sites;
         try
         {
             var name = row.Id.ToString();
@@ -84,7 +88,26 @@ internal sealed unsafe partial class QuestReader
                     if (talk || payload.Type != ReadOnlySePayloadType.Macro || payload.MacroCode != MacroCode.Sheet) return sites;
                     suffix = true;
                 }
-                if (!SearchInstruction(value.ToString(), talk, talk ? npcName(actor) : null, suffix)) return sites;
+                var instruction = value.ToString();
+                if (!SearchInstruction(instruction, talk, talk ? npcName(actors.Single()) : null, suffix)) return sites;
+                // If only one of several objects is needed, a search circle may contain decoys.
+                if (quantity == 1 && actors.Count > 1)
+                {
+                    if (suffix || !instruction.StartsWith("寻找", StringComparison.Ordinal)) return sites;
+                    var noun = instruction[Math.Max(2, instruction.LastIndexOf('的') + 1)..];
+                    if (noun.Length < 4) return sites;
+                    uint chosen = 0;
+                    foreach (var id in actors)
+                    {
+                        var title = objectName(id);
+                        if (string.IsNullOrWhiteSpace(title)) return sites;
+                        if (!title.TrimEnd('？', '?').EndsWith(noun, StringComparison.Ordinal)) continue;
+                        if (chosen != 0) return sites;
+                        chosen = id;
+                    }
+                    if (chosen == 0) return sites;
+                    actors = [chosen];
+                }
                 match = true;
             }
             if (!match) return sites;
@@ -92,7 +115,7 @@ internal sealed unsafe partial class QuestReader
             if (bg.LastIndexOf('/') < 0) return sites;
             var layout = load("bg/" + bg[..(bg.LastIndexOf('/') + 1)] + "planevent.lgb");
             if (layout == null) return sites;
-            Vector3? target = null;
+            Dictionary<uint, Vector3> points = [];
             foreach (var layer in layout.Layers)
             foreach (var obj in layer.InstanceObjects)
             {
@@ -102,17 +125,18 @@ internal sealed unsafe partial class QuestReader
                     LayerCommon.EventInstanceObject e when !talk => e.ParentData.BaseId,
                     _ => 0u
                 };
-                if (id != actor) continue;
-                if (target != null || !SearchLayer(layer.Name, expected)) return sites;
+                if (!actors.Contains(id)) continue;
+                if (!SearchLayer(layer.Name, expected)) return sites;
                 var p = obj.Transform.Translation;
                 Vector3 pos = new(p.X, p.Y, p.Z);
                 if (!Valid(pos) || pos == default || Vector3.DistanceSquared(pos, site.Position) > 64 * 64)
                     return sites;
-                target = pos;
+                if (!points.TryAdd(id, pos)) return sites;
             }
-            if (target == null) return sites;
-            return [site with { BaseId = actor, Position = target.Value, Confidence = 88,
-                Kind = talk ? GoalKind.Talk : GoalKind.Interact, Reason = "搜索区域、当前任务原文和场景对象一致" }];
+            if (points.Count != actors.Count || points.Values.Distinct().Count() != actors.Count) return sites;
+            return points.Select(p => site with { BaseId = p.Key, Position = p.Value, Confidence = 88,
+                AllRequired = quantity > 1, Kind = talk ? GoalKind.Talk : GoalKind.Interact,
+                Reason = quantity > 1 ? $"同一搜索区内需逐件调查，共 {quantity} 件" : "搜索区域、当前任务原文和场景对象一致" }).ToArray();
         }
         catch (Exception) { return sites; }
     }
@@ -137,7 +161,7 @@ internal sealed unsafe partial class QuestReader
             return text.EndsWith("寻找" + name, StringComparison.Ordinal) || text.EndsWith("搜索" + name, StringComparison.Ordinal) ||
                 text == "找到" + name || text == "向" + name + "报告" || text == "和" + name + "汇合";
         }
-        foreach (var verb in new[] { "调查", "寻找", "搜寻", "回收", "拾取", "检查", "查看", "获取", "收集", "取得", "捡起" })
+        foreach (var verb in new[] { "调查", "寻找", "搜寻", "回收", "拾取", "检查", "查看", "获取", "获得", "收集", "取得", "捡起" })
         {
             if (suffix ? text.EndsWith(verb, StringComparison.Ordinal) :
                 text.StartsWith(verb, StringComparison.Ordinal) && text.Length > verb.Length) return true;

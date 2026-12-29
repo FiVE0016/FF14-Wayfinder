@@ -197,6 +197,12 @@ internal sealed class Expedition
             {
                 if (!o.Marked) continue;
             }
+            else if (best is { AllRequired: true, Kind: GoalKind.Interact } && o.AllRequired &&
+                o.Kind == GoalKind.Interact && (best.ObjectId == 0) != (o.ObjectId == 0))
+            {
+                // Previously collected items can still have a map marker but no usable object.
+                if (o.ObjectId == 0) continue;
+            }
             else if (value >= score) continue;
             best = o;
             score = value;

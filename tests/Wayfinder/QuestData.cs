@@ -43,7 +43,8 @@ internal static partial class Program
             var raw = QuestReader.Resolve(row, step, levels, ReadScript, NpcName);
             return QuestReader.WithSingleArea(row, step, raw, levels, areas,
                 path => missing ? null : game.GetFile<Lumina.Data.Files.LgbFile>(path),
-                ReadScript, actor => wrong ? "其他人" : NpcName(actor));
+                ReadScript, actor => wrong ? "其他人" : NpcName(actor),
+                actor => wrong ? "坏掉的探索辅助机？" : game.Excel.GetSheet<EObjName>().GetRowOrDefault(actor)?.Singular.ToString());
         }
         Check(Search(65748, 3).Single() is { Kind: GoalKind.Talk, BaseId: 1010607, Confidence: >= 80 },
             "单人区域定位佩利姆·哈乌利姆");
@@ -61,6 +62,36 @@ internal static partial class Program
         Check(Search(65771, 3).Single().Kind == GoalKind.Unknown &&
             Search(69561, 3).Single().Kind == GoalKind.Unknown, "特殊动作和任务搜索器区域不提升");
         Check(Search(69586, 1).All(s => !s.AllRequired && s.BaseId == 0), "不能单点推断多件任务物品");
+        var stones = QuestReader.WithProgressFlags(quests.GetRow(69087), 1, Search(69087, 1), name => game.GetFile(name)?.Data);
+        Check(stones.Length == 3 && stones.All(s => s is { LevelId: 7960476, AllRequired: true, Kind: GoalKind.Interact }) &&
+            stones.Select(s => s.Position).Distinct().Count() == 3 &&
+            stones.OrderBy(s => s.BaseId).Select(s => (s.BaseId, (int)s.CompletionMask))
+                .SequenceEqual([(2010357u, 128), (2010358u, 64), (2010359u, 32)]), "一个搜索圈内按三个实物分别识别进度");
+        var nearStone = new Objective(2010357, 0, "石子", 814, new(1, 2, 3), GoalKind.Interact, 88, "", true, true);
+        var activeStone = nearStone with { DataId = 2010359, ObjectId = 42, Position = new(10, 2, 3) };
+        Check(Expedition.Choose([nearStone, activeStone], 814, nearStone.Position) == activeStone &&
+            Expedition.Choose([activeStone, nearStone], 814, nearStone.Position) == activeStone,
+            "共用地图标记时优先选择仍可交互的实物");
+        for (var bits = 0; bits < 8; bits++)
+        {
+            var shared = new QuestReader.Hints();
+            shared.Active.Add(7960476);
+            shared.Map.Add(7960476);
+            var count = (byte)System.Numerics.BitOperations.PopCount((uint)bits);
+            shared.Counts.Add((count, 3));
+            var remaining = QuestReader.Select(stones, shared, [count, 0, 0, 0, 0, (byte)(bits << 5)]);
+            Check(remaining.Length == 3 - count && remaining.All(s => s.ProgressVerified &&
+                (s.CompletionMask & bits << 5) == 0), "同圈采集任意顺序 " + bits);
+            Check(QuestReader.Select(stones, shared).All(s => !s.ProgressVerified), "同圈标记不能证明单件完成");
+        }
+        Check(QuestReader.Select(stones, new(), [1, 0, 0, 0, 0, 0]).All(s => s.Confidence < 80),
+            "采集计数与逐件进度冲突时等待刷新");
+        Check(Search(71021, 7) is [{ Kind: GoalKind.Interact, BaseId: 2015411, AllRequired: false }],
+            "寻找探索辅助机时排除魔导兵器和枯木");
+        Check(Search(69087, 1, missing: true).Single().Kind == GoalKind.Unknown &&
+            Search(71021, 7, wrong: true).Single().Kind == GoalKind.Unknown &&
+            Search(69240, 1).Single().Kind == GoalKind.Unknown && Search(70417, 4).Single().Kind == GoalKind.Unknown,
+            "缺少场景、同名干扰和不明单件要求均保留搜索圈");
         Check(!QuestReader.SearchLayer("QST_JobNin3001_001", "QST_JobNin300") &&
             QuestReader.SearchLayer("QST_JOBNIN300_001", "QST_JobNin300"), "完整任务图层名边界");
         foreach (var invalid in new[] { "寻找并使用", "调查并战斗", "调查后交付", "寻找后等待", "调查解开谜题", "调查后提交" })

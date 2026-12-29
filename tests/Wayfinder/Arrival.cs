@@ -24,8 +24,17 @@ internal static partial class Program
             "同步回执也不在同帧继续");
         Check(stop.Check(start + 200, clear, false, out _) == TravelState.Blocked, "不能继续使用更换后的导航实例");
 
+        var loading = clear with { Realm = new(NavigationState.Loading), Navex = new(NavigationState.Loading) };
+        Check(stop.Check(start + 181, loading, true, out _) == TravelState.Arrived &&
+            WayRoute.Select(loading, false, false) == NavigationEngine.Vnav, "换区后 MTR 正在建图，确认停步后可改用就绪的地面引擎");
+        Check(stop.Check(start + 181, loading, false, out _) == TravelState.Blocked &&
+            stop.Check(start + 181, loading with { Vnav = new(NavigationState.Moving) }, true, out _) == TravelState.Blocked &&
+            stop.Check(start + 181, loading with { Realm = default }, true, out _) == TravelState.Blocked,
+            "建图时更换导航实例、其他路线占用或插件失联仍中止交互");
         var delayed = new TaskCompletionSource();
         var waiting = new ArrivalStop(delayed.Task, start);
+        Check(waiting.Check(start + 181, loading, true, out _) == TravelState.Waiting,
+            "建图状态仍须收到停步确认");
         foreach (var other in new[] { NavigationState.Moving, NavigationState.Calculating,
                      NavigationState.Paused, NavigationState.Unknown })
         {

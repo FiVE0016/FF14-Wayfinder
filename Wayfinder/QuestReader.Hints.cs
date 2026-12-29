@@ -73,7 +73,9 @@ internal sealed unsafe partial class QuestReader
             // Completion on the entire group cannot be inferred from the absence of markers.
             // A count plus *both* complete, identical sets is independent corroboration.
             var marked = pending.Where(s => hints.Active.Contains(s.LevelId)).ToArray();
+            // A shared circle identifies the group, never its individual members.
             var completeSet = remaining > 0 && marked.Length == remaining &&
+                sites.Select(s => s.LevelId).Distinct().Count() == sites.Length &&
                 pending.Count(s => hints.Map.Contains(s.LevelId)) == remaining && marked.All(s => hints.Map.Contains(s.LevelId));
             if (variables.Length == 6 && sites.All(s => s.CompletionMask != 0))
             {

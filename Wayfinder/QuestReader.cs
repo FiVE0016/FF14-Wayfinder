@@ -94,7 +94,8 @@ internal sealed unsafe partial class QuestReader(IDataManager data, IObjectTable
                     data.GetExcelSheet<TerritoryType>(),
                     path => data.GetFile<Lumina.Data.Files.LgbFile>(path),
                     name => data.GetExcelSheet<Lumina.Excel.RawRow>(null, name),
-                    id => data.GetExcelSheet<ENpcResident>().GetRowOrDefault(id)?.Singular.ToString());
+                    id => data.GetExcelSheet<ENpcResident>().GetRowOrDefault(id)?.Singular.ToString(),
+                    id => data.GetExcelSheet<EObjName>().GetRowOrDefault(id)?.Singular.ToString());
                 cachedSites = WithDelivery(row, quest.Sequence, cachedSites, data.GetExcelSheet<Level>(),
                     name => data.GetExcelSheet<Lumina.Excel.RawRow>(null, name),
                     id => data.GetExcelSheet<ENpcResident>().GetRowOrDefault(id)?.Singular.ToString());

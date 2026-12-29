@@ -13,8 +13,11 @@ namespace Wayfinder
 
         internal TravelState Check(long now, NavigationSnapshot state, bool sameProvider, out string reason)
         {
+            // Realm reports Loading only after it has ruled out movement, a route
+            // and a pending query. Its new ground mesh may still be building
+            // when a cross-zone trip hands the remaining walk to another engine.
             if (!sameProvider || state.Navex.Yield || state.Vnav.Yield ||
-                state.Realm.State is not (NavigationState.Idle or NavigationState.Moving) ||
+                state.Realm.State is not (NavigationState.Idle or NavigationState.Moving or NavigationState.Loading) ||
                 state.Realm.Yield && !state.Realm.Own)
             {
                 reason = "导航实例变化、其他路线占用或状态未明，已放弃交互。";
