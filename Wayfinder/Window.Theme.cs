@@ -11,22 +11,22 @@ public sealed partial class Plugin
 
     private static readonly (ImGuiCol Slot, Vector4 Value)[] Palette =
     [
-        (ImGuiCol.WindowBg, new(.012f,.012f,.016f,.985f)),
+        (ImGuiCol.WindowBg, new(.012f,.016f,.022f,.95f)),
         (ImGuiCol.TitleBg, new(.031f,.031f,.035f,.98f)),
         (ImGuiCol.TitleBgActive, new(.036f,.036f,.040f,1)),
-        (ImGuiCol.ChildBg, new(.040f,.040f,.047f,.97f)),
-        (ImGuiCol.PopupBg, new(.047f,.047f,.055f,.995f)),
+        (ImGuiCol.ChildBg, new(.035f,.041f,.052f,.965f)),
+        (ImGuiCol.PopupBg, new(.056f,.062f,.075f,.965f)),
         (ImGuiCol.Text, new(.910f,.903f,.955f,1)),
         (ImGuiCol.TextDisabled, new(.50f,.51f,.62f,1)),
-        (ImGuiCol.Border, new(.30f,.28f,.39f,.56f)),
-        (ImGuiCol.Separator, new(.44f,.39f,.58f,.39f)),
+        (ImGuiCol.Border, new(.31f,.33f,.38f,.68f)),
+        (ImGuiCol.Separator, new(.31f,.33f,.38f,.68f)),
         (ImGuiCol.Header, new(.28f,.20f,.42f,.74f)),
         (ImGuiCol.HeaderHovered, new(.32f,.23f,.48f,.85f)),
         (ImGuiCol.HeaderActive, new(.39f,.26f,.60f,.93f)),
-        (ImGuiCol.Button, new(.107f,.102f,.137f,1)),
+        (ImGuiCol.Button, new(.14f,.15f,.18f,.965f)),
         (ImGuiCol.ButtonHovered, new(.30f,.22f,.45f,1)),
         (ImGuiCol.ButtonActive, new(.42f,.27f,.67f,1)),
-        (ImGuiCol.FrameBg, new(.112f,.107f,.132f,.94f)),
+        (ImGuiCol.FrameBg, new(.10f,.11f,.13f,.965f)),
         (ImGuiCol.FrameBgHovered, new(.23f,.18f,.35f,1)),
         (ImGuiCol.FrameBgActive, new(.31f,.21f,.51f,1)),
         (ImGuiCol.CheckMark, new(.76f,.63f,1,1)),
@@ -46,10 +46,12 @@ public sealed partial class Plugin
     ];
 
     private static uint AccentInk => UiPaint.Ink(UiPart.Accent, 0xFFFFAABF);
-    private static uint TitleInk => UiPaint.Ink(UiPart.Title, 0xFFF8F0F1);
-    private static uint MutedInk => UiPaint.Ink(UiPart.Muted, 0xFFC9BBBA);
-    private static uint LightInk => UiPaint.Ink(UiPart.Text, 0xFFF8F0F1);
-    private static uint RuleInk => UiPaint.Ink(UiPart.Border, 0x6F857090);
+    private static uint TitleInk => UiPaint.Ink(UiPart.Title, 0xFFFCF8F7);
+    private static uint MutedInk => UiPaint.Ink(UiPart.Muted, 0xF2CAC0B8);
+    private static uint LightInk => UiPaint.Ink(UiPart.Text, 0xFFE1D9D8);
+    private static uint SelectedInk => UiPaint.Ink(UiPart.Selected, 0xEB693D4F);
+    private static uint HoverInk => UiPaint.Ink(UiPart.Hover, 0xCD533949);
+    private static uint RuleInk => UiPaint.Ink(UiPart.Border, 0xAB60544F);
 
     private static readonly (View Page, string Label, string Caption, string Number)[] Pages =
     [
@@ -120,6 +122,20 @@ public sealed partial class Plugin
         }
     }
 
+    private static void Gear(Vector2 center, float size, uint ink)
+    {
+        var d = ImGui.GetWindowDrawList();
+        var unit = size / 24;
+        var stroke = Math.Max(1.15f, size * .078f);
+        for (var i = 0; i < 32; i++)
+        {
+            var angle = i * MathF.Tau / 32;
+            d.PathLineTo(center + new Vector2(MathF.Sin(angle), -MathF.Cos(angle)) * (i % 4 < 2 ? 10.7f : 8f) * unit);
+        }
+        d.PathStroke(ink, ImDrawFlags.Closed, stroke);
+        d.AddCircle(center, 3.65f * unit, ink, 24, stroke);
+    }
+
     private long compassRetry;
 
     private void Compass(Vector2 center, float side)
@@ -141,7 +157,7 @@ public sealed partial class Plugin
         }
         d.AddCircle(center, side * .43f, AccentInk, 36, 1.3f);
         Diamond(center, side * .32f, AccentInk);
-        Diamond(center, side * .20f, UiPaint.Ink(UiPart.Rail, 0xFF090909));
+        Diamond(center, side * .20f, UiPaint.Ink(UiPart.Rail, 0xFF050403));
     }
 
     private static void Section(string text, string? help = null)

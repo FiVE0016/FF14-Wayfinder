@@ -72,8 +72,9 @@ public sealed partial class Plugin
         ImGui.PushStyleVar(ImGuiStyleVar.WindowRounding, 0f);
         ImGui.PushStyleVar(ImGuiStyleVar.ChildRounding, em * .27f);
         ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(.52f * em, .41f * em));
-        ImGui.PushStyleVar(ImGuiStyleVar.FrameRounding, em * .17f);
-        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(.9f * em, .66f * em));
+        ImGui.PushStyleVar(ImGuiStyleVar.FrameRounding, em * .18f);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(.7f * em, .66f * em));
+        ImGui.PushStyleVar(ImGuiStyleVar.ChildBorderSize, 1f);
         try
         {
             var visible = ImGui.Begin("WAYFINDER###Wayfinder.Main", ref open, ImGuiWindowFlags.NoCollapse |
@@ -103,7 +104,7 @@ public sealed partial class Plugin
             log.Warning("[WAYFINDER] 显示异常，已隐藏窗口并保留执行进度。{Type}", error.GetType().Name);
             return;
         }
-        finally { ImGui.PopStyleVar(5); ImGui.PopStyleColor(Palette.Length); }
+        finally { ImGui.PopStyleVar(6); ImGui.PopStyleColor(Palette.Length); }
         if (!open && Executing)
         {
             if (options.PluginStopOnly || options.KeepRunningWhenHidden) HideWindow();
@@ -117,11 +118,11 @@ public sealed partial class Plugin
         if (Executing) Note("已隐藏窗口，任务继续。输入 /wf 重新打开，/wf stop 停止。");
     }
 
-    private void PageBody(float em, float height)
+    private void PageBody(float em, float width, float height)
     {
-        var wide = ImGui.GetContentRegionAvail().X > 36 * em;
+        var wide = width > 36 * em;
         var start = ImGui.GetCursorScreenPos().Y;
-        if (MapActive || BatchActive) QueueLine(em);
+        if (MapActive || BatchActive) QueueLine(em, width);
         var reserve = Executing || page == View.Map ? 2.75f * em : page == View.Quests ? 6.8f * em : 0;
         var h = Math.Max(em * 6, height - (ImGui.GetCursorScreenPos().Y - start) - reserve);
         if (page != View.Quests)
@@ -130,7 +131,7 @@ public sealed partial class Plugin
             {
                 View.Settings => "##settings", View.All => "##allQuests",
                 View.Map => "##mapQuests", _ => "##records"
-            }, new Vector2(0,h), true, page is View.All or View.Map ? CatalogFixed : ImGuiWindowFlags.None);
+            }, new Vector2(width,h), true, page is View.All or View.Map ? CatalogFixed : ImGuiWindowFlags.None);
             try
             {
                 if (page == View.Settings) SettingsPage(em);
@@ -138,17 +139,28 @@ public sealed partial class Plugin
                 else Records();
             }
             finally { ImGui.EndChild(); }
-            if (Executing) StopButton(em);
-            else if (page == View.Map) MapButton(em);
+            if (Executing) StopButton(em, width);
+            else if (page == View.Map) MapButton(em, width);
             return;
         }
+        // Both panes scroll independently inside one shared panel. Draw the
+        // panel once so translucent custom colors never stack at the divider.
+        const ImGuiWindowFlags pane = ImGuiWindowFlags.AlwaysUseWindowPadding | ImGuiWindowFlags.NoBackground;
+        var listWidth = wide ? MathF.Round(Math.Clamp(width * .25f, 15 * em, 25 * em)) : 0;
         if (wide)
         {
-            ImGui.BeginChild("##journey", new Vector2(15 * em, h), true);
+            var draw = ImGui.GetWindowDrawList();
+            var a = ImGui.GetCursorScreenPos();
+            var b = a + new Vector2(width, h);
+            var rounding = ImGui.GetStyle().ChildRounding;
+            draw.AddRectFilled(a, b, ImGui.GetColorU32(ImGuiCol.ChildBg), rounding);
+            draw.AddRect(a, b, RuleInk, rounding);
+            draw.AddLine(new(a.X + listWidth, a.Y + .9f * em), new(a.X + listWidth, b.Y - .9f * em), RuleInk);
+            ImGui.BeginChild("##journey", new Vector2(listWidth, h), false, pane);
             try { Journal(false); } finally { ImGui.EndChild(); }
-            ImGui.SameLine();
+            ImGui.SameLine(0, 0);
         }
-        ImGui.BeginChild("##details", new Vector2(0,h), true);
+        ImGui.BeginChild("##details", new Vector2(width - listWidth, h), !wide, wide ? pane : ImGuiWindowFlags.None);
         try
         {
             if (!wide)
@@ -162,11 +174,11 @@ public sealed partial class Plugin
             Details();
         }
         finally { ImGui.EndChild(); }
-        if (Executing) StopButton(em);
+        if (Executing) StopButton(em, width);
         else
         {
             var reason = Footer(wide);
-            var max = ImGui.GetContentRegionAvail().X;
+            var max = width;
             var label = reason;
             if (ImGui.CalcTextSize(label).X > max)
             {
@@ -176,19 +188,19 @@ public sealed partial class Plugin
             ImGui.TextColored(selected == null || context != "" ? Gold : Quiet, label);
             if (ImGui.IsItemHovered()) ImGui.SetTooltip(reason);
 
-            var width = (max - 2 * ImGui.GetStyle().ItemSpacing.X) / 3;
-            RunButton(RouteMode.Lead, width, em);
+            var cell = (max - 2 * ImGui.GetStyle().ItemSpacing.X) / 3;
+            RunButton(RouteMode.Lead, cell, em);
             ImGui.SameLine();
-            RunButton(RouteMode.OneStep, width, em);
+            RunButton(RouteMode.OneStep, cell, em);
             ImGui.SameLine();
             ImGui.PushStyleColor(ImGuiCol.Button, UiPaint.Color(UiPart.Button, new(.32f,.21f,.54f,1)));
-            try { RunButton(RouteMode.Continuous, -1, em); }
+            try { RunButton(RouteMode.Continuous, cell, em); }
             finally { ImGui.PopStyleColor(); }
 
             ImGui.BeginDisabled(!journal.Any(Matches));
             try
             {
-                if (ImGui.Button("自动完成列表内所有任务", new Vector2(-1, 2.05f * em))) StartBatch();
+                if (ImGui.Button("自动完成列表内所有任务", new Vector2(width, 2.05f * em))) StartBatch();
             }
             finally { ImGui.EndDisabled(); }
             if (ImGui.IsItemHovered()) ImGui.SetTooltip("按当前搜索结果依次连续执行，沿用传送、费用与交付设置。暂时做不了的保留在日志里。");
@@ -340,10 +352,10 @@ public sealed partial class Plugin
         if (ImGui.Button("调整设置", new Vector2(7 * ImGui.GetFontSize(),0))) page = View.Settings;
     }
 
-    private void StopButton(float em)
+    private void StopButton(float em, float width)
     {
         ImGui.PushStyleColor(ImGuiCol.Button, UiPaint.Color(UiPart.Button, new(.45f,.16f,.24f,1)));
-        try { if (ImGui.Button("停止执行  /wf stop", new Vector2(-1, 2.1f * em))) Stop("手动停止。"); }
+        try { if (ImGui.Button("停止执行  /wf stop", new Vector2(width, 2.1f * em))) Stop("手动停止。"); }
         finally { ImGui.PopStyleColor(); }
     }
 

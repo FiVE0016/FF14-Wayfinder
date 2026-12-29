@@ -298,18 +298,35 @@ internal static unsafe class Program
                 Check(root.Handle != null && root.Active && !root.Hidden &&
                     root.DC.ChildWindows.Size == (wide ? 2 : 1), "任务视图宽窄布局 " + width);
                 var em = ImGui.GetFontSize();
-                var pad = root.WindowPadding;
-                var rail = MathF.Round(Math.Clamp(width * .195f, em * 12.15f, em * 15.75f));
+                var pad = Math.Clamp(width * .027f, em * .7f, em * 1.7f);
+                var rail = MathF.Round(Math.Clamp(width * .198f, em * 12.8f, em * 15.8f));
+                if (wide)
+                {
+                    var list = root.DC.ChildWindows[0];
+                    var details = root.DC.ChildWindows[1];
+                    var inset = Math.Clamp((width - rail) * .027f, em * .7f, em * 1.7f);
+                    Check((list.Flags & details.Flags & ImGuiWindowFlags.NoBackground) != 0 &&
+                        list.Pos.Y == details.Pos.Y && list.Size.Y == details.Size.Y &&
+                        Math.Abs(list.Pos.X + list.Size.X - details.Pos.X) <= 1,
+                        "同一任务面板用分隔线衔接两个滚动区域");
+                    Check(Math.Abs(list.Pos.X - root.Pos.X - rail - inset) <= 1 &&
+                        Math.Abs(details.Pos.X + details.Size.X - root.Pos.X - width + inset) <= 2 &&
+                        Math.Abs(list.Pos.Y - root.Pos.Y - 7.02f * em) <= 1, "侧栏和双行标题保留一致边距");
+                    var waves = 0;
+                    foreach (var v in root.DrawList.VtxBuffer.AsSpan())
+                        if (v.Col == 0xD6FFAABF) ++waves;
+                    Check(waves >= 65 * 5, "页标题绘制多层完整主题波纹");
+                }
                 Vector2 Tab(int index)
                 {
                     if (!wide)
-                        return root.Pos + new Vector2(pad.X + (index + .5f) * (root.Size.X - pad.X * 2) / 5,
+                        return root.Pos + new Vector2(pad + (index + .5f) * (root.Size.X - pad * 2) / 5,
                             (2.55f + 1.07f) * em);
-                    var brand = Math.Clamp(root.Size.Y * .117f, 3.6f * em, 5.3f * em);
-                    var section = Math.Clamp(root.Size.Y * .045f, 1.62f * em, 2.25f * em);
+                    var brand = Math.Clamp(root.Size.Y * .117f, 2.6f * em, 5.3f * em);
+                    var section = Math.Min(root.Size.Y * .046f, 2.14f * em);
                     var slot = Math.Min(3.42f * em, (root.Size.Y - brand - 2 * section - 2.95f * em) / 5);
                     return root.Pos + new Vector2(rail * .5f,
-                        brand + .35f * em + section * (index >= 3 ? 2 : 1) + slot * (index + .5f));
+                        brand + .13f * em + section * (index >= 3 ? 2 : 1) + slot * (index + .5f));
                 }
                 foreach (var (index, name, marker) in new[]
                     { (1,"All","任务完成情况"), (2,"Map","自动完成当前地图所有任务"),
@@ -372,8 +389,11 @@ internal static unsafe class Program
             Check((topWindow.Flags & ImGuiWindowFlags.NoTitleBar) != 0, "主窗口没有重叠的系统标题栏");
             void TopClick(float offset)
             {
-                var target = topWindow.Pos + new Vector2(topWindow.Size.X - topWindow.WindowPadding.X, 0) +
-                    new Vector2(-offset, 1.62f) * ImGui.GetFontSize();
+                var em = ImGui.GetFontSize();
+                var rail = MathF.Round(Math.Clamp(topWindow.Size.X * .198f, em * 12.8f, em * 15.8f));
+                var pad = Math.Clamp((topWindow.Size.X - rail) * .027f, em * .7f, em * 1.7f);
+                var target = topWindow.Pos + new Vector2(topWindow.Size.X - pad, 0) +
+                    new Vector2(-offset, 1.725f) * em;
                 io.AddMousePosEvent(target.X, target.Y); Render(840); Render(840);
                 io.AddMouseButtonEvent(0,true); Render(840);
                 io.AddMouseButtonEvent(0,false); Render(840);
@@ -381,15 +401,15 @@ internal static unsafe class Program
             TopClick(12);
             io.AddInputCharacter('7'); Render(840);
             Check(Get("filter") as string == "7", "顶栏搜索直接筛选已接任务");
-            TopClick(3.89f);
+            TopClick(4.105f);
             Check(Get("page").ToString() == "Settings", "顶栏快捷打开设置");
-            TopClick(6.04f);
+            TopClick(6.655f);
             Check(Get("page").ToString() == "Records", "顶栏快捷打开记录");
             TopClick(12);
             io.AddInputCharacter('2'); Render(840);
             Check(Get("page").ToString() == "All" && filters.GetField("Text", all)!.GetValue(Get("allView")) as string == "2" &&
                 Get("filter") as string == "7", "在记录页输入转到全部任务检索，保留已接搜索词");
-            TopClick(3.89f);
+            TopClick(4.105f);
             Set("filter", "");
             Set("allView", Activator.CreateInstance(filters)!);
             command("/wf", "");
@@ -546,8 +566,8 @@ internal static unsafe class Program
                 return false;
             }
             var defaultFrame = Render(840);
-            Check(HasInk(defaultFrame, 0xFA090909) && HasInk(defaultFrame, 0xFA090808),
-                "默认侧栏和顶栏使用近黑色");
+            Check(HasInk(defaultFrame, 0xF6050403) && HasInk(defaultFrame, 0x5713100E),
+                "默认侧栏与顶栏使用黑灰底色");
             var prior = Get("options");
             saveColors(palette);
             Check(config.Saved == Get("options") && Colors(prior).Count == 0 &&
@@ -560,7 +580,7 @@ internal static unsafe class Program
                     "窗口实际呈现自定义颜色和透明度 " + key);
             saveColors([]);
             var resetWindow = Render(840);
-            Check(HasInk(resetWindow, 0xFA090909) && !HasInk(resetWindow, palette["0.Rail"]) &&
+            Check(HasInk(resetWindow, 0xF6050403) && !HasInk(resetWindow, palette["0.Rail"]) &&
                 Colors(config.Saved!).Count == 0, "清除覆盖后恢复原主题并保存");
             var beforeSpeed = Get("options");
             var speedControl = Render(840).DC.ChildWindows[0].DC.CursorStartPos + new Vector2(8, .55f) * ImGui.GetFontSize();
@@ -581,8 +601,11 @@ internal static unsafe class Program
                 command("/wf", "");
                 Render(width);
                 var frame = Render(width);
-                var where = frame.Pos + new Vector2(frame.Size.X - frame.WindowPadding.X - .75f * ImGui.GetFontSize(),
-                    (width > 600 ? 1.62f : 1.275f) * ImGui.GetFontSize());
+                var em = ImGui.GetFontSize();
+                var rail = width > 600 ? MathF.Round(Math.Clamp(width * .198f, em * 12.8f, em * 15.8f)) : 0;
+                var pad = Math.Clamp((width - rail) * .027f, em * .7f, em * 1.7f);
+                var where = frame.Pos + new Vector2(width - pad - (width > 600 ? 1.275f : .87f) * em,
+                    (width > 600 ? 1.725f : 1.275f) * em);
                 io.AddMousePosEvent(where.X, where.Y); Render(width); Render(width);
                 io.AddMouseButtonEvent(0,true); Render(width);
                 io.AddMouseButtonEvent(0,false); Render(width);

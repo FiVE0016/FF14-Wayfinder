@@ -315,10 +315,9 @@ public sealed partial class Plugin
         finally { ImGui.PopID(); }
     }
 
-    private void QueueLine(float em)
+    private void QueueLine(float em, float room)
     {
         var message = BatchActive ? BatchStatus : mapStatus;
-        var room = ImGui.GetContentRegionAvail().X;
         var shortText = message;
         if (ImGui.CalcTextSize(message).X > room)
             shortText = message[..Math.Clamp((int)(room / em) - 1, 1, message.Length)] + "…";
@@ -326,13 +325,13 @@ public sealed partial class Plugin
         if (ImGui.IsItemHovered()) ImGui.SetTooltip(message);
     }
 
-    private void MapButton(float em)
+    private void MapButton(float em, float width)
     {
         ImGui.BeginDisabled(catalog?.Ready != true || catalogArea == 0 || catalogOwner == 0 ||
             !catalog.Rows.Any(q => q.Territory == catalogArea && !q.Completed && (q.Accepted || q.CanOffer)));
         try
         {
-            if (ImGui.Button("自动完成当前地图所有任务", new Vector2(-1, 2.1f * em))) StartMap();
+            if (ImGui.Button("自动完成当前地图所有任务", new Vector2(width, 2.1f * em))) StartMap();
         }
         finally { ImGui.EndDisabled(); }
         if (ImGui.IsItemHovered())

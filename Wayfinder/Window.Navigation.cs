@@ -11,10 +11,10 @@ public sealed partial class Plugin
         BatchActive && !run.Active ? "批量执行" : Stage(run.State);
 
     private static bool RailLayout(float width, float height, float em) =>
-        width >= 47 * em && height >= 25 * em;
+        width >= 46 * em && height >= 26 * em;
 
     private static float RailWidth(float width, float em) =>
-        MathF.Round(Math.Clamp(width * .195f, em * 12.15f, em * 15.75f));
+        MathF.Round(Math.Clamp(width * .198f, em * 12.8f, em * 15.8f));
 
     // Keep navigation, header and footer in the same root window as before.
     // The scroll owners, layout storage keys and popup parents stay unchanged.
@@ -28,19 +28,21 @@ public sealed partial class Plugin
         var full = available + pad * 2;
         var rail = RailLayout(full.X, full.Y, em);
         var railWidth = rail ? RailWidth(full.X, em) : 0;
-        var inset = pad.X;
         var left = outer.X + railWidth;
         var extent = full.X - railWidth;
-        var bar = Math.Max(ImGui.GetFrameHeight() + .7f * em, rail ? 3.24f * em : 2.55f * em);
-        var heading = rail ? 2.8f * em : 2.14f * em;
-        var foot = full.Y >= 28 * em ? 2.04f * em : 0;
+        var inset = Math.Clamp(extent * .027f, em * .7f, em * 1.7f);
+        var rowHeight = Math.Max(ImGui.GetFrameHeight() + .72f * em, 2.36f * em);
+        var bar = rail ? Math.Max(rowHeight, Math.Clamp(full.Y * .072f, 2.85f * em, 3.45f * em))
+            : Math.Max(rowHeight, 2.55f * em);
+        var heading = rail ? Math.Clamp(full.Y * .076f, 2.35f * em, 3.45f * em) : 2.14f * em;
+        var foot = full.Y >= 28 * em ? 2.2f * em : 0;
         if (rail) DrawRail(outer, new(railWidth, full.Y), em);
         var top = new Vector2(left, outer.Y);
         Toolbar(top, extent, bar, inset, em, rail);
         if (!open) return;
         var row = new Vector2(left + inset, outer.Y + bar);
         var width = extent - 2 * inset;
-        if (rail) PageHeading(row, width, heading, em);
+        if (rail) PageHeading(new(left, row.Y), extent, heading, inset, em);
         else CompactTabs(row, width, heading, em);
         if (ImGui.IsMouseClicked(ImGuiMouseButton.Left) && ImGui.IsWindowHovered() && !ImGui.IsAnyItemHovered() &&
             ImGui.IsMouseHoveringRect(top, top + new Vector2(extent, bar + heading)) &&
@@ -53,71 +55,91 @@ public sealed partial class Plugin
             var pen = ImGui.GetWindowDrawList();
             pen.AddLine(new(left, bottom), new(left + extent, bottom), RuleInk);
             var mid = bottom + foot * .5f;
-            Diamond(new(row.X + .33f * em, mid), .23f * em, Executing ? UiPaint.Ink(UiPart.Accent, 0xFFE7D98D) : AccentInk);
+            var eye = new Vector2(row.X + .42f * em, mid);
+            var offset = new Vector2(.42f * em, 0);
+            var lift = new Vector2(.19f, .34f) * em;
+            var color = Executing ? AccentInk : MutedInk;
+            pen.AddBezierCubic(eye - offset, eye - lift, eye + new Vector2(lift.X, -lift.Y), eye + offset, color, 1.2f);
+            pen.AddBezierCubic(eye + offset, eye + lift, eye - new Vector2(lift.X, -lift.Y), eye - offset, color, 1.2f);
+            pen.AddCircle(eye, .13f * em, color, 14, 1.2f);
             var text = $"已接 {journal.Length} 项";
-            Caption(new(row.X + 1.1f * em, mid), text, MutedInk);
             var region = catalogArea == 0 ? "" : Region(catalogArea);
-            if (region.Length > 0 && ImGui.CalcTextSize(region).X < width - ImGui.CalcTextSize(text).X - 5 * em)
-                Caption(new(row.X + width, mid), region, MutedInk, 1);
+            var command = alias ? "/wf" : "/wayfinder";
+            var divider = row.X + width - ImGui.CalcTextSize(command).X - em * .85f;
+            Caption(new(row.X + width, mid), command, LightInk, 1);
+            pen.AddLine(new(divider, mid - .4f * em), new(divider, mid + .4f * em), RuleInk);
+            if (region.Length > 0 && ImGui.CalcTextSize(region).X + ImGui.CalcTextSize(text).X < divider - row.X - 5 * em)
+                text += "    ·    " + region;
+            Caption(new(row.X + 1.42f * em, mid), text, LightInk);
         }
         var body = Pixel(row + new Vector2(0, heading + (rail ? .12f : .56f) * em));
         ImGui.SetCursorScreenPos(body);
         ImGui.BeginGroup();
-        try { PageBody(em, bottom - body.Y - .63f * em); }
-        finally { ImGui.EndGroup(); }
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(.9f * em, full.Y < 28 * em ? .66f * em : .9f * em));
+        try { PageBody(em, width, bottom - body.Y - .58f * em); }
+        finally { ImGui.PopStyleVar(); ImGui.EndGroup(); }
     }
 
     private void DrawRail(Vector2 pos, Vector2 size, float em)
     {
         var draw = ImGui.GetWindowDrawList();
         var bottom = pos + size;
-        var left = pos.X + em * .65f;
-        var right = bottom.X - em * .65f;
-        var brand = Math.Clamp(size.Y * .117f, 3.6f * em, 5.3f * em);
+        var left = pos.X + em * .64f;
+        var right = bottom.X - em * .64f;
+        var compact = size.Y < 30 * em;
+        var brand = Math.Clamp(size.Y * .117f, 2.6f * em, 5.3f * em);
         var mid = pos.Y + .5f * brand;
-        draw.AddRectFilled(pos, bottom, UiPaint.Ink(UiPart.Rail, 0xFA090909));
+        draw.AddRectFilled(pos, bottom, UiPaint.Ink(UiPart.Rail, 0xF6050403));
         draw.AddRectFilledMultiColor(pos, pos + new Vector2(size.X, brand),
-            UiPaint.Ink(UiPart.Decoration, 0x286E3F69), UiPaint.Ink(UiPart.Decoration, 0x164A2C40), 0, 0);
+            UiPaint.Ink(UiPart.Decoration, 0x56502840), UiPaint.Ink(UiPart.Decoration, 0x30442236), 0, 0);
         draw.AddLine(new(bottom.X - 1, pos.Y), bottom - Vector2.UnitX, RuleInk);
         draw.AddLine(new(left, pos.Y + brand), new(right, pos.Y + brand), RuleInk);
-        var iconSize = Math.Min(brand * .69f, size.X * .23f);
-        var mark = new Vector2(left + .5f * iconSize, mid);
-        Compass(mark, iconSize);
-        var start = left + iconSize + .56f * em;
-        Caption(new(start, mid - .62f * em), "WAYFINDER", TitleInk);
-        Caption(new(start, mid + .65f * em), "任务导航", MutedInk);
-        var cursor = pos.Y + brand + .35f * em;
-        var section = Math.Clamp(size.Y * .045f, 1.62f * em, 2.25f * em);
+        var iconSize = Math.Min(brand * .72f, size.X * .25f);
+        Compass(new(left + .18f * em + .5f * iconSize, mid), iconSize);
+        var start = left + iconSize + .6f * em;
+        Caption(new(start, mid - (compact ? 0 : .61f * em)), "WAYFINDER", TitleInk);
+        if (!compact)
+            Caption(new(start, mid + .65f * em), "任务导航", UiPaint.Ink(UiPart.Muted, 0xFFFFCCDF));
+        var cursor = pos.Y + brand + .13f * em;
+        var section = compact ? .38f * em : Math.Min(em * 2.14f, size.Y * .046f);
         var slot = Math.Min(3.42f * em, (size.Y - brand - 2 * section - 2.95f * em) / Pages.Length);
         foreach (var (target, label, _, number) in Pages)
         {
             if (target is View.Quests or View.Settings)
             {
-                var group = target == View.Quests ? "任务" : "工具与帮助";
-                var axis = cursor + section * .5f;
-                Caption(new(left + .58f * em, axis), group, MutedInk);
-                draw.AddLine(new(left + ImGui.CalcTextSize(group).X + 1.23f * em, axis), new(right, axis), RuleInk);
+                var axis = cursor + section * .54f;
+                if (!compact)
+                {
+                    var group = target == View.Quests ? "任务" : "工具与帮助";
+                    Caption(new(left + .65f * em, axis), group, MutedInk);
+                    draw.AddLine(new(left + ImGui.CalcTextSize(group).X + 1.33f * em, axis),
+                        new(right - .56f * em, axis), RuleInk);
+                }
+                else if (target != View.Quests)
+                    draw.AddLine(new(left + .55f * em, axis), new(right - .55f * em, axis), RuleInk);
                 cursor += section;
             }
-            var lo = Pixel(new(left, cursor + .13f * em));
-            var hi = Pixel(new(right, cursor + slot - .13f * em));
+            var lo = new Vector2(left, cursor);
+            var hi = new Vector2(right, cursor + slot * .91f);
             ImGui.SetCursorScreenPos(lo);
             if (ImGui.InvisibleButton("##view" + number, hi - lo)) page = target;
             var hover = ImGui.IsItemHovered() || ImGui.IsItemFocused();
             var active = page == target;
-            if (active || hover)
-                draw.AddRectFilled(lo, hi, active ? UiPaint.Ink(UiPart.Selected, 0xE766394D) :
-                    UiPaint.Ink(UiPart.Hover, 0xA1533949), .23f * em);
-            if (active) draw.AddRectFilled(lo + new Vector2(0,.46f * em),
-                new(lo.X + Math.Max(2, .17f * em), hi.Y - .46f * em), AccentInk);
             var center = (lo.Y + hi.Y) * .5f;
-            Mark(target, new(left + 1.31f * em, center), 1.13f * em, active ? AccentInk : LightInk);
-            Caption(new(left + 2.6f * em, center), label, active || hover ? LightInk : UiPaint.Ink(UiPart.Text, 0xFFE3DDDF));
-            Caption(new(right - .6f * em, center), number, active ? LightInk : MutedInk, 1);
+            if (active || hover)
+                draw.AddRectFilled(lo, hi, active ? SelectedInk : HoverInk, .24f * em);
+            if (active)
+                draw.AddRectFilled(new(left, center - slot * .28f), new(left + .19f * em, center + slot * .28f), AccentInk, .1f * em);
+            Mark(target, new(left + 1.3f * em, center), 1.12f * em, active ? AccentInk : hover ? TitleInk : LightInk);
+            var labelX = left + 2.49f * em;
+            var numberX = right - .38f * em - ImGui.CalcTextSize(number).X;
+            Caption(new(labelX, center), label, active || hover ? TitleInk : LightInk);
+            if (labelX + ImGui.CalcTextSize(label).X + .32f * em <= numberX)
+                Caption(new(numberX, center), number, active ? TitleInk : MutedInk);
             cursor += slot;
         }
-        draw.AddLine(new(left, bottom.Y - 2.06f * em), new(right, bottom.Y - 2.06f * em), RuleInk);
-        Caption(new(left + .58f * em, bottom.Y - 1.03f * em), BuildLabel, MutedInk);
+        draw.AddLine(new(left, bottom.Y - 2.2f * em), new(right, bottom.Y - 2.2f * em), RuleInk);
+        Caption(new(left + .55f * em, bottom.Y - .97f * em), BuildLabel, MutedInk);
     }
 
     private void CompactTabs(Vector2 pos, float width, float height, float em)
@@ -132,7 +154,7 @@ public sealed partial class Plugin
             if (ImGui.InvisibleButton("##view" + number, hi - lo)) page = target;
             var active = page == target;
             if (active || ImGui.IsItemHovered())
-                draw.AddRectFilled(lo, hi, UiPaint.Ink(active ? UiPart.Selected : UiPart.Hover, 0xA1533949), .2f * em);
+                draw.AddRectFilled(lo, hi, active ? SelectedInk : HoverInk, .2f * em);
             Caption((lo + hi) * .5f, label, active ? AccentInk : LightInk, .5f);
             if (active) draw.AddLine(new(lo.X, hi.Y), hi, AccentInk, 2);
         }
@@ -146,46 +168,57 @@ public sealed partial class Plugin
         var mid = top.Y + height * .5f;
         var left = top.X + inset;
         var right = top.X + extent - inset;
-        draw.AddRectFilled(top, top + new Vector2(extent, height), UiPaint.Ink(UiPart.Header, 0xFA090808));
-        draw.AddLine(new(top.X, top.Y + height), top + new Vector2(extent, height), RuleInk);
+        draw.AddRectFilled(top, top + new Vector2(extent, height), UiPaint.Ink(UiPart.Header, 0x5713100E));
+        draw.AddLine(new(top.X, top.Y + height - 1), top + new Vector2(extent, height - 1), RuleInk);
         if (rail)
         {
-            var badge = new Vector2(left + em * .90f, mid);
-            draw.AddRectFilled(badge - new Vector2(.9f * em), badge + new Vector2(.9f * em), UiPaint.Ink(UiPart.Selected, 0xCE60324C), .32f * em);
+            var badge = new Vector2(left + em * .935f, mid);
+            draw.AddRectFilled(badge - new Vector2(.935f * em), badge + new Vector2(.935f * em), HoverInk, .3f * em);
             Mark(page, badge, 1.06f * em, AccentInk);
         }
         else Compass(new(left + .92f * em, mid), em * 1.88f);
-        left += 2.35f * em;
+        left += 2.42f * em;
         var state = StatusLabel;
         Caption(new(left, mid), state, Executing ? UiPaint.Ink(UiPart.Accent, 0xFFE7D98D) : LightInk);
         left += ImGui.CalcTextSize(state).X + .75f * em;
-        var close = new Vector2(right - .75f * em, mid);
-        ImGui.SetCursorScreenPos(Pixel(close - new Vector2(.87f * em)));
-        if (ImGui.InvisibleButton("##closeWayfinder", new Vector2(1.74f * em))) open = false;
-        var hovered = ImGui.IsItemHovered();
-        if (hovered) ImGui.SetTooltip("关闭 WAYFINDER");
-        var cross = new Vector2(.31f * em);
-        draw.AddLine(close - cross, close + cross, hovered ? AccentInk : LightInk, 1.35f);
+        var slot = rail ? Math.Clamp(extent * .05f, em * 2.02f, em * 2.55f) : 1.74f * em;
+        var close = new Vector2(right - slot * .5f, mid);
+        bool Tool(string id, Vector2 center, string hint, bool active = false)
+        {
+            ImGui.SetCursorScreenPos(Pixel(center - new Vector2(.87f * em)));
+            var clicked = ImGui.InvisibleButton(id, new Vector2(1.74f * em));
+            if (ImGui.IsItemHovered() && ImGui.IsMouseHoveringRect(ImGui.GetItemRectMin(), ImGui.GetItemRectMax()))
+                ImGui.SetTooltip(hint);
+            if (active || ImGui.IsItemHovered() || ImGui.IsItemFocused())
+                draw.AddRectFilled(center - new Vector2(.83f * em), center + new Vector2(.83f * em),
+                    active ? SelectedInk : HoverInk, .21f * em);
+            return clicked;
+        }
+        if (Tool("##closeWayfinder", close, "关闭 WAYFINDER")) open = false;
+        var cross = new Vector2(.315f * em);
+        var ink = ImGui.IsItemHovered() ? TitleInk : LightInk;
+        draw.AddLine(close - cross, close + cross, ink, 1.35f);
         cross.X *= -1;
-        draw.AddLine(close - cross, close + cross, hovered ? AccentInk : LightInk, 1.35f);
-        right -= 2.4f * em;
-        draw.AddLine(new(right, mid - .57f * em), new(right, mid + .57f * em), RuleInk);
-        right -= .64f * em;
+        draw.AddLine(close - cross, close + cross, ink, 1.35f);
+        right -= slot;
+        draw.AddLine(new(right, mid - .6f * em), new(right, mid + .6f * em), RuleInk);
+        right -= .28f * em;
         if (rail)
         {
             foreach (var action in Shortcuts)
             {
-                var at = new Vector2(right - em * .85f, mid);
-                ImGui.SetCursorScreenPos(Pixel(at - new Vector2(.83f * em)));
-                if (ImGui.InvisibleButton(action == View.Settings ? "##settingsShortcut" : "##logShortcut",
-                    new Vector2(1.66f * em))) page = action;
-                var hot = ImGui.IsItemHovered();
-                if (hot) ImGui.SetTooltip(action == View.Settings ? "设置" : "执行记录");
-                Mark(action, at, em, hot || page == action ? AccentInk : MutedInk);
-                right -= 2.15f * em;
+                var at = new Vector2(right - slot * .5f, mid);
+                var settings = action == View.Settings;
+                if (Tool(settings ? "##settingsShortcut" : "##logShortcut", at, settings ? "设置" : "执行记录", page == action))
+                    page = action;
+                var color = page == action ? AccentInk : ImGui.IsItemHovered() ? TitleInk : LightInk;
+                if (settings) Gear(at, 1.08f * em, color);
+                else Mark(action, at, 1.08f * em, color);
+                right -= slot;
             }
         }
-        var searchWidth = Math.Min(17.5f * em, right - left);
+        right -= .38f * em;
+        var searchWidth = Math.Min(17f * em, right - left);
         if (searchWidth > 6 * em)
         {
             var start = right - searchWidth;
@@ -216,39 +249,80 @@ public sealed partial class Plugin
                 }
             }
             finally { ImGui.PopStyleVar(); }
+            var border = ImGui.IsItemActive() ? AccentInk : RuleInk;
+            draw.AddRect(ImGui.GetItemRectMin(), ImGui.GetItemRectMax(), border, .24f * em);
             draw.AddCircle(a, em * .285f, MutedInk, 18, 1.2f);
             draw.AddLine(a + new Vector2(.21f * em), a + new Vector2(.48f * em), MutedInk, 1.2f);
         }
     }
 
-    private void PageHeading(Vector2 pos, float width, float height, float em)
+    private void PageHeading(Vector2 start, float width, float height, float pad, float em)
     {
-        var d = ImGui.GetWindowDrawList();
-        var mid = pos.Y + height * .5f;
-        var (_, title, subtitle, _) = Pages[(int)page];
-        Caption(new(pos.X, mid), title, TitleInk);
-        var dot = pos.X + ImGui.CalcTextSize(title).X + .81f * em;
-        Diamond(new(dot, mid), .14f * em, AccentInk);
-        Caption(new(dot + .69f * em, mid), subtitle, MutedInk);
-
-        // Contour lines and a compass point echo the mark without covering the title.
-        var clear = dot + 2 * em + ImGui.CalcTextSize(subtitle).X;
-        var span = Math.Min(width * .48f, pos.X + width - clear);
-        if (span < 5 * em) return;
-        var edge = pos.X + width;
-        var origin = edge - span;
-        for (var line = 0; line < 8; line++)
+        var draw = ImGui.GetWindowDrawList();
+        var (_, title, hint, _) = Pages[(int)page];
+        var end = start + new Vector2(width, height);
+        var text = start + new Vector2(pad + .65f * em, .5f * height);
+        var left = text.X + ImGui.CalcTextSize(title).X + 1.28f * em;
+        var subWidth = ImGui.CalcTextSize(hint).X;
+        var showSub = left + subWidth <= end.X - pad;
+        var patternX = Math.Max(left + (showSub ? subWidth : 0) + em, start.X + width * .55f);
+        draw.PushClipRect(start, end, true);
+        try
         {
-            Vector2 prev = new(origin, mid);
-            for (var j = 1; j <= 42; j++)
+            var tint = UiPaint.Ink(UiPart.Decoration, (AccentInk & 0xFFFFFF) | 0xD6000000);
+            draw.AddRectFilledMultiColor(start, end, 0, WithOpacity(tint, .19f), 0, 0);
+            if (end.X - patternX >= 3 * em)
+                DrawContours(new(patternX, start.Y), end, tint);
+            draw.AddRectFilled(new(start.X + pad, text.Y - .5f * em),
+                new(start.X + pad + .17f * em, text.Y + .5f * em), AccentInk);
+            Caption(text, title, TitleInk);
+            if (showSub)
             {
-                float t = j / 42f;
-                var point = new Vector2(origin + t * span,
-                    mid + (.36f * MathF.Sin(t * 8 - .31f * line) + .17f * (line - 3.5f)) * em * t);
-                d.AddLine(prev, point, UiPaint.Ink(UiPart.Decoration, 0x00F99DBFu | ((uint)(13 + 70 * t) << 24)));
-                prev = point;
+                draw.AddCircleFilled(new(left - .62f * em, text.Y), .085f * em, AccentInk, 8);
+                Caption(new(left, text.Y), hint, MutedInk);
             }
         }
-        Diamond(new(edge - span * .21f, mid), .19f * em, AccentInk);
+        finally { draw.PopClipRect(); }
+    }
+
+    private static uint WithOpacity(uint color, float fraction) =>
+        color & 0xffffffu | (uint)MathF.Round((color >> 24) * fraction) << 24;
+
+    private static void DrawContours(Vector2 a, Vector2 b, uint ink)
+    {
+        var draw = ImGui.GetWindowDrawList();
+        var w = b.X - a.X;
+        var h = b.Y - a.Y;
+        var dim = WithOpacity(ink, .39f);
+        Span<Vector2> points = stackalloc Vector2[ContourSamples];
+        for (var row = 0; row < Contours.Length; ++row)
+        {
+            var profile = Contours[row];
+            for (var i = 0; i < ContourSamples; ++i)
+                points[i] = new(a.X + w * i / (ContourSamples - 1), a.Y + profile[i] * h);
+            draw.AddPolyline(ref points[0], ContourSamples, row % 5 == 0 ? ink : dim, ImDrawFlags.None, 1f);
+        }
+        var fade = WithOpacity(UiPaint.Ink(UiPart.Window, 0xF4050403), (ink >> 24) / 255f);
+        draw.AddRectFilledMultiColor(a, new(a.X + w * .38f, b.Y), fade, 0, 0, fade);
+    }
+
+    private const int ContourSamples = 65;
+    private static readonly float[][] Contours = CreateContours();
+    private static float[][] CreateContours()
+    {
+        var data = new float[22][];
+        for (var row = 0; row < data.Length; ++row)
+        {
+            var values = data[row] = new float[ContourSamples];
+            var y = (row - 3) / 15f;
+            for (var i = 0; i < values.Length; ++i)
+            {
+                var u = (float)i / (ContourSamples - 1);
+                values[i] = y + .205f * MathF.Sin(u * 7.75f + y - 1f)
+                    + .078f * MathF.Sin(18f * u - y * 2) + .032f * MathF.Cos(41f * u + y * 3.7f)
+                    + .014f * MathF.Sin(59f * u - y);
+            }
+        }
+        return data;
     }
 }
