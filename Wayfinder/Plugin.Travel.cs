@@ -172,7 +172,7 @@ public sealed partial class Plugin
             }
         }
 
-        var result = nav.Move(position, goal.Position, Expedition.Tolerance(goal), now);
+        var result = nav.Move(position, goal, now);
         if (result == TravelState.Blocked) Stop(nav.Status);
         else Note(nav.Status);
     }
@@ -486,7 +486,7 @@ public sealed partial class Plugin
             trip.ContinueOnFoot();
             Note("已确认下马，继续步行至当前目标。");
         }
-        var travel = nav.Move(position, trip.Target.Position, Expedition.Tolerance(trip.Target), now);
+        var travel = nav.Move(position, trip.Target, now);
         if (travel == TravelState.Blocked) { Stop(nav.Status); return false; }
         if (travel == TravelState.Arrived) return true;
         Note(nav.Status);

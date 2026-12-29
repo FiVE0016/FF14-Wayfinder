@@ -17,6 +17,48 @@ internal static partial class Program
         Check(!WayRoute.ValidPath([new(4, 10, 5)], point, 2), "拒绝不同楼层");
         Check(!WayRoute.ValidPath([new(float.PositiveInfinity, 3, 5), point], point, 2), "拒绝非法途经点");
         Check(WayRoute.ValidPath([new(3, 2, 4), point], point, 1), "合法地面路线");
+        var landing = new GroundLanding();
+        Check(!landing.Waiting(point, 0) && !landing.Displaced(point, point + new Vector3(0, 2, 0), 10),
+            "正常步行误差不触发落点等待");
+        var launch = new Vector3(146.425f, .982f, 5);
+        var middle = new Vector3(166.492f, 28.014f, 5);
+        var top = new Vector3(186.46f, 55.999f, 5);
+        var landed = new Vector3(215.7f, 63.602f, 5);
+        Check(landing.Displaced(launch, middle, 1250) && landing.Waiting(top, 2496) &&
+              landing.Waiting(landed, 3775) && landing.Waiting(landed + new Vector3(.1f, 0, 0), 4324) &&
+              !landing.Waiting(landed, 4325) && !landing.Waiting(launch, 4500),
+            "实测升降位移超过三秒，稳定后才重算，轻微抖动不推迟恢复");
+        Check(landing.Displaced(launch, launch + new Vector3(0, 2.1f, 0), 5000) &&
+              landing.Waiting(launch, 5001), "只改变高度也要重新核对落点");
+        landing = default;
+        Check(!landing.Waiting(launch, 5002), "停止或换目标后清空落点等待");
+        var counter = new Objective(1049154, 0, "柜台", 1186, new(320.274f, 52.4166f, 211.323f), GoalKind.Talk, 90, "");
+        var start = new Vector3(-156.808f, 2.2f, 227.496f);
+        var radius = Expedition.Tolerance(counter);
+        Check(WayRoute.CanApproach(counter) && WayRoute.CanApproach(counter with { Kind = GoalKind.TurnIn }),
+            "任务对话和交付允许寻找附近可达站位");
+        Check(!WayRoute.CanApproach(counter with { Kind = GoalKind.Visit }) &&
+              !WayRoute.CanApproach(counter with { Kind = GoalKind.Interact }) &&
+              !WayRoute.CanApproach(counter with { Kind = GoalKind.Special }) &&
+              !WayRoute.CanApproach(counter with { GateTo = 1224 }) &&
+              !WayRoute.CanApproach(counter with { Confidence = 79 }) &&
+              !WayRoute.CanApproach(counter with { DataId = 0 }), "不更改触发点、特殊动作、区域入口或不明确的目标");
+        var partial = new Vector3(322.5f, 52.5f, 214.25f);
+        Check(!WayRoute.ValidPath([start, partial], counter.Position, radius), "实测柜台外侧残缺路线仍拒绝直走");
+        var ring = new HashSet<Vector3>();
+        for (var i = 0; i < 8; i++)
+        {
+            var candidate = WayRoute.ApproachPoint(start, counter.Position, radius, i);
+            Check(candidate is { } v && ring.Add(v) && v.Y == counter.Position.Y &&
+                  Vector3.Distance(v, counter.Position) is > 2.4f and < 2.6f &&
+                  WayRoute.ValidPath([start, v], counter.Position, radius) &&
+                  !WayRoute.ValidPath([start, v + new Vector3(0, 4, 0)], counter.Position, radius),
+                  $"站位 {i} 独立且到达范围仍以实际角色为准");
+        }
+        Check(WayRoute.ApproachPoint(start, counter.Position, radius, -1) == null &&
+              WayRoute.ApproachPoint(start, counter.Position, radius, 8) == null &&
+              WayRoute.ApproachPoint(start, counter.Position, float.NaN, 1) == null &&
+              WayRoute.ApproachPoint(new(float.NaN), counter.Position, radius, 0) == null, "无效或已用尽站位时交还原重算流程");
         Check(CombatApproach.MatchesSuffix([Vector3.Zero, point], [point]), "路线推进后仍归属本次移动");
         Check(!CombatApproach.MatchesSuffix([Vector3.Zero, point], [Vector3.Zero]), "拒绝与预期终点不符的路线");
         Check(!CombatApproach.MatchesSuffix([point], []), "空路径不属于本次移动");

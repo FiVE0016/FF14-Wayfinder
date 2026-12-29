@@ -40,6 +40,35 @@ namespace Wayfinder
         }
     }
 
+    // A lift or launch pad may keep carrying the player after the event
+    // flag clears. Wait for the landing instead of spending route retries
+    // on paths whose starting point is already out of date.
+    internal struct GroundLanding
+    {
+        private Vector3 anchor;
+        private long until;
+        internal bool Displaced(Vector3 start, Vector3 current, long now)
+        {
+            if (Vector3.DistanceSquared(start, current) <= 4f) return false;
+            anchor = current;
+            until = now + 550;
+            return true;
+        }
+
+        internal bool Waiting(Vector3 current, long now)
+        {
+            if (until == 0) return false;
+            if (Vector3.DistanceSquared(anchor, current) > .09f)
+            {
+                anchor = current;
+                until = now + 550;
+            }
+            if (now < until) return true;
+            this = default;
+            return false;
+        }
+    }
+
     internal static class WayRoute
     {
         internal static bool Valid(Vector3 player, Vector3 destination, float tolerance) =>
@@ -54,6 +83,23 @@ namespace Wayfinder
             foreach (var point in points)
                 if (!float.IsFinite(point.LengthSquared())) return false;
             return true;
+        }
+
+        // A counter or prop can put an NPC's centre on an isolated mesh island.
+        // Sample a small ring at the original height, never substitute these
+        // points for the actual interaction target or append them to a path.
+        internal static bool CanApproach(Objective target) =>
+            target is { Kind: GoalKind.Talk or GoalKind.TurnIn, DataId: >= 1000000 and < 2000000,
+                Confidence: >= 80 and <= 100, GateTo: 0 };
+
+        internal static Vector3? ApproachPoint(Vector3 player, Vector3 target, float tolerance, int index)
+        {
+            ReadOnlySpan<int> turns = [0, 2, -2, 4, 1, -1, 3, -3];
+            if (index < 0 || index >= turns.Length || !Valid(player, target, tolerance)) return null;
+            var offset = player - target;
+            var angle = MathF.Atan2(offset.Z, offset.X) + turns[index] * (MathF.PI / 4);
+            var radius = MathF.Min(2.5f, tolerance * .9f);
+            return target + new Vector3(MathF.Cos(angle) * radius, 0, MathF.Sin(angle) * radius);
         }
 
         // Exclude only providers that failed on this leg. Provider availability
