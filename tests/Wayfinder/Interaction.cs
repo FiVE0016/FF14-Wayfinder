@@ -5,6 +5,68 @@ namespace Wayfinder.OfflineTests;
 
 internal static partial class Program
 {
+    private static void Acceptance()
+    {
+        var watch = new AcceptanceWatch();
+        AcceptanceWatch.Slot old = new(8, 2), fresh = new(9, 1);
+        Check(!watch.Active && !watch.Watching && watch.Quest == 0, "未启用时无任务");
+        Check(!watch.Observe(7, 42, [old], 100) && watch.Watching, "首次仅记录已有任务");
+        watch.Offer("测试任务", 120);
+        Check(watch.Matched("测试任务", 120) && !watch.Matched("测试", 120) &&
+            !watch.Matched("测试任务", 119) && !watch.Matched("测试任务", 2121), "接取窗标题必须完全一致且新鲜");
+        Check(!watch.Observe(7, 42, [old], 150) && !watch.Active, "出现接取窗但尚未确认不执行");
+        Check(!watch.Observe(7, 42, [new(8, 3), new(9, 0)], 180), "旧任务更新或新任务阶段未就绪不执行");
+        Check(watch.Observe(7, 42, [fresh, old], 200) && watch.Matched("测试任务", 200) &&
+            watch.Quest == 0x10009 && watch.Stage == 1, "顺序变化时精确识别新接编号和阶段");
+        Check(watch.ClosingOffer(1700) && !watch.ClosingOffer(1701), "仅在紧邻接取时等待原窗口关闭");
+        Check(!watch.Observe(7, 42, [old, fresh], 250) && watch.Active, "同一接取只处理一次");
+        Check(!watch.Occupied(false, 250) && watch.Active && watch.Occupied(true, 400),
+            "切换界面时不输入，事件恢复后继续");
+        Check(!watch.Observe(7, 42, [old, new(9, 2)], 450) && !watch.Active, "阶段改变立即交还");
+        Check(!watch.Observe(7, 42, [], 480) && !watch.Observe(7, 42, [fresh], 510),
+            "短时丢失与恢复不重复接管");
+        Check(!watch.Observe(7, 42, [new(11, 1), new(10, 1)], 600) && !watch.Active,
+            "多任务一起变化不猜测目标");
+        Check(!watch.Observe(8, 42, [old], 700) && !watch.Matched("测试任务", 700),
+            "角色改变重新建立快照并清空接取证据");
+        Check(!watch.Observe(8, 43, [fresh], 800), "换区重新建立快照");
+        Check(!watch.Observe(8, 43, [fresh, old], 3001), "长时间停帧重新建立快照");
+        Check(watch.Observe(8, 43, [new(20, 1)], 3100) && !watch.Matched("测试任务", 3100),
+            "游戏或其他插件接取时不依赖出现接取窗口");
+        Check(!watch.Occupied(false, 3100) && !watch.Occupied(true, 4301) && !watch.Active,
+            "事件中断后不再接管新的交互");
+        Check(watch.Observe(8, 43, [new(21, 1)], 4400) &&
+            !watch.Observe(8, 43, [], 4500) && !watch.Active, "任务移除立即失效");
+        Check(watch.Observe(8, 43, [new(22, 1)], 4600), "可继续监听下一次接取");
+        watch.End();
+        Check(watch.Watching && !watch.Observe(8, 43, [new(22, 1)], 4700) && !watch.Active,
+            "手动撤销或受保护窗口结束本次，不再重试同一任务");
+        Check(watch.Observe(8, 43, [new(23, 1)], 4800), "新任务独立观察");
+        for (var i = 1; i <= 180; i++) watch.Observe(8, 43, [new(23, 1)], 4800 + 1000 * i);
+        Check(watch.Active && !watch.Observe(8, 43, [new(23, 1)], 184801) && !watch.Active, "接取上下文超时");
+        watch.Reset();
+        Check(!watch.Watching && !watch.Observe(8, 43, [old], 185000), "关闭再启用时不处理存量任务");
+        Check(!watch.Observe(0, 43, [fresh], 185100) && !watch.Watching &&
+            !watch.Observe(8, 0, [fresh], 185200) && !watch.Watching, "无角色或地图时不建立快照");
+
+        const string key = "TEXT_TEST_00001_ISSUER_000_001";
+        const string body = "这是一句足够长的接取对白。";
+        var script = new QuestDialogue();
+        script.Read(key, "(-任务人-)" + body);
+        Check(script.UniqueLine("任务人", body) && !script.UniqueLine("其他人", body) &&
+            !script.UniqueLine("", body), "接取对白只能匹配同一说话人和完整正文");
+        script.Read(key, "好吧");
+        Check(!script.UniqueLine("任务人", "好吧"), "短语不能锚定接取剧情");
+        script.Read(key, body);
+        Check(!script.UniqueLine("任务人", body), "任务内重复正文不作独立证据");
+        var dialog = new QuestInteraction(null!, null!, null!);
+        dialog.BindAcceptance(new(0x10009, "测试任务", 1), new(0, 0, "", 42, default,
+            GoalKind.Unknown, 0, ""), false, 250);
+        Check(dialog.Accepting && dialog.Active, "被动接续不依赖任何点击或主动交互");
+        dialog.Reset();
+        Check(!dialog.Accepting && !dialog.Active, "清理接取状态后主动执行不继承权限");
+    }
+
     private static void Interaction()
     {
         Check(Eligible(GoalKind.Talk, 80, ObjectKind.EventNpc, 3.5f), "对话距离和置信度边界");

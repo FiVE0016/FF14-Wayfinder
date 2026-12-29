@@ -21,6 +21,7 @@ public sealed class Settings : IPluginConfiguration
     internal Settings Copy() => (Settings)MemberwiseClone();
     public uint MountId { get; set; }
     public bool UseRoulette { get; set; }
+    public bool SkipOnAccept { get; set; }
     public bool Advance { get; set; } = true;
     public bool SkipDialogue { get; set; }
     public bool SkipCutscenes { get; set; }
@@ -114,6 +115,8 @@ public sealed partial class Plugin : IDisposable
             if (!main) throw new InvalidOperationException("/wayfinder 已被占用");
             alias = commands.AddHandler("/wf", new CommandInfo(Command) { HelpMessage = help, ShowInHelp = false });
             WatchDockWindows();
+            WatchAcceptance();
+            RegisterOptions();
             framework.Update += Update;
             if (options.Diagnostics) log.Information("[WAYFINDER] 窗口鼠标拦截接口可用 {Supported}。", WindowCapture.Supported);
             pi.UiBuilder.Draw += Draw;
@@ -229,6 +232,7 @@ public sealed partial class Plugin : IDisposable
         nav.Roulette = options.Mount && (options.UseRoulette || mount != options.MountId);
         if (options.Mount && options.Diagnostics)
             log.Information("[WAYFINDER] 本次行程骑乘 · 沿用 {Current}，空中 {Flight}，下次召唤偏好 {Preferred}，已核实坐骑 {Mount}，轮盘 {Roulette}。", initialMount, ride.Flying, options.MountId, mount, nav.Roulette);
+        ResetAcceptance();
         journeyOwner = identity.ContentId;
         sceneGrace = 0;
         run.Start(current, reader.ReadProgress(current), zone, mode, Environment.TickCount64);
@@ -256,6 +260,7 @@ public sealed partial class Plugin : IDisposable
 
     private void Stop(string reason)
     {
+        ResetAcceptance();
         ResetInputs();
         run.Pause(reason);
         Note(reason);
@@ -296,7 +301,7 @@ public sealed partial class Plugin : IDisposable
     }
 
     private DialogState Talk(long now, bool cinematic) =>
-        dialog.Poll(now, options.Advance, options.HandIn, options.SkipDialogue,
+        dialog.Poll(now, options.Advance, !dialog.Accepting && options.HandIn, options.SkipDialogue,
             options.SelectOptions, options.AnswerStyle, cinematic, trustedCinematic: !cinematic || cutscene.TrustedDialog);
 
     private bool Movie(long now)
@@ -396,7 +401,10 @@ public sealed partial class Plugin : IDisposable
         var now = Environment.TickCount64;
         try
         {
-            if (!initialized || open || run.Active) daily.Poll(now, options.CoordinateDaily, options.Diagnostics);
+            if (!initialized || open || run.Active || acceptance.Active)
+                daily.Poll(now, options.CoordinateDaily, options.Diagnostics);
+            // Independent of the preview refresh and the visibility of /wf.
+            if (!run.Active && (options.SkipOnAccept || acceptance.Watching)) ObserveAcceptance(now);
             if (run.Active)
             {
                 if (passage != null) { Follow(passage, now); return; }
@@ -553,6 +561,7 @@ public sealed partial class Plugin : IDisposable
         catch (Exception error)
         {
             if (run.Active) Stop("数据读取异常，已停止本次操作。");
+            else { ResetAcceptance(); nextAcceptance = now + 5000; }
             context = "暂时无法核对游戏数据。";
             next = now + 5000;
             if (now >= warnAt)
@@ -567,8 +576,11 @@ public sealed partial class Plugin : IDisposable
     {
         if (disposed) return;
         disposed = true;
+        UnregisterOptions();
         framework.Update -= Update;
         lifecycle.UnregisterListener(OnDockWindow);
+        lifecycle.UnregisterListener(OnAcceptWindow);
+        ResetAcceptance();
         pi.UiBuilder.Draw -= Draw;
         pi.UiBuilder.OpenMainUi -= Open;
         pi.UiBuilder.OpenConfigUi -= OpenSettings;

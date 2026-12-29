@@ -29,6 +29,7 @@ internal static partial class Program
         Run("寻路策略", Navigation);
         Run("抵达后交互与自有路线停止回执", Arrival);
         Run("传送点选择", Routes);
+        Run("新接任务与对话范围", Acceptance);
         Run("交互守卫", Interaction);
         Run("交互与过场衔接", MovieOwnership);
         Run("国服任务表和阶段定位", () => CheckSheets(path));

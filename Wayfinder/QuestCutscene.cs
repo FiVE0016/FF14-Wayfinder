@@ -114,7 +114,7 @@ internal sealed class CutsceneGate
     }
 }
 
-// Poll exclusively while verifying an interaction that Wayfinder initiated.
+// Poll only for an active task interaction or a just-confirmed acceptance.
 // The game alone decides if a callback is available and opens the dialog.
 // Never send Escape, confirm SelectYesno or replace an existing selection.
 internal sealed unsafe class QuestCutscene(IGameGui gui, ICondition flags, IPluginLog log)

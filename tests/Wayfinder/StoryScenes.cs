@@ -63,6 +63,8 @@ internal static partial class Program
                 part.Add(body);
             }
             Check(part.Count == actors.Length, $"任务 {questId} 连续原文齐全");
+            Check(script.UniqueLine(actors[0], part[0]) && script.UniqueLine(part[0], actors[0]),
+                $"任务 {questId} 接取后的唯一长对白可核实，兼容两个节点顺序");
             Check(!script.Follows(actors[1], part[1], true, true, false), "未验证首句不承接");
             script.Observed(actors[0], part[0]);
             for (var i = 1; i < part.Count; i++)

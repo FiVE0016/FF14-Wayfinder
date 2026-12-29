@@ -20,7 +20,8 @@ using QuestRow = Lumina.Excel.Sheets.Quest;
 namespace Wayfinder;
 
 // A short-lived lease on one interaction. All native objects and UI nodes are
-// resolved again on the game thread. No clicks on a pre-existing conversation.
+// resolved again on the game thread. Passive attachment is restricted to a
+// newly confirmed acceptance, never to a journal entry present at startup.
 internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects, IPluginLog log)
 {
     private static readonly string[] Protected =
@@ -44,6 +45,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
     private QuestDialogue? dialogue;
     private MovieLink? movie;
     private bool resumed;
+    internal bool Accepting { get; private set; }
     private readonly DailyDialogGate daily = new();
     private (int Hash, string First, string Second)? observedTalk;
     private long observedAt;
@@ -68,7 +70,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         answers = null;
         dialogue = null;
         movie = null;
-        resumed = false;
+        resumed = Accepting = false;
         daily.Reset();
         observedTalk = null;
         observedAt = 0;
@@ -268,18 +270,27 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         return Normalize(new ReadOnlySeStringSpan(span).ToString());
     }
 
+    // Read-only. The addon's title is a hint, never an acceptance signal.
+    internal static string OfferTitle(nint addon)
+    {
+        var window = (AddonJournalAccept*)addon;
+        return window == null || window->NameString != "JournalAccept" ? "" : NodeText(window->QuestTitleText);
+    }
+
+    internal string? AcceptanceBlocker() => Find("JournalResult") != null ? "JournalResult" : Blocker();
+
     private bool OtherActor(ulong id, ulong target)
     {
         if (id is 0 or 0xE0000000 or ulong.MaxValue || id == target) return false;
         return objects.SearchById(id)?.ObjectKind is ObjectKind.EventNpc or ObjectKind.EventObj;
     }
 
-    private bool InEvent => Conditions is { } c && (c[ConditionFlag.OccupiedInQuestEvent] ||
+    internal bool InEvent => Conditions is { } c && (c[ConditionFlag.OccupiedInQuestEvent] ||
         c[ConditionFlag.OccupiedInEvent] || c[ConditionFlag.Occupied] || c[ConditionFlag.WatchingCutscene] ||
         c[ConditionFlag.WatchingCutscene78] || c[ConditionFlag.OccupiedInCutSceneEvent]);
 
-    // Created only after checking a live, nearby quest objective in Begin.
-    // Visiting a marker or finding a pre-existing cutscene cannot issue a link.
+    // A direct transition requires our own Begin or a freshly confirmed
+    // acceptance and matching offer. Otherwise require actor or Talk evidence.
     internal sealed class MovieLink(long start, bool idle)
     {
         private short? scene;
@@ -311,7 +322,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         address = 0;
         replaced = false;
         if (objects.LocalPlayer is not { IsDead: false } player) return false;
-        var actor = objects.SearchById(goal.ObjectId);
+        var actor = goal.ObjectId == 0 ? null : objects.SearchById(goal.ObjectId);
         if (actor == null || actor.Address == 0)
             return hiddenAllowed && Vector3.DistanceSquared(player.Position, goal.Position) <= 3.5f * 3.5f;
         replaced = actor.GameObjectId != goal.ObjectId || actor.BaseId != goal.DataId;
@@ -347,7 +358,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         var conflict = replaced || DifferentQuest(quest.Id, a.EventId.Id) || DifferentQuest(quest.Id, b.EventId.Id) ||
             OtherActor(scene, target) || OtherActor(a.ObjectId.Id, target) || OtherActor(b.ObjectId.Id, target);
         var wasBound = movie.Bound(fw->Scene);
-        var targetMatch = a.ObjectId.Id == target || b.ObjectId.Id == target || scene == target;
+        var targetMatch = target != 0 && (a.ObjectId.Id == target || b.ObjectId.Id == target || scene == target);
         var linked = targetMatch || !conflict && !wasBound && Handler(fw, questId, address, false);
         var bound = movie.Check(now, fw->Scene, conflict, close, linked);
         if (bound != wasBound && Diagnostics?.Invoke() != false)
@@ -377,14 +388,21 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
             evidence = $"其他任务事件 {a.EventId.Id}/{b.EventId.Id}";
             return Proof.None;
         }
+        if (Accepting)
+        {
+            if (!InEvent || target != 0 && (OtherActor(scene, target) || OtherActor(a.ObjectId.Id, target) ||
+                OtherActor(b.ObjectId.Id, target))) return Proof.None;
+            if (a.EventId.Id == quest.Id || b.EventId.Id == quest.Id) return Proof.Native;
+        }
         if (OwnsScene(quest.Id, target, a.EventId.Id, a.ObjectId.Id, scene) ||
             OwnsScene(quest.Id, target, b.EventId.Id, b.ObjectId.Id, scene)) return Proof.Native;
 
         var conflict = OtherActor(scene, target) || a.EventId.Id == quest.Id && OtherActor(a.ObjectId.Id, target) ||
             b.EventId.Id == quest.Id && OtherActor(b.ObjectId.Id, target);
+        if (Accepting) conflict |= OtherActor(a.ObjectId.Id, target) || OtherActor(b.ObjectId.Id, target);
         var linkedMovie = box != null && movie?.Bound(fw->Scene) == true;
-        var close = Nearby(goal, linkedMovie, out var address, out _);
-        var targetMatch = a.ObjectId.Id == target || b.ObjectId.Id == target || scene == target;
+        var close = Nearby(goal, linkedMovie || Accepting, out var address, out _);
+        var targetMatch = target != 0 && (a.ObjectId.Id == target || b.ObjectId.Id == target || scene == target);
         var occupied = InEvent;
         var bound = !conflict && close && Handler(fw, quest.Id, address, targetMatch);
         var speaker = false;
@@ -397,7 +415,14 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
                 return Proof.Continuation;
             var npc = goal.Name.Trim();
             speaker = npc.Length > 0 && (first == npc || second == npc);
-            if (targetMatch || speaker)
+            if (Accepting)
+            {
+                // CN may report 0/0 for the entire exchange. A unique long
+                // line in this exact quest can survive a hidden NPC.
+                LoadText(quest);
+                if (dialogue?.UniqueLine(first, second) == true) return Proof.Script;
+            }
+            else if (targetMatch || speaker)
                 exact = first != npc && MatchesText(quest, first) || second != npc && MatchesText(quest, second);
         }
         var proof = Verify(conflict, bound, menu, targetMatch, box != null, close, occupied, speaker, exact);
@@ -419,6 +444,15 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         selected = visit;
         started = changed = submitted = now;
     }
+
+    // Unlike Begin, never interact with an object or invoke JournalAccept.
+    internal void BindAcceptance(QuestEntry quest, Objective issuer, bool matchedOffer, long now)
+    {
+        BindMovie(quest, issuer, now);
+        Accepting = true;
+        movie = new(now, matchedOffer && issuer.ObjectId != 0);
+    }
+
     internal void ResumeAfterScene(long now)
     {
         if (!Active) return;
@@ -500,9 +534,22 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         var unit = results != null ? results : sceneList != null ? sceneList : icon != null ? icon : text != null ? text : talk;
         if (!unit->IsReady || unit->RootNode == null || unit->UiFlagsHideCount != 0 || unit->Alpha == 0)
             return DialogState.Waiting;
+        if (Accepting && results != null) return End("接取后不处理任务交付。", true);
         if (!Enabled(results == null, menu, skip, advance, choose, handIn))
+        {
+            // A manually advanced page may be followed by an enabled category.
+            // Re-read the settings and verify the new page from scratch.
+            if (Accepting)
+            {
+                candidate = null;
+                if (!plainQuestion) questionRow = -1;
+                observedTalk = null;
+                dialogue?.Break();
+                return DialogState.Waiting;
+            }
             return End(menu ? "自动选择选项已关闭，请手动选择。" :
                 results != null ? "请手动确认交付。" : "请手动进行对话。", true);
+        }
         var changedExternally = false;
         if (menu || results != null)
         {
@@ -690,7 +737,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
             if (disabled || text == null || scene != null || icon != null || questionRow < 0) return -1;
             return answers?.Match(names, question, preference, questionRow) ?? -1;
         }
-        if (scene == null && UniqueChoice(quest.Name, names) is >= 0 and var title)
+        if (!Accepting && scene == null && UniqueChoice(quest.Name, names) is >= 0 and var title)
             return list->GetItemDisabledState(title) ? -1 : title;
         if (!CanReply(disabled, proof)) return -1;
         LoadText(quest);

@@ -72,6 +72,9 @@ internal sealed class QuestDialogue
         return Matches(to, first, second) || Matches(to, second, first);
     }
 
+    internal bool UniqueLine(string first, string second) =>
+        Locate(first, second) >= 0 || Locate(second, first) >= 0;
+
     internal void Observed(string first, string second)
     {
         if (Follows(first, second, true, true, false)) { previous++; return; }

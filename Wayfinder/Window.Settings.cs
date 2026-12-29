@@ -55,6 +55,8 @@ public sealed partial class Plugin
             Help(help);
         }
         Section("对话与剧情");
+        Toggle("智能接取任务时跳过一切", options.SkipOnAccept, static (s,v) => s.SkipOnAccept = v,
+            "待命时也监听新接取的任务，关闭窗口后仍生效。接取成功后，按下方当前设置处理本次对白、可跳过的动画和剧情回复。不代接任务、不带路、不交付或付款。");
         Toggle("自动进行对话", options.Advance, static (s,v) => s.Advance = v,
             "执行任务时，按正常节奏推进已核实的对白。关闭后仍会与目标互动。想自己翻页，请同时关闭快速跳过。");
         Toggle("自动跳过所有对话", options.SkipDialogue, static (s,v) => s.SkipDialogue = v,
@@ -96,7 +98,7 @@ public sealed partial class Plugin
             "记录任务编号、步骤、交互和等待原因。不写入角色名、完整对白和账号。");
         ImGui.Spacing();
         ImGui.PushStyleColor(ImGuiCol.Text, Quiet);
-        try { ImGui.TextWrapped("这些选项只用于当前任务。仅带路时不会自动对话、选项或跳过剧情。"); }
+        try { ImGui.TextWrapped("仅带路时不处理剧情。接取时的自动处理只持续到本次交互结束。"); }
         finally { ImGui.PopStyleColor(); }
     }
 

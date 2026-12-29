@@ -48,10 +48,12 @@ internal static unsafe class Program
             Check(Read(legacy, "Version") is int v && v >= 3 &&
                 Read(legacy, "Advance").Equals(advance) && Read(legacy, "SelectOptions").Equals(advance),
                 $"旧版自动选择继承原对话状态 {advance}");
+            Check(Read(legacy, "SkipOnAccept") is false, "旧版升级后默认不接管新任务剧情");
             Check(Read(legacy, "SkipDialogue") is false && Read(legacy, "SkipCutscenes") is false &&
                 Read(legacy, "Fare") is 1 && Read(legacy, "Teleport") is false && Read(legacy, "Flight") is false,
                 "旧版不自动开启跳过，原费用和飞行偏好不变");
             Check(Read(legacy, "AutoPayFares") is true, "旧版保留自动付费默认，费用策略不变");
+            Write(legacy, "SkipOnAccept", true);
             Write(legacy, "AutoPayFares", false);
             Write(legacy, "SelectOptions", !advance);
             Write(legacy, "SkipDialogue", !advance);
@@ -60,6 +62,7 @@ internal static unsafe class Program
             Upgrade(legacy);
             var updated = Copy(legacy);
             Upgrade(updated);
+            Check(Read(updated, "SkipOnAccept") is true, "接取时跳过独立保存");
             Check(Read(updated, "SelectOptions").Equals(!advance) && Read(updated, "Advance").Equals(advance) &&
                 Read(updated, "SkipDialogue").Equals(!advance) && Read(updated, "SkipCutscenes").Equals(advance) &&
                 Read(updated, "AnswerStyle") is 2 && Read(updated, "AutoPayFares") is false, "新版各对话开关与偏好独立持久化");
@@ -69,6 +72,7 @@ internal static unsafe class Program
                 "回复偏好越界回退，不修改原对象");
         }
         Upgrade(options);
+        Check(Read(options, "SkipOnAccept") is false, "首次打开保持待命，不接管剧情");
         var mount = Copy(options);
         Check(Read(mount, "MountId") is 0u && Read(mount, "UseRoulette") is false, "默认跟随导航坐骑");
         Write(mount, "UseRoulette", true);
@@ -222,7 +226,8 @@ internal static unsafe class Program
                     Check(Get("page").ToString() == name && lastText.Contains(marker),
                         $"页签切换后实际画出指定内容 {name} {width}");
                     if (name == "Settings")
-                        Check(lastText.Contains("自动进行对话") && lastText.Contains("自动跳过所有动画 CG") &&
+                        Check(lastText.Contains("智能接取任务时跳过一切") && lastText.Contains("回复偏好") &&
+                            lastText.Contains("自动进行对话") && lastText.Contains("自动跳过所有动画 CG") &&
                             lastText.Contains("自动选择选项") && lastText.Contains("传送与换区") &&
                             lastText.Contains("坐骑与飞行"), $"设置页两组控件均可见 {width}");
                     if (name == "Records")
