@@ -11,6 +11,29 @@ void Check(bool ok, string description)
 var q = new QuestEntry(68309, "购物高手", 1);
 var npc = new Objective(1000001, 72, "目标", 132, new(60, 22, 80), GoalKind.Talk, 92, "测试");
 var remote = npc.Position + Vector3.UnitX * 10;
+{
+    var gate = new Objective(2010832, 51, "进入机械遗迹坑道", 814, npc.Position,
+        GoalKind.Interact, 92, "", GateTo: 895);
+    var gateTrip = new Expedition { CrossZones = true };
+    gateTrip.Start(q, 1, 814, RouteMode.Continuous, 1000);
+    gateTrip.Tick(q, 1, false, 814, gate.Position, [gate], 1500);
+    Check(gateTrip.Tick(q, 1, false, 814, gate.Position, [gate], 2100).Intent == Intent.Use &&
+        gateTrip.AtGate && gateTrip.BeginSceneLoad(true, 99, 2300), "确认入口后可切换区域");
+    Check(!gateTrip.CheckSceneLoad(99, 814, q, 1, false, 2500) &&
+        !gateTrip.CheckSceneLoad(99, 895, q, 1, false, 3100) &&
+        gateTrip.CheckSceneLoad(99, 895, q, 1, false, 3750) && gateTrip.State == Journey.Planning &&
+        gateTrip.Steps == 0, "坑道换区不计任务进度，同阶段继续");
+    Check(AreaGate.Confirm(gate, "要进入机械遗迹坑道吗？") &&
+        !AreaGate.Confirm(gate, "要支付100金币进入机械遗迹坑道吗？") &&
+        !AreaGate.Confirm(gate, "要进入复制工厂废墟吗？") &&
+        !AreaGate.Confirm(gate with { DataId = 2010855 }, "要进入机械遗迹坑道吗？") &&
+        !AreaGate.Confirm(gate with { ObjectId = 0 }, "要进入机械遗迹坑道吗？"), "仅确认当前免费入口");
+    var objects = new[] { gate with { Territory = 896, GateTo = 0, DataId = 2011456, AllRequired = true },
+        gate with { Territory = 896, GateTo = 0, DataId = 2011457, AllRequired = true } };
+    Check(gateTrip.Preview(objects, 895, gate.Position) != null &&
+        AreaGate.Next(895, objects, false) == null && AreaGate.Next(896, objects, true) == null &&
+        AreaGate.Next(814, objects, true)?.To == 895, "同地图必需调查点可选入口，保留禁止换区");
+}
 Expedition Start(RouteMode mode = RouteMode.Continuous)
 {
     var exp = new Expedition();
@@ -404,6 +427,12 @@ ui.Check(4200, true, true, 123, 123);
 Check(ui.Check(184200, false, true, 123, 123) == UiStep.Cancel, "超时不能自动接续");
 ui.Reset();
 Check(ui.Check(184500, false, true, 123, 123) == UiStep.Normal, "取消后没有残留启动请求");
+Check(ui.Check(200000, true, true, 123, 123, true) == UiStep.Hold &&
+    ui.Check(640000, true, true, 123, 123, true) == UiStep.Hold &&
+    ui.Check(640100, false, true, 123, 123) == UiStep.Hold &&
+    ui.Check(640700, false, true, 123, 123) == UiStep.Resume, "超过三分钟的剧情仍可正常接续");
+Check(ui.Check(700000, true, true, 123, 124, true) == UiStep.Cancel &&
+    ui.Check(700000, true, false, 123, 123, true) == UiStep.Cancel, "长剧情也必须核实角色和开关");
 foreach (var mode in new[] { RouteMode.Lead, RouteMode.OneStep, RouteMode.Continuous })
 {
     e = new();

@@ -241,10 +241,13 @@ public sealed partial class Plugin : IDisposable
             Note(run.Status);
             return;
         }
-        goals = run.Remaining(current, stamp, reader.ReadObjectives(current, zone, player.Position));
+        goals = RouteObjectives(current, stamp, player.Position);
         var target = run.ForMode(mode, goals, zone, player.Position);
-        if (target == null && mode == RouteMode.Lead)
-        { RecordGoals(current); Stop(run.Reason(mode, goals, zone, player.Position)); return; }
+        if (target == null)
+        {
+            RecordGoals(current);
+            if (mode == RouteMode.Lead) { Stop(run.Reason(mode, goals, zone, player.Position)); return; }
+        }
         var mount = options.Mount && options.MountId != 0 && RideController.Unlocked(options.MountId) &&
             data.GetExcelSheet<Lumina.Excel.Sheets.Mount>().GetRowOrDefault(options.MountId) != null ? options.MountId : 0;
         initialMount = ride.Stable ? ride.CurrentMount : 0;
@@ -398,7 +401,8 @@ public sealed partial class Plugin : IDisposable
         if (!blocked && !screen.Active && !cutscene.Active) return now < resumeUi;
         if (Unsafe(true, allowMovie: true) is { } reason) { Stop(reason); return true; }
         var state = screen.Check(now, blocked, options.AutoHandleScenes || !movie && !hidden,
-            journeyOwner, identity.ContentId);
+            journeyOwner, identity.ContentId, story: run.Mode != RouteMode.Lead &&
+                (movie || openStory || interaction && dialog.VisibleDialogue));
         if (state == UiStep.Cancel || chosen != run.QuestId)
         {
             Stop(!options.AutoHandleScenes ? "过场或界面隐藏时自动处理已关闭。" :
@@ -458,7 +462,7 @@ public sealed partial class Plugin : IDisposable
         if (run.State != Journey.SceneLoad)
         {
             if (!loading && client.TerritoryType == zone) return false;
-            if (!run.BeginSceneLoad(cutscene.OwnsTransfer(chosen) || now < sceneGrace, journeyOwner, now,
+            if (!run.BeginSceneLoad(run.AtGate || cutscene.OwnsTransfer(chosen) || now < sceneGrace, journeyOwner, now,
                     options.AutoHandleScenes))
                 return false;
             nav.Stop();
@@ -627,7 +631,7 @@ public sealed partial class Plugin : IDisposable
             selected = journal.FirstOrDefault(q => q.Id == chosen);
             var stamp = selected == null || client.IsPvP ? 0 : reader.ReadProgress(selected);
             goals = selected != null && stamp != 0
-                ? run.Remaining(selected, stamp, reader.ReadObjectives(selected, zone, position)) : [];
+                ? RouteObjectives(selected, stamp, position) : [];
             navigationHint = null;
             if (!run.Active)
             {

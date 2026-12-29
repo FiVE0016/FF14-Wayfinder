@@ -17,6 +17,39 @@ internal static partial class Program
         ExcelSheet<RawRow> ReadScript(string name) => game.Excel.GetSheet<RawRow>(null, name);
         string? NpcName(uint id) => game.Excel.GetSheet<ENpcResident>().GetRowOrDefault(id)?.Singular.ToString();
         Examples(quests, levels);
+        foreach (var hop in new (ushort From, ushort To, ushort Expected)[] {
+            (814, 896, 895), (895, 896, 896), (896, 814, 895), (895, 814, 814) })
+        {
+            var route = AreaGate.Next(hop.From, [new(0, 0, "", hop.To, new(1, 1, 1), GoalKind.Interact, 90, "")], true);
+            Check(route is { } link && link.To == hop.Expected &&
+                game.Excel.GetSheet<EObjName>().GetRow(link.Actor).Singular.ToString() == link.Title &&
+                game.Excel.GetSheet<Warp>().GetRow(link.Actor switch
+                {
+                    2010829 => 131348u, 2010832 => 131349u, 2010830 => 131350u, _ => 131351u
+                }).Question.ToString() == $"要{link.Title}吗？" &&
+                (link.Level == 0 || levels.GetRow(link.Level).Object.RowId == link.Actor &&
+                    levels.GetRow(link.Level).Territory.RowId == link.From), "坑道与工厂双向入口核查");
+        }
+        var ruins = quests.GetRow(69586);
+        var search = QuestReader.Resolve(ruins, 1, levels);
+        string? Background(ushort area) => game.Excel.GetSheet<TerritoryType>().GetRowOrDefault(area)?.Bg.ToString();
+        var salvage = QuestReader.WithEventObjects(ruins, 1, search, levels, Background,
+            name => game.GetFile<Lumina.Data.Files.LgbFile>(name));
+        Check(salvage.Length == 2 && salvage.All(s => s.AllRequired && s.Territory == 896 &&
+            s.Kind == GoalKind.Interact && s.Confidence >= 80) && salvage[0].BaseId == 2011456 &&
+            salvage[1].BaseId == 2011457 && Math.Abs(salvage[0].Position.Z + 307.876f) < 0.05f &&
+            Math.Abs(salvage[1].Position.X + 643.469f) < 0.05f, "复制工厂废墟按实物位置调查两件机械残骸");
+        var collected = new QuestReader.Hints();
+        var flagged = QuestReader.WithProgressFlags(ruins, 1, salvage, name => game.GetFile(name)?.Data);
+        Check(flagged[0].CompletionMask == 128 && flagged[1].CompletionMask == 64 &&
+            QuestReader.Select(flagged, new(), [1, 0, 0, 0, 0, 128]).Single().BaseId == 2011457,
+            "残骸拾取进度取自当前任务的逐件标志");
+        collected.Done.Add(salvage[0].LevelId);
+        Check(QuestReader.Select(salvage, collected).Single().BaseId == 2011457, "已拾取残骸不再访问");
+        Check(QuestReader.WithEventObjects(ruins, 1, search, levels, Background, _ => null) == search,
+            "缺少场景布置时不推断实物位置");
+        Check(QuestReader.Resolve(ruins, 255, levels).Single() is { Kind: GoalKind.TurnIn, BaseId: 1036042,
+            Territory: 814, Confidence: >= 80 }, "残骸交给古姆拉村的悲观的村民");
         DialogueObjectives(quests, levels, ReadScript, NpcName);
         VillagerProgress(game, quests.GetRow(69572), levels, ReadScript, NpcName);
         DialogueSheets(game, quests);

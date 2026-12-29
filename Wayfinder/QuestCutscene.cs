@@ -29,6 +29,8 @@ internal sealed class CutsceneGate
     private uint dialog;
     private int choice;
 
+    internal static bool Expired(bool activeRun, long elapsed) => !activeRun && elapsed > 180000;
+
     internal static MovieSource Source(uint quest, uint first, uint second, bool interaction, bool activeRun = false)
     {
         static bool Other(uint id, uint expected) => id is > 0x10000 and < 0x20000 && id != expected;
@@ -243,7 +245,7 @@ internal sealed unsafe class QuestCutscene(IGameGui gui, ICondition flags, IPlug
             flags[ConditionFlag.BetweenAreas] || flags[ConditionFlag.BetweenAreas51] ||
             flags[ConditionFlag.InCombat] || flags[ConditionFlag.Unconscious] || flags[ConditionFlag.LoggingOut])
             return Block("过场期间角色或任务状态改变，已交还操作。");
-        if (now - started > 180000) return Block("过场等待超时，已交还操作。");
+        if (CutsceneGate.Expired(activeRun, now - started)) return Block("过场等待超时，已交还操作。");
         if (now < next) return CutsceneResult.Waiting;
         next = now + 100;
 

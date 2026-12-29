@@ -100,7 +100,7 @@ internal sealed unsafe partial class QuestReader
                 return pending.Select(s => s with { Confidence = 45, Reason = "任务进度或标记不一致，等待刷新" }).ToArray();
             if (verified)
                 return pending.Select(s => s with { ProgressVerified = true,
-                    Reason = $"已核实对话进度 {sites.Length - pending.Length}/{sites.Length}" }).ToArray();
+                    Reason = $"已核实{(s.Kind == GoalKind.Interact ? "调查" : "对话")}进度 {sites.Length - pending.Length}/{sites.Length}" }).ToArray();
             return pending;
         }
         if (journal) pending = pending.Where(s => hints.Active.Contains(s.LevelId)).ToArray();

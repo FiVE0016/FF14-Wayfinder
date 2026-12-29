@@ -9,6 +9,14 @@ internal static partial class Program
 {
     private static void Acceptance()
     {
+        Check(MayRecheck(GoalKind.Talk, false, false, false, false), "普通空交互交还给行程重查");
+        Check(!MayRecheck(GoalKind.Talk, false, false, true, false) &&
+            !MayRecheck(GoalKind.Talk, false, false, false, true) &&
+            !MayRecheck(GoalKind.TurnIn, false, false, false, false) &&
+            !MayRecheck(GoalKind.Talk, true, false, false, false) &&
+            !MayRecheck(GoalKind.Talk, false, true, false, false), "不重发已回应或有副作用的交互");
+        Check(!Stalled(false, 500, 900000, 300) && Stalled(false, 1, 900000, 180001) &&
+            Stalled(true, 360, 60000, 300), "主动行程按最近推进时间判断停滞，接取监听仍保留上限");
         var watch = new AcceptanceWatch();
         AcceptanceWatch.Slot old = new(8, 2), fresh = new(9, 1);
         Check(!watch.Active && !watch.Watching && watch.Quest == 0, "未启用时无任务");

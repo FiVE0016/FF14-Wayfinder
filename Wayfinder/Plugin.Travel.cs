@@ -16,6 +16,42 @@ public sealed partial class Plugin
         _ => "禁止付费",
     };
 
+    private Objective[] RouteObjectives(QuestEntry quest, ulong stamp, Vector3 player)
+    {
+        var sites = run.Remaining(quest, stamp, reader.ReadObjectives(quest, zone, player));
+        if (AreaGate.Next(zone, sites, options.CrossZones) is not { } gate) return sites;
+        if (data.GetExcelSheet<EObjName>().GetRowOrDefault(gate.Actor)?.Singular.ToString() != gate.Title) return sites;
+        Vector3 point;
+        if (gate.Actor == 2010829)
+        {
+            // n4e8 planevent.lgb, instance 8143276 has no matching Level row.
+            // As for all entrances, only the actual targetable actor can be used.
+            point = new(1.419067f, 0.8638126f, 2.548157f);
+        }
+        else
+        {
+            var level = data.GetExcelSheet<Level>().GetRowOrDefault(gate.Level);
+            if (level is not { Type: 45 } entry || entry.Object.RowId != gate.Actor ||
+                entry.Territory.RowId != zone) return sites;
+            point = new(entry.X, entry.Y, entry.Z);
+        }
+        if (!Expedition.Valid(point) || point == default) return sites;
+        var id = gate.Actor;
+        ulong live = 0;
+        foreach (var obj in objects)
+        {
+            if (obj.ObjectKind != Dalamud.Game.ClientState.Objects.Enums.ObjectKind.EventObj ||
+                !gate.Matches(obj.BaseId) || !obj.IsTargetable || obj.GameObjectId is 0 or 0xE0000000 or ulong.MaxValue ||
+                !Expedition.Valid(obj.Position) || Vector3.DistanceSquared(obj.Position, point) > 36) continue;
+            live = obj.GameObjectId;
+            id = obj.BaseId;
+            point = obj.Position;
+            break;
+        }
+        return [new(id, live, gate.Title, zone, point, GoalKind.Interact, 92,
+            "按当前任务的目的地选择免费区域入口", true, GateTo: gate.To)];
+    }
+
     private void Travel(Objective goal, long now)
     {
         var remote = goal.Territory != zone;
@@ -141,6 +177,15 @@ public sealed partial class Plugin
         { Stop("收到手动输入，已交还渡船操作。已确认的船票仍可能生效。"); return; }
         if (WayNavigation.ManualMovement(between))
         { Stop("手动移动或取消，结束本次行程。已交给游戏的传送可能仍会完成。"); return; }
+        if (!between && flags[ConditionFlag.InCombat] && trip.Mode == Transport.Ride &&
+            !trip.CrossZone && run.Mode != RouteMode.Lead && !flags[ConditionFlag.Unconscious] &&
+            !client.IsPvP && !crystals.ConfirmPending && !trip.FerryActive && identity.ContentId == journeyOwner &&
+            zone == client.TerritoryType && !flags[ConditionFlag.BoundByDuty] &&
+            !flags[ConditionFlag.BoundByDuty56] && !flags[ConditionFlag.BoundByDuty95])
+        {
+            Recheck(now, "同图骑乘途中遇敌，暂停移动，脱战后重新规划。");
+            return;
+        }
         if (!between && (flags[ConditionFlag.InCombat] || flags[ConditionFlag.Unconscious] ||
             flags[ConditionFlag.RidingPillion] || flags[ConditionFlag.OperatingSiegeMachine] ||
             flags[ConditionFlag.PilotingMech] || client.IsPvP || flags[ConditionFlag.BoundByDuty] ||

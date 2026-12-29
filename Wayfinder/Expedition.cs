@@ -15,13 +15,16 @@ internal sealed class ScreenWait
     private long until, restored;
     internal bool Active => until != 0;
     internal void Reset() => until = restored = 0;
-    internal UiStep Check(long now, bool blocked, bool enabled, ulong owner, ulong current)
+    internal UiStep Check(long now, bool blocked, bool enabled, ulong owner, ulong current, bool story = false)
     {
         if (!blocked && !Active) return UiStep.Normal;
-        if (!enabled || owner == 0 || current != owner || Active && now >= until) return UiStep.Cancel;
+        if (!enabled || owner == 0 || current != owner) return UiStep.Cancel;
+        // A still-playing story is evidence of activity, even when skipping
+        // is disabled. An unrelated hidden HUD retains the original timeout.
+        if (Active && now >= until && !(blocked && story)) return UiStep.Cancel;
         if (blocked)
         {
-            if (!Active) until = now + 180000;
+            if (!Active || story) until = now + 180000;
             restored = 0;
             return UiStep.Hold;
         }
@@ -226,7 +229,7 @@ internal sealed class Expedition
                 // Only a single, fully required group can justify choosing an
                 // entry point. Never rank positions in two different zones.
                 if (!remote.AllRequired || !g.AllRequired || remote.Territory != g.Territory ||
-                    remote.Kind != GoalKind.Talk || g.Kind != GoalKind.Talk) return null;
+                    remote.Kind != g.Kind || g.Kind is not (GoalKind.Talk or GoalKind.Interact)) return null;
                 if (remote.Marked != g.Marked ? remote.Marked : remote.DataId <= g.DataId) continue;
             }
             remote = g;
@@ -283,10 +286,13 @@ internal sealed class Expedition
 
     // A cutscene can transport the character without an active navigation route.
     // Wait without sending input. A new territory never counts as quest progress.
+    internal bool AtGate => Locked is { GateTo: > 0 } gate &&
+        (State == Journey.Verifying || gate.Kind == GoalKind.Visit && State == Journey.Travelling);
+
     internal bool BeginSceneLoad(bool owned, ulong character, long now, bool waitForScreen = false)
     {
         if (!owned || character == 0 || Mode == RouteMode.Lead || !Active || State == Journey.SceneLoad) return false;
-        replanAfterLoad = State != Journey.Verifying && !(State == Journey.Travelling && Locked?.Kind == GoalKind.Visit);
+        replanAfterLoad = AtGate || State != Journey.Verifying && !(State == Journey.Travelling && Locked?.Kind == GoalKind.Visit);
         sceneDeadline = now + (waitForScreen ? 180_000 : 45_000);
         sceneOwner = character;
         pendingSince = 0;
@@ -308,6 +314,12 @@ internal sealed class Expedition
             pendingSince = 0;
             return false;
         }
+        if (Locked is { GateTo: > 0 } gate && territory != gate.GateTo)
+        {
+            if (territory != zone) Pause("已抵达其他区域，停止当前入口行程。");
+            pendingSince = 0;
+            return false;
+        }
         byte seq = quest?.Sequence ?? 0;
         if (pendingSince == 0 || observedZone != territory || observedProgress != stamp || observedSequence != seq)
         {
@@ -326,7 +338,7 @@ internal sealed class Expedition
             zone = territory;
             replanAfterLoad = false;
             Plan(seq, stamp, now);
-            Status = "剧情转场结束，按当前任务重新规划。";
+            Status = "转场结束，按当前任务重新规划。";
         }
         else if (Current(quest, stamp))
         {

@@ -21,7 +21,7 @@ internal sealed unsafe partial class QuestReader
             foreach (var entry in row.QuestParams)
             {
                 var key = entry.ScriptInstruction.ToString();
-                if (key.StartsWith("ACTOR", StringComparison.Ordinal) && !actors.TryAdd(key, entry.ScriptArg))
+                if (key.StartsWith(sites[0].Kind == GoalKind.Interact ? "EOBJECT" : "ACTOR", StringComparison.Ordinal) && !actors.TryAdd(key, entry.ScriptArg))
                     return sites;
             }
             var masks = announce.Masks(sequence, sites.Length, actors);

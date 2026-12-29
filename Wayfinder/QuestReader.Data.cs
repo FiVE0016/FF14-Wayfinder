@@ -159,9 +159,70 @@ internal sealed unsafe partial class QuestReader
             (subject == npc || subject.EndsWith("的" + npc, StringComparison.Ordinal));
     }
 
-    // Region entries (51) describe a map search area, not a movement target.
-    // Only use a concrete event trigger if its Level row directly names this
-    // quest, the stage listener references it and it overlaps the ToDo location.
+    // A search circle may be several floors away from its actual item. Bind
+    // only unique scene objects matched to all required areas in this step.
+    internal static Site[] WithEventObjects(Quest row, byte sequence, Site[] sites, ExcelSheet<Level> levels,
+        Func<ushort, string?> background, Func<string, Lumina.Data.Files.LgbFile?> load)
+    {
+        if (sequence is 0 or 255 || sites.Length is < 2 or > 8 ||
+            sites.Any(s => s.Kind != GoalKind.Unknown || s.BaseId != 0 || s.Territory != sites[0].Territory ||
+                levels.GetRowOrDefault(s.LevelId)?.Type != 51)) return sites;
+        var count = 0;
+        foreach (var todo in row.TodoParams)
+        {
+            if (todo.ToDoCompleteSeq != sequence) continue;
+            if (++count != 1 || todo.ToDoQty != sites.Length) return sites;
+        }
+        if (count != 1) return sites;
+        HashSet<uint> ids = [];
+        foreach (var l in row.QuestListenerParams)
+        {
+            if (l.ActorSpawnSeq != sequence || l.Listener is < 2000000 or >= 3000000) continue;
+            if (l.ActorDespawnSeq == 255 || l.QuestUInt8A != 1 || l.ItemBool || l.BehaviorBool ||
+                l.AcceptBool || l.ConditionType != 0 || l.ConditionValue != 0 || l.Behavior != 0 ||
+                !ids.Add(l.Listener)) return sites;
+        }
+        if (ids.Count != sites.Length) return sites;
+        HashSet<uint> scripted = [];
+        foreach (var p in row.QuestParams)
+            if (p.ScriptInstruction.ToString().StartsWith("EOBJECT", StringComparison.Ordinal)) scripted.Add(p.ScriptArg);
+        if (!ids.IsSubsetOf(scripted)) return sites;
+        try
+        {
+            var bg = background(sites[0].Territory);
+            if (bg == null || bg.LastIndexOf('/') < 0) return sites;
+            var layout = load("bg/" + bg[..(bg.LastIndexOf('/') + 1)] + "planevent.lgb");
+            if (layout == null) return sites;
+            Dictionary<uint, Vector3> points = [];
+            foreach (var layer in layout.Layers)
+            foreach (var obj in layer.InstanceObjects)
+            {
+                if (obj.Object is not Lumina.Data.Parsing.Layer.LayerCommon.EventInstanceObject e ||
+                    !ids.Contains(e.ParentData.BaseId)) continue;
+                var p = obj.Transform.Translation;
+                Vector3 pos = new(p.X, p.Y, p.Z);
+                if (!Valid(pos) || pos == default || !points.TryAdd(e.ParentData.BaseId, pos)) return sites;
+            }
+            if (points.Count != sites.Length) return sites;
+            var result = new Site[sites.Length];
+            HashSet<uint> assigned = [];
+            for (var i = 0; i < sites.Length; i++)
+            {
+                var site = sites[i];
+                var nearest = points.OrderBy(kv => Vector3.DistanceSquared(kv.Value, site.Position)).ToArray();
+                var (id, position) = nearest[0];
+                var distance = Vector3.DistanceSquared(position, site.Position);
+                if (distance > 64 * 64 || distance >= Vector3.DistanceSquared(nearest[1].Value, site.Position) ||
+                    !assigned.Add(id)) return sites;
+                result[i] = site with { BaseId = id, Position = position, Kind = GoalKind.Interact,
+                    Confidence = 90, AllRequired = true, Reason = "任务区域、场景布置与本阶段调查对象一致" };
+            }
+            return result;
+        }
+        catch (Exception) { return sites; }
+    }
+
+    // A trigger must name the quest and overlap the current objective.
     private static Vector3? Trigger(Quest row, byte seq, ExcelSheet<Level> levels, Level todo, Vector3 center)
     {
         Vector3? matched = null;

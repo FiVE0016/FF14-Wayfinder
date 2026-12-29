@@ -43,6 +43,8 @@ Check(!CutsceneGate.Owns(quest, 0, 0) && !CutsceneGate.Owns(0, 0, 0), "未知任
 foreach (var id in new uint[] { 68688, 68701, 68702 })
 {
     Check(game.Excel.GetSheet<Quest>().GetRow(id).RowId == id, "国服日志对应任务");
+    Check(!CutsceneGate.Expired(true, 900000) && CutsceneGate.Expired(false, 180001),
+        "主动行程支持长剧情，接取监听保持原超时");
     Check(CutsceneGate.Source(id, 0, 0, true) == MovieSource.Interaction &&
         CutsceneGate.Source(id, 0x20001, 0, true) == MovieSource.Interaction,
         "两个事件槽未给出任务编号时，核实本次任务交互");

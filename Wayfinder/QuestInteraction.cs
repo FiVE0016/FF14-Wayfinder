@@ -39,7 +39,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
     private long unverified;
     private Proof verified;
     private HashSet<string>? script;
-    private bool seen, completeSent, requestSent;
+    private bool seen, completeSent, requestSent, gateSent;
     private readonly HashSet<int> menus = [];
     private QuestAnswers? answers;
     private int questionRow = -1;
@@ -67,7 +67,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         selected = null;
         started = changed = submitted = closed = 0;
         candidate = last = null;
-        seen = completeSent = requestSent = false;
+        seen = completeSent = requestSent = gateSent = false;
         menus.Clear();
         questionRow = -1;
         changedQuestioner = false;
@@ -656,6 +656,12 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         Status = "过场已结束，等待对话或任务进度。";
     }
 
+    internal static bool MayRecheck(GoalKind kind, bool accepting, bool cinematic, bool received, bool sent) =>
+        kind == GoalKind.Talk && !accepting && !cinematic && !received && !sent;
+
+    internal static bool Stalled(bool accepting, int pages, long elapsed, long inactive) =>
+        accepting ? pages >= 360 || elapsed > 180000 : inactive > 180000;
+
     internal static bool Enabled(bool talk, bool menu, bool skip, bool advance, bool choose, bool handIn) =>
         menu ? choose : talk ? skip || advance : handIn;
 
@@ -681,6 +687,8 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
             if (dialogue is { AfterReply: true } or { InBranch: true }) dialogue.Break();
             if (!daily.Wait(name, 0, now, DailyEnabled))
             {
+                if (name == "SelectYesno" && goal.GateTo != 0 && !Accepting && !cinematic && choose && !gui.GameUiHidden)
+                    return ConfirmGate(goal, now);
                 if (name == "Request" && !Accepting && !cinematic && handIn && !gui.GameUiHidden)
                     return HandOver(quest, now);
                 return End($"请手动处理当前窗口（{name}）。", true);
@@ -713,7 +721,12 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
             }
             if (seen && !QuestDialogue.AwaitNext(afterTalk, InEvent, now - closed, afterReply))
                 return End("交互窗口已关闭，等待核对任务进度。", false);
-            return !seen && now - started > 12000 ? End("未收到交互反馈，请确认目标或手动处理。", true) : DialogState.Waiting;
+            if (seen || now - started <= 12000) return DialogState.Waiting;
+            // End the empty attempt through the same path as a closed window.
+            // The planner checks the journal again before allowing a bounded retry.
+            if (MayRecheck(goal.Kind, Accepting, cinematic, seen, pages != 0 || requestSent || completeSent))
+                return End("尚未收到对话反馈，重新核对任务和现场目标。", false);
+            return End("未收到交互反馈，未重复提交。", true);
         }
 
         if (closed != 0 && (last is { Name: "Talk" } || observedTalk != null || dialogue?.AfterReply == true) &&
@@ -788,7 +801,8 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
             return End("无法确认当前对话属于本次任务和对象，已交还操作。", true);
         }
         unverified = 0;
-        if (pages >= 360 || now - started > 180000) return End("本次交互超过限制，请手动检查。", true);
+        if (Stalled(Accepting, pages, now - started, now - LastProgress))
+            return End("当前交互长时间未推进，已停止重复操作。", true);
 
         int choice = -1;
         QuestAnswers.Reply? reply = null;
@@ -1035,6 +1049,29 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
     internal static bool RequiredItems(uint quest, uint first, uint second, int count, bool ready) =>
         ready && quest is > 0x10000 and <= 0x1FFFF && count is >= 1 and <= 5 &&
         (first == quest || second == quest) && !DifferentQuest(quest, first) && !DifferentQuest(quest, second);
+
+    private DialogState ConfirmGate(Objective goal, long now)
+    {
+        if (gateSent) return now - submitted <= 6000 ? DialogState.Waiting :
+            End("入口确认窗口未关闭，未重复提交。", true);
+        var window = Find("SelectYesno");
+        if (now - started > 12000 || !Nearby(goal, true, out _, out _) ||
+            Protected.Any(name => name != "SelectYesno" && name != "SelectYesNo" && Find(name) != null) ||
+            Find("JournalResult") != null || Find("SelectString") != null || Find("SelectIconString") != null)
+            return End("入口状态已变化，未确认传送。", true);
+        if (!ReadyDialogue(window)) return DialogState.Waiting;
+        var prompt = (AddonSelectYesno*)window;
+        var text = NodeText(prompt->PromptText);
+        if (!AreaGate.Confirm(goal, text)) return End("确认框与本次区域入口不符，未操作。", true);
+        var current = ("SelectYesno", HashCode.Combine(window->Id, text));
+        if (candidate != current) { candidate = current; changed = now; return DialogState.Waiting; }
+        if (!Stable(false, now - changed, now - submitted)) return DialogState.Waiting;
+        gateSent = seen = true;
+        submitted = now;
+        if (!PressButton(window, prompt->YesButton)) return End("区域入口确认按钮不可用。", true);
+        Status = $"已请求{goal.Name}，等待换区。";
+        return DialogState.Progress;
+    }
 
     // No inventory selection. The game itself must already have accepted all
     // requested items and enabled this specific quest's Hand Over button.
