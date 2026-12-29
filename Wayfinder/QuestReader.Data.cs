@@ -1,6 +1,7 @@
 using System.Numerics;
 using Lumina.Excel;
 using Lumina.Excel.Sheets;
+using Lumina.Text.ReadOnly;
 
 namespace Wayfinder;
 
@@ -9,18 +10,26 @@ namespace Wayfinder;
 internal sealed unsafe partial class QuestReader
 {
     internal readonly record struct Site(uint LevelId, uint BaseId, ushort Territory,
-        Vector3 Position, GoalKind Kind, int Confidence, string Reason);
+        Vector3 Position, GoalKind Kind, int Confidence, string Reason, bool AllRequired = false);
 
-    internal static Site[] Resolve(Quest row, byte sequence, ExcelSheet<Level> levels)
+    internal static Site[] Resolve(Quest row, byte sequence, ExcelSheet<Level> levels,
+        Func<string, ExcelSheet<RawRow>>? script = null, Func<uint, string?>? npcName = null)
     {
         if (sequence == 0) return [];
         List<Site> sites = [];
-        foreach (var todo in row.TodoParams)
+        int tasks = 0, index = -1, locations = 0, required = 0;
+        for (var i = 0; i < row.TodoParams.Count; i++)
         {
+            var todo = row.TodoParams[i];
             if (todo.ToDoCompleteSeq != sequence) continue;
+            tasks++;
+            index = i;
+            required = todo.ToDoQty;
             foreach (var link in todo.ToDoLocation)
             {
-                if (link.RowId == 0 || levels.GetRowOrDefault(link.RowId) is not { } level ||
+                if (link.RowId == 0) continue;
+                locations++;
+                if (levels.GetRowOrDefault(link.RowId) is not { } level ||
                     level.Territory.RowId is 0 or > ushort.MaxValue) continue;
                 var point = new Vector3(level.X, level.Y, level.Z);
                 if (!Valid(point) || sites.Exists(x => x.LevelId == level.RowId)) continue;
@@ -36,7 +45,87 @@ internal sealed unsafe partial class QuestReader
                 sites.Add(new(level.RowId, id, (ushort)level.Territory.RowId, point, kind, confidence, reason));
             }
         }
+        // ToDo text uses the slot in TodoParams, not the stage number. Only
+        // consult the local script for a complete, unambiguous set of targets.
+        if (tasks == 1 && locations > 0 && locations == required && sites.Count == locations && script != null)
+            ConfirmDialogue(row, sequence, index, sites, script, npcName);
         return sites.ToArray();
+    }
+
+    private static void ConfirmDialogue(Quest row, byte sequence, int index, List<Site> sites,
+        Func<string, ExcelSheet<RawRow>> script, Func<uint, string?>? npcName)
+    {
+        var group = sites.Count > 1;
+        var first = sites[0];
+        if (group)
+        {
+            if (sequence == byte.MaxValue || sites.Any(s => s.Kind != GoalKind.Talk)) return;
+        }
+        else if (first.Kind != GoalKind.Special || sequence == byte.MaxValue && row.TargetEnd.RowId != first.BaseId)
+            return;
+        HashSet<uint> actors = [];
+        foreach (var s in sites)
+        {
+            if (s.Territory != first.Territory || s.BaseId is < 1000000 or >= 2000000 ||
+                s.Position == Vector3.Zero || !actors.Add(s.BaseId)) return;
+            int matched = 0;
+            foreach (var listener in row.QuestListenerParams)
+            {
+                if (listener.ActorSpawnSeq != sequence || listener.Listener != s.BaseId ||
+                    listener.ActorDespawnSeq == byte.MaxValue) continue;
+                // Behavior is also populated on many ordinary dialogues. Its
+                // numeric value alone never identifies the requested action.
+                matched++;
+                if (listener.QuestUInt8A != 1 || listener.ItemBool || listener.BehaviorBool ||
+                    listener.AcceptBool || listener.ConditionType != 0 || listener.ConditionValue != 0 ||
+                    (group ? listener.Behavior != 0 : listener.Behavior == 0)) return;
+            }
+            if (matched != 1) return;
+        }
+
+        try
+        {
+            var label = $"TEXT_{row.Id}_TODO_{index:00}";
+            var lines = script($"quest/{(ushort)row.RowId / 100:000}/{row.Id}");
+            if (lines.Count is 0 or > 2000) return;
+            string? text = null;
+            foreach (var line in lines)
+            {
+                if (!string.Equals(line.ReadStringColumn(0).ToString(), label, StringComparison.OrdinalIgnoreCase)) continue;
+                var value = line.ReadStringColumn(1);
+                // ToString drops macros, including item names. Never infer a
+                // conversation by stripping part of the actual instruction.
+                if (text != null || value.IsEmpty) return;
+                foreach (var token in value.AsSpan())
+                    if (token.Type != ReadOnlySePayloadType.Text) return;
+                text = value.ToString();
+            }
+            if (!TalkInstruction(text, group ? null : npcName?.Invoke(first.BaseId), group)) return;
+        }
+        catch (Exception)
+        {
+            // Optional sheet data may be missing. Keep the original classification.
+            return;
+        }
+
+        if (group)
+        {
+            for (var i = 0; i < sites.Count; i++)
+                sites[i] = sites[i] with { AllRequired = true, Reason = $"任务要求逐一对话，共 {sites.Count} 人" };
+        }
+        else sites[0] = first with { Kind = sequence == byte.MaxValue ? GoalKind.TurnIn : GoalKind.Talk,
+            Confidence = 88, Reason = "本阶段任务原文、对话角色和地点一致" };
+    }
+
+    internal static bool TalkInstruction(string? text, string? npc, bool group)
+    {
+        if (text == null || !text.EndsWith("对话", StringComparison.Ordinal)) return false;
+        if (text.StartsWith("再次和", StringComparison.Ordinal)) text = text[2..];
+        if (!text.StartsWith('和') || text.Length <= 3) return false;
+        var subject = text[1..^2];
+        if (subject.IndexOfAny(['，', '。', '、', '；', '！', '？', '\n', '\r']) >= 0) return false;
+        return group || !string.IsNullOrWhiteSpace(npc) &&
+            (subject == npc || subject.EndsWith("的" + npc, StringComparison.Ordinal));
     }
 
     // Region entries (51) describe a map search area, not a movement target.

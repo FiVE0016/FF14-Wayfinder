@@ -74,7 +74,9 @@ internal sealed unsafe partial class QuestReader(IDataManager data, IObjectTable
         if (cached != (quest.Id, quest.Sequence))
         {
             if (data.GetExcelSheet<Quest>().GetRowOrDefault(quest.Id) is not { } row) return [];
-            cachedSites = Resolve(row, quest.Sequence, data.GetExcelSheet<Level>());
+            cachedSites = Resolve(row, quest.Sequence, data.GetExcelSheet<Level>(),
+                name => data.GetExcelSheet<Lumina.Excel.RawRow>(null, name),
+                id => data.GetExcelSheet<ENpcResident>().GetRowOrDefault(id)?.Singular.ToString());
             cached = (quest.Id, quest.Sequence);
         }
         var hints = ReadHints(quest);
@@ -125,6 +127,6 @@ internal sealed unsafe partial class QuestReader(IDataManager data, IObjectTable
             }
             if (id != 0) evidence += " · 现场已确认";
         }
-        return new(site.BaseId, id, title, site.Territory, best, site.Kind, score, evidence, source is "任务栏" or "地图标记");
+        return new(site.BaseId, id, title, site.Territory, best, site.Kind, score, evidence, source is "任务栏" or "地图标记", site.AllRequired);
     }
 }

@@ -159,7 +159,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         Status = "已请求交互，等待游戏界面或任务进度变化。";
         // The return value is not a quest acknowledgement.
         target->InteractWithObject(native, false);
-        if (Diagnostics?.Invoke() != false) log.Information("[寻迹者] 交互请求 任务 {Quest} 阶段 {Seq} 目标表号 {Base}。", quest.Id, quest.Sequence, goal.DataId);
+        if (Diagnostics?.Invoke() != false) log.Information("[WAYFINDER] 交互请求 任务 {Quest} 阶段 {Seq} 目标表号 {Base}。", quest.Id, quest.Sequence, goal.DataId);
         return true;
     }
 
@@ -253,7 +253,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
                 answers = null;
                 dialogue = null;
                 if (Diagnostics?.Invoke() != false)
-                    log.Information("[寻迹者] 任务 {Quest} 文本不可用 {Type}，仅使用原生事件核验。", quest.Id, e.GetType().Name);
+                    log.Information("[WAYFINDER] 任务 {Quest} 文本不可用 {Type}，仅使用原生事件核验。", quest.Id, e.GetType().Name);
             }
         }
     }
@@ -349,7 +349,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         var linked = targetMatch || !conflict && !wasBound && Handler(fw, questId, address, false);
         var bound = movie.Check(now, fw->Scene, conflict, close, linked);
         if (bound != wasBound && Diagnostics?.Invoke() != false)
-            log.Information("[寻迹者] 任务 {Quest} 阶段 {Seq} 交互过场关联 {Bound}，场景 {Scene}，距交互 {Age} 毫秒，目标关联 {Link}，现场对象 {Live}，冲突 {Conflict}。",
+            log.Information("[WAYFINDER] 任务 {Quest} 阶段 {Seq} 交互过场关联 {Bound}，场景 {Scene}，距交互 {Age} 毫秒，目标关联 {Link}，现场对象 {Live}，冲突 {Conflict}。",
                 quest.Id, quest.Sequence, bound, fw->Scene, now - started, linked, address != 0, conflict);
         return bound;
     }
@@ -440,7 +440,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         if (Blocker() is { } name)
         {
             if (!daily.Wait(name, 0, now, DailyEnabled)) return End($"请手动处理当前窗口（{name}）。", true);
-            Status = $"等待 Daily Routines 处理 {name}，寻迹者不代点此窗口。";
+            Status = $"等待 Daily Routines 处理 {name}，WAYFINDER 不代点此窗口。";
             return DialogState.Waiting;
         }
         var results = Find("JournalResult");
@@ -460,7 +460,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
                 {
                     Status = "对白暂时收起，等待动作结束和下一页，继续核对任务进度。";
                     if (Diagnostics?.Invoke() != false)
-                        log.Information("[寻迹者] 任务 {Quest} 对白暂时收起，事件占用 {Occupied}，本轮已提交 {Count} 次。", quest.Id, InEvent, pages);
+                        log.Information("[WAYFINDER] 任务 {Quest} 对白暂时收起，事件占用 {Occupied}，本轮已提交 {Count} 次。", quest.Id, InEvent, pages);
                 }
             }
             if (seen && !QuestDialogue.AwaitNext(afterTalk, InEvent, now - closed))
@@ -469,7 +469,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         }
 
         if (closed != 0 && (last is { Name: "Talk" } || observedTalk != null) && Diagnostics?.Invoke() != false)
-            log.Information("[寻迹者] 任务 {Quest} 经过 {Gap} 毫秒再次出现交互窗口，重新核验归属。", quest.Id, now - closed);
+            log.Information("[WAYFINDER] 任务 {Quest} 经过 {Gap} 毫秒再次出现交互窗口，重新核验归属。", quest.Id, now - closed);
         closed = 0;
         resumed = false;
         seen = true;
@@ -510,13 +510,13 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
             if (unverified == 0) unverified = now;
             if (now - unverified < 3500) return DialogState.Waiting;
             if (Diagnostics?.Invoke() != false)
-                log.Information("[寻迹者] 任务 {Quest} 阶段 {Seq} 对话归属拒绝 {Window} · {Evidence}。",
+                log.Information("[WAYFINDER] 任务 {Quest} 阶段 {Seq} 对话归属拒绝 {Window} · {Evidence}。",
                     quest.Id, quest.Sequence, unit->NameString, evidence);
             return End("无法确认当前对话属于本次任务和对象，已交还操作。", true);
         }
         unverified = 0;
         if (verified != proof && Diagnostics?.Invoke() != false)
-            log.Information("[寻迹者] 任务 {Quest} 阶段 {Seq} 界面 {Window} 归属核验通过 {Proof}。",
+            log.Information("[WAYFINDER] 任务 {Quest} 阶段 {Seq} 界面 {Window} 归属核验通过 {Proof}。",
                 quest.Id, quest.Sequence, unit->NameString, proof);
         verified = proof;
         if (pages >= 360 || now - started > 180000) return End("本次交互超过限制，请手动检查。", true);
@@ -553,7 +553,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
                 observedAt = now;
                 movie?.ObserveTalk(now);
                 if (Diagnostics?.Invoke() != false)
-                    log.Information("[寻迹者] 任务 {Quest} 让行时对白已切换，新页已核实，未重复提交旧页。", quest.Id);
+                    log.Information("[WAYFINDER] 任务 {Quest} 让行时对白已切换，新页已核实，未重复提交旧页。", quest.Id);
             }
             if (yielding && !menu && results == null)
             {
@@ -610,7 +610,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
             movie?.ObserveTalk(now);
             Status = skip ? "正在快速跳过当前任务对白。" : "已请求推进一页对话。";
         }
-        if (Diagnostics?.Invoke() != false) log.Information("[寻迹者] 任务 {Quest} 界面 {Window} 第 {Page} 次提交，归属 {Proof}，等待反馈。", quest.Id, title, pages, proof);
+        if (Diagnostics?.Invoke() != false) log.Information("[WAYFINDER] 任务 {Quest} 界面 {Window} 第 {Page} 次提交，归属 {Proof}，等待反馈。", quest.Id, title, pages, proof);
         return DialogState.Progress;
     }
 

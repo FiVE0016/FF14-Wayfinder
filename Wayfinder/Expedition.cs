@@ -2,7 +2,7 @@ using System.Numerics;
 
 namespace Wayfinder;
 
-internal enum Journey { Idle, Planning, Travelling, Verifying, Paused, Complete }
+internal enum Journey { Idle, Planning, Travelling, Verifying, Paused, Complete, SceneLoad, AwaitProgress }
 internal enum Intent { Wait, Travel, Use, Watch }
 internal enum RouteMode { Continuous, OneStep, Lead }
 internal readonly record struct Decision(Intent Intent, Objective? Goal, string Reason);
@@ -11,13 +11,14 @@ internal readonly record struct Decision(Intent Intent, Objective? Goal, string 
 internal sealed class Expedition
 {
     internal Journey State { get; private set; }
-    internal bool Active => State is Journey.Planning or Journey.Travelling or Journey.Verifying;
+    internal bool Active => State is Journey.Planning or Journey.Travelling or Journey.Verifying or Journey.SceneLoad or Journey.AwaitProgress;
     internal string Status { get; private set; } = "选择一项已接任务，查看当前步骤。";
     internal uint QuestId { get; private set; }
     internal int Steps { get; private set; }
     internal RouteMode Mode { get; private set; }
     internal Objective? Locked { get; private set; }
     internal int Revision { get; private set; }
+    internal bool Expired(long now) => now >= limit;
     private readonly List<Objective> used = [];
     private ushort zone;
     internal bool CrossZones { get; set; }
@@ -26,6 +27,9 @@ internal sealed class Expedition
     private long next, limit, atGoal, pendingSince, missingSince;
     private ulong observedProgress;
     private byte observedSequence;
+    private long sceneDeadline;
+    private ushort observedZone;
+    private ulong sceneOwner;
 
     internal void Start(QuestEntry quest, ulong stamp, ushort territory, RouteMode mode, long now)
     {
@@ -98,7 +102,13 @@ internal sealed class Expedition
             if (exclude != null && AlreadyUsed(exclude, o)) continue;
             var value = Vector3.Distance(player, o.Position) + (100 - o.Confidence) * 1.5f +
                 (o.ObjectId == 0 ? 4 : 0);
-            if (value < score) { best = o; score = value; }
+            if (best != null && best.AllRequired && o.AllRequired && best.Marked != o.Marked)
+            {
+                if (!o.Marked) continue;
+            }
+            else if (value >= score) continue;
+            best = o;
+            score = value;
         }
         return best;
     }
@@ -123,7 +133,14 @@ internal sealed class Expedition
         {
             if (g.Territory == territory || !CanAct(g, g.Territory) ||
                 (Locked != null && !Same(g, Locked)) || (Active && AlreadyUsed(used, g))) continue;
-            if (remote != null) return null;
+            if (remote != null)
+            {
+                // Only a single, fully required group can justify choosing an
+                // entry point. Never rank positions in two different zones.
+                if (!remote.AllRequired || !g.AllRequired || remote.Territory != g.Territory ||
+                    remote.Kind != GoalKind.Talk || g.Kind != GoalKind.Talk) return null;
+                if (remote.Marked != g.Marked ? remote.Marked : remote.DataId <= g.DataId) continue;
+            }
             remote = g;
         }
         return remote;
@@ -132,7 +149,7 @@ internal sealed class Expedition
     internal Objective? ForMode(RouteMode mode, Objective[] goals, ushort territory, Vector3 player)
     {
         var target = Preview(goals, territory, player);
-        if (target != null || mode != RouteMode.Lead || goals.Length != 1 || territory == 0 || !Valid(player))
+        if (target != null || mode == RouteMode.OneStep || goals.Length != 1 || territory == 0 || !Valid(player))
             return target;
         var g = goals[0];
         // A destination alone can authorize a user-requested walk, never an
@@ -140,6 +157,7 @@ internal sealed class Expedition
         if (g.Territory == 0 || !Valid(g.Position) || g.Position == Vector3.Zero ||
             g.Confidence is < 50 or > 79 || Locked != null && !Same(g, Locked) ||
             g.Territory != territory && (!CrossZones || !g.Marked)) return null;
+        if (mode == RouteMode.Continuous && (!g.Marked || Active && AlreadyUsed(used, g))) return null;
         return g.Kind switch
         {
             GoalKind.Special when g.DataId != 0 => g,
@@ -153,17 +171,80 @@ internal sealed class Expedition
         if (goals.Length == 0) return "没有可核实的任务地点，请查看游戏任务日志。";
         if (!CrossZones && goals.All(g => g.Territory != 0 && g.Territory != territory))
             return "目标在外区，请开启自动换区或手动前往。";
-        if (goals.Length > 1) return "有多个候选地点，请先在游戏中追踪任务。";
-        if (goals[0].Confidence < 50) return "任务栏与地图标记不一致，等待刷新。";
+        if (goals.Any(g => g.Confidence < 50)) return "任务栏与地图标记不一致，等待刷新。";
+        if (goals.Length > 1) return "存在多个未确定的候选地点，等待本阶段的任务标记。";
         if (mode != RouteMode.Lead && ForMode(RouteMode.Lead, goals, territory, player) != null)
-            return "此步需要手动处理，请点「仅带路」。";
+            return $"只能确认位置。{goals[0].Evidence}，可选择「仅带路」。";
         return "此阶段缺少可信目标，请在游戏中追踪任务或手动推进。";
     }
 
     internal bool Current(QuestEntry quest, ulong stamp) =>
         quest.Id == QuestId && quest.Sequence == sequence && stamp == progress;
 
-    // Only the route controller may rebase the zone, after stable arrival. Keep
+    // A cutscene can transport the character without an active navigation route.
+    // Wait without sending input. A new territory never counts as quest progress.
+    internal bool BeginSceneLoad(bool owned, ulong character, long now)
+    {
+        if (!owned || character == 0 || Mode == RouteMode.Lead || Locked == null ||
+            !(State == Journey.Verifying || Locked.Kind == GoalKind.Visit && State == Journey.Travelling)) return false;
+        sceneDeadline = now + 45_000;
+        sceneOwner = character;
+        pendingSince = 0;
+        State = Journey.SceneLoad;
+        Status = "当前任务剧情正在转场，等待角色和日志恢复。";
+        return true;
+    }
+
+    internal bool CheckSceneLoad(ulong character, ushort territory, QuestEntry? quest, ulong stamp,
+        bool complete, long now)
+    {
+        if (State != Journey.SceneLoad) return false;
+        if (now >= sceneDeadline) { Pause("剧情转场后未能确认任务进度，已停止。"); return false; }
+        if (character != 0 && character != sceneOwner || quest != null && quest.Id != QuestId)
+        { Pause("转场前后的角色或任务不同，已停止。"); return false; }
+        if (character == 0 || territory == 0 || (quest == null ? !complete :
+            stamp == 0 || territory != zone && Current(quest, stamp)))
+        {
+            pendingSince = 0;
+            return false;
+        }
+        byte seq = quest?.Sequence ?? 0;
+        if (pendingSince == 0 || observedZone != territory || observedProgress != stamp || observedSequence != seq)
+        {
+            observedZone = territory;
+            observedProgress = stamp;
+            observedSequence = seq;
+            pendingSince = now;
+            return false;
+        }
+        if (now - pendingSince < 550) return false;
+        pendingSince = 0;
+        if (complete && quest == null) { Pause("游戏已确认任务完成。", true); return false; }
+        if (quest == null) return false;
+        if (Current(quest, stamp))
+        {
+            State = Locked?.Kind == GoalKind.Visit ? Journey.Travelling : Journey.Verifying;
+            atGoal = now;
+            Status = "已回到原地图，继续核对当前交互。";
+        }
+        else
+        {
+            zone = territory;
+            Advance(seq, stamp, now);
+        }
+        return Active;
+    }
+
+    private Decision Advance(byte seq, ulong stamp, long now)
+    {
+        Steps++;
+        if (Mode != RouteMode.Continuous) return Stop("已确认一步进度变化，单步执行结束。");
+        if (Steps >= 60) return Stop("本次已确认 60 次进度变化，请核对后再继续。");
+        Plan(seq, stamp, now);
+        return Wait("进度已更新，重新解析。");
+    }
+
+    // Only the route controller may rebase a navigation trip after stable arrival. Keep
     // the lock and original progress stamp until Tick has checked the journal.
     internal bool Arrive(ushort territory, long now)
     {
@@ -190,7 +271,7 @@ internal sealed class Expedition
     internal Decision Tick(QuestEntry? quest, ulong stamp, bool completed, ushort territory,
         Vector3 player, Objective[] goals, long now, bool requireLanding = false)
     {
-        if (!Active) return new(Intent.Wait, null, Status);
+        if (!Active || State == Journey.SceneLoad) return new(Intent.Wait, null, Status);
         if (territory != zone || !Valid(player)) return Stop("已切换地图或角色位置不可用，需重新启动。");
         if (quest == null || stamp == 0)
         {
@@ -209,14 +290,10 @@ internal sealed class Expedition
                 pendingSince = now;
             }
             if (now - pendingSince < 350) return Wait("任务数据变化，等待游戏确认。");
-            Steps++;
-            if (Mode != RouteMode.Continuous) return Stop("已确认一步进度变化，单步执行结束。");
-            if (Steps >= 60) return Stop("本次已确认 60 次进度变化，请核对后再继续。");
-            Plan(quest.Sequence, stamp, now);
-            return Wait("进度已更新，重新解析。");
+            return Advance(quest.Sequence, stamp, now);
         }
         pendingSince = 0;
-        if (now < next) return Wait(Status);
+        if (now < next || State == Journey.AwaitProgress) return Wait(Status);
         if (State == Journey.Verifying)
         {
             if (now - atGoal > 45_000) return Stop("交互后未确认任务进度，请检查对话或任务条件。");
@@ -227,14 +304,14 @@ internal sealed class Expedition
         if (current == null)
         {
             if (missingSince == 0) missingSince = now;
-            if (now - missingSince < 1800) return Wait("等待有效标记或任务对象出现。");
+            var grace = Mode == RouteMode.Continuous && Locked == null && Steps > 0 &&
+                (goals.Length == 0 || goals.Any(g => g.Confidence < 50) ||
+                 goals.Length > 1 && goals.All(g => !g.Marked && g.Confidence < 80)) ? 10_000 : 1800;
+            if (now - missingSince < grace) return Wait("等待有效标记或任务对象出现。");
             if (Locked != null) return Stop("原目标已消失或身份发生变化，未自动改点其他对象。");
             if (goals.Any(o => CanAct(o, zone) && AlreadyUsed(used, o)))
                 return Stop("本阶段的目标已经交互过，未重复提交。请确认剩余条件。");
-            if (goals.Length == 0) return Stop("当前步骤没有可靠的任务标记，请查看任务日志。");
-            if (goals.All(g => g.Territory != zone && g.Territory != 0)) return Stop(CrossZones ? "没有唯一可信的跨区目标，未发起行程。" : "目标在其他地图，请启用自动换区或自行前往。");
-            if (goals.Any(g => g.Kind == GoalKind.Fight)) return Stop("此步骤需要战斗，请手动处理或使用原有战斗设置。");
-            return Stop("目标需要特殊操作或证据不足，保留手动处理。");
+            return Stop(Reason(Mode, goals, zone, player));
         }
         missingSince = 0;
         if (Locked is { ObjectId: not 0 } && current.ObjectId == 0)
@@ -249,6 +326,15 @@ internal sealed class Expedition
             return new(Intent.Travel, current, Status);
         }
         if (Mode == RouteMode.Lead) return Stop("已带到目标附近，后续操作由你完成。");
+        if (!CanAct(current, zone))
+        {
+            // A marker is sufficient to move close, never to submit a special
+            // action. Continue only after the game records new progress.
+            State = Journey.AwaitProgress;
+            limit = now + 180_000;
+            Revision++;
+            return Wait("已到任务标记附近，等待当前条件达成。进度更新后自动继续，移动或取消可停止。");
+        }
         if (atGoal == 0) atGoal = now;
         if (now - atGoal < 450) return Wait("已到附近，复核目标身份。");
         if (current.ObjectId == 0 || current.Kind == GoalKind.Visit)

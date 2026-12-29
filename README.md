@@ -1,6 +1,6 @@
-# 寻迹者 · WAYFINDER
+# WAYFINDER
 
-这是 FF14 国服插件寻迹者的独立源码仓库。插件适用于 Windows x64 的国服卫月 API 15。
+这是 FF14 国服插件 WAYFINDER 的独立源码仓库。插件适用于 Windows x64 的国服卫月 API 15。
 
 查看已接任务的下一步，选择带路、单步或连续执行。
 

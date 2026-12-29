@@ -32,7 +32,7 @@ internal static partial class Program
         Run("交互守卫", Interaction);
         Run("交互与过场衔接", MovieOwnership);
         Run("国服任务表和阶段定位", () => CheckSheets(path));
-        Console.WriteLine($"寻迹者离线验证通过，共 {checks:N0} 项。");
+        Console.WriteLine($"WAYFINDER 离线验证通过，共 {checks:N0} 项。");
         return 0;
     }
 }

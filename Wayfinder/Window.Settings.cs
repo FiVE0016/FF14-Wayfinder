@@ -151,6 +151,6 @@ public sealed partial class Plugin
             }
             finally { ImGui.EndCombo(); }
         }
-        Help("仅影响寻迹者发起的骑乘。可搜索当前角色已解锁坐骑。默认沿用 MTR 偏好，地面后备使用随机坐骑。换角后如未解锁指定坐骑，本次使用随机坐骑。");
+        Help("仅影响 WAYFINDER 发起的骑乘。可搜索当前角色已解锁坐骑。跟随导航设置时，MTR 沿用自身偏好，Navex 和 vnavmesh 地面行程使用随机坐骑。换角后如未解锁指定坐骑，本次使用随机坐骑。");
     }
 }

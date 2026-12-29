@@ -59,7 +59,7 @@ public sealed partial class Plugin
     private void DeclineFerry(string reason)
     {
         dockWatch.Reject();
-        if (options.Diagnostics) log.Information("[寻迹者] 渡船 · {Reason}，未抢占 MTR 行程。", reason);
+        if (options.Diagnostics) log.Information("[WAYFINDER] 渡船 · {Reason}，未抢占 MTR 行程。", reason);
     }
 
     private bool WatchFerry(Passage trip, long now)
@@ -87,7 +87,7 @@ public sealed partial class Plugin
                 !dockWatch.Start(leg, dock, position, ride.Mounted, now))
                 DeclineFerry("无法确认船员、票价或余额");
             else if (options.Diagnostics) log.Information(
-                "[寻迹者] 渡船 · MTR 正在登船，航线 {Warp}，船员 {Npc}，目的地 {Destination}，原报价 {Gil} 金币。先观察 7.5 秒。",
+                "[WAYFINDER] 渡船 · MTR 正在登船，航线 {Warp}，船员 {Npc}，目的地 {Destination}，原报价 {Gil} 金币。先观察 7.5 秒。",
                 leg.Warp, leg.Npc, dock.Ticket.Destination, leg.Gil);
             return false;
         }

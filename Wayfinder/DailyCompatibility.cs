@@ -73,6 +73,6 @@ internal sealed class DailyCompatibility(IDalamudPluginInterface pi, IPluginLog 
         bool changed;
         try { changed = modules.Refresh(cooperate, cooperate && query.HasFunction ? query.InvokeFunc : null); }
         catch (Exception) { changed = modules.Refresh(cooperate, null); }
-        if (changed && diagnostics) log.Information("[寻迹者] [Daily 适配] {Status}", Status);
+        if (changed && diagnostics) log.Information("[WAYFINDER] [Daily 适配] {Status}", Status);
     }
 }

@@ -126,6 +126,8 @@ internal sealed unsafe class QuestCutscene(IGameGui gui, ICondition flags, IPlug
     internal Func<uint, long, bool>? OwnsInteraction { get; init; }
     internal bool TrustedDialog { get; private set; }
     private uint task;
+    internal bool OwnsTransfer(uint quest) => task != 0 && task == quest &&
+        reported is { Source: MovieSource.Native or MovieSource.Interaction };
     private long started, next, answeredAt;
     private (MovieSource Source, bool Entry)? reported;
     private bool diagnostics;
@@ -146,7 +148,7 @@ internal sealed unsafe class QuestCutscene(IGameGui gui, ICondition flags, IPlug
     private CutsceneResult Report(string reason, CutsceneResult state = CutsceneResult.Waiting)
     {
         if (Status != reason && diagnostics)
-            log.Information("[寻迹者] 任务 {Quest} 过场 · {Status}", task, reason);
+            log.Information("[WAYFINDER] 任务 {Quest} 过场 · {Status}", task, reason);
         Status = reason;
         return state;
     }
@@ -227,7 +229,7 @@ internal sealed unsafe class QuestCutscene(IGameGui gui, ICondition flags, IPlug
         if (diagnostics && reported != (source, canRequest))
         {
             reported = (source, canRequest);
-            log.Information("[寻迹者] 任务 {Quest} 过场归属 {Source}，事件 {First}/{Second}，场景 {Scene}，片段 {Movie}，原生跳过入口 {Entry}，自动跳过 {Enabled}。",
+            log.Information("[WAYFINDER] 任务 {Quest} 过场归属 {Source}，事件 {First}/{Second}，场景 {Scene}，片段 {Movie}，原生跳过入口 {Entry}，自动跳过 {Enabled}。",
                 quest, source, first, second, fw == null ? -1 : fw->Scene, MovieId(), canRequest, skipEnabled);
         }
         if (source == MovieSource.Conflict) return Block("检测到其他任务事件，未操作当前过场。");
@@ -263,7 +265,7 @@ internal sealed unsafe class QuestCutscene(IGameGui gui, ICondition flags, IPlug
             var heading = Heading(box);
             if (!pending && (heading is CutsceneGate.Prompt or "确定要跳过动画吗？") &&
                 daily.Wait("SkipPrompt", box->Id, now, DailyEnabled))
-                return Report("已有跳过提示，等待 Daily Routines 处理，寻迹者不代为确认。");
+                return Report("已有跳过提示，等待 Daily Routines 处理，WAYFINDER 不代为确认。");
             if (heading == "确定要跳过动画吗？") return Block("出现其他动画提示，未确认。");
             if (heading != CutsceneGate.Prompt && !pending && (agent == null || agent->SkipDialogAddonId == 0))
                 return source == MovieSource.Native ? Dialog(source) : Block("未核实过场选项所属任务，请手动选择。");
@@ -276,7 +278,7 @@ internal sealed unsafe class QuestCutscene(IGameGui gui, ICondition flags, IPlug
             if (!gate.Match(quest, fw->Scene, callback, agent->SkipDialogAddonId, box->Id, index))
             {
                 if (diagnostics)
-                    log.Information("[寻迹者] 任务 {Quest} 跳过核验未通过，场景一致 {Scene}，入口一致 {Entry}，原生窗口 {Expected}，当前窗口 {Visible}，标题一致 {Heading}，确认项 {Index}。",
+                    log.Information("[WAYFINDER] 任务 {Quest} 跳过核验未通过，场景一致 {Scene}，入口一致 {Entry}，原生窗口 {Expected}，当前窗口 {Visible}，标题一致 {Heading}，确认项 {Index}。",
                         quest, fw->Scene == gate.Key.Scene, callback == gate.Key.Callback, agent->SkipDialogAddonId,
                         box->Id, heading == CutsceneGate.Prompt, index);
                 return Block("跳过窗口的来源、标题或选项不匹配，未确认。");

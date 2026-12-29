@@ -40,12 +40,27 @@ internal sealed partial class WayNavigation
         if (disposed || Running || Stopping) return false;
         state = Snapshot(now);
         if (state.Yield) return false;
-        groundReady = state.CanSubmit(NavigationEngine.Vnav) && state.Realm.State == NavigationState.Missing;
+        groundReady = WayRoute.GroundReady(state);
         if (mtr == null) return state.Realm.State == NavigationState.Missing;
         world ??= new(pi);
         realmReady = world.Available(mtr) && mineChannel.Matches(mtr) && stopChannel.Matches(mtr)
             && mineChannel.Handler is Func<bool> && stopChannel.Handler is Func<Task>;
-        return realmReady;
+        return realmReady || groundReady;
+    }
+
+    // Stop only an owned cross-zone leg, and only once another provider
+    // really can accept its remaining ground section. Let StopAsync finish
+    // before permitting any new query or interaction.
+    internal bool TryGroundHandoff(long now)
+    {
+        if (selected != NavigationEngine.Realm || Stopping || local is not { IsCompleted: false } ||
+            issuedBy == null || !WayRoute.CanSwitchToGround(Snapshot(now)) || mtr != issuedBy ||
+            !mineChannel.Matches(issuedBy) || !stopChannel.Matches(issuedBy) || !mine.InvokeFunc())
+            return false;
+        StopForInteraction(now);
+        if (!Stopping && !FreeForInteraction(now))
+            throw new InvalidOperationException("无法确认跨区路线释放。");
+        return true;
     }
 
     internal bool Launch(Objective target, bool localOnly, FareMode fare, bool mount,

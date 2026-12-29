@@ -23,11 +23,32 @@ internal static partial class Program
 
         var idle = new NavigationStatus(NavigationState.Idle, CanRoute: true);
         var nav = new NavigationSnapshot(idle, idle, idle);
-        Check(WayRoute.Select(nav, 0) == NavigationEngine.Realm &&
-              WayRoute.Select(nav, 1) == NavigationEngine.Vnav &&
-              WayRoute.Select(nav, 2) == NavigationEngine.Realm, "优先 MTR，首次重算改用 vnavmesh");
-        Check(WayRoute.Select(nav with { Realm = default }, 0) == NavigationEngine.Vnav, "仅 vnavmesh 可用");
-        Check(WayRoute.Select(nav with { Realm = default, Vnav = default }, 0) == NavigationEngine.None, "不调用旁路寻路器");
+        Check(WayRoute.Select(nav, false, false) == NavigationEngine.Navex &&
+              WayRoute.Select(nav, true, false) == NavigationEngine.Vnav &&
+              WayRoute.Select(nav, true, true) == NavigationEngine.Realm, "地面顺序 Navex、vnavmesh、MTR");
+        Check(WayRoute.Select(nav with { Navex = default }, false, false) == NavigationEngine.Vnav &&
+              WayRoute.Select(nav with { Navex = default }, false, true) == NavigationEngine.Realm,
+              "没有 Navex 时首次失败即可切换 MTR");
+        Check(WayRoute.Select(nav with { Vnav = default }, true, false) == NavigationEngine.Realm,
+              "没有 vnavmesh 时跳过不可用的后备");
+        Check(WayRoute.Select(nav with { Navex = new(NavigationState.Loading) }, false, false) == NavigationEngine.Vnav,
+              "Navex 网格准备中不阻挡现有地面能力");
+        var navex = new NavigationSnapshot(default, default, idle);
+        Check(WayRoute.Select(navex, false, false) == NavigationEngine.Navex &&
+              WayRoute.Select(navex, true, false) == NavigationEngine.Navex, "唯一可用提供者可以在重算上限内重试");
+        Check(WayRoute.Select(default, false, false) == NavigationEngine.None, "没有提供者不请求移动");
+        Check(WayRoute.GroundReady(nav) && WayRoute.GroundReady(navex) &&
+              !WayRoute.GroundReady(new(idle, default, default)), "MTR 已加载时同样可以优先使用地面引擎");
+        Check(!WayRoute.NeedsGraph(false, false, false, true) && WayRoute.NeedsGraph(false, false, false, false),
+              "同图长途有优先地面引擎时不强制 MTR");
+        Check(WayRoute.NeedsGraph(true, false, false, true) && WayRoute.NeedsGraph(false, true, false, true) &&
+              WayRoute.NeedsGraph(false, false, true, true), "跨区、水域及已有骑乘保留完整行程");
+        var transferring = nav with { Realm = new(NavigationState.Moving, Own: true) };
+        Check(WayRoute.CanSwitchToGround(transferring) &&
+              WayRoute.CanSwitchToGround(transferring with { Navex = default }) &&
+              !WayRoute.CanSwitchToGround(transferring with { Realm = new(NavigationState.Moving) }) &&
+              !WayRoute.CanSwitchToGround(transferring with { Navex = default, Vnav = default }),
+              "到达目的地地图后只交接自己的 MTR 路线，地面引擎必须可用");
 
         var goal = new Objective(10, 20, "对话", 130, point, GoalKind.Talk, 90, "");
         var vnav = new NavigationSnapshot(default, idle, default);
@@ -38,11 +59,14 @@ internal static partial class Program
             "已到交互范围，无插件时仍可原生交互");
         var prompt = NavigationGuide.Missing(default, ground);
         Check(ground == NavigationNeed.Ground && prompt != null && prompt.Contains("卫月插件安装器") &&
-            prompt.Contains("MappingTheRealm 或 vnavmesh") && prompt.Contains("下载安装并启用"),
+            prompt.Contains("Navex、vnavmesh 或 MappingTheRealm") && prompt.Contains("下载安装并启用"),
             "同图无导航插件时说明如何任选一个安装");
         Check(direct == NavigationNeed.Direct && NavigationGuide.Missing(default, direct)?.Contains("直达水晶") == true &&
             NavigationGuide.Missing(vnav, direct) == null && NavigationGuide.Missing(vnav, ground) == null,
             "直达水晶可用时保留 vnavmesh 地面行程");
+        Check(NavigationGuide.Missing(navex, direct) == null && NavigationGuide.Missing(navex, ground) == null &&
+              NavigationGuide.Missing(default, ground, true, true, true)?.Contains("Navex 已安装但未加载") == true,
+              "直达水晶与同图行程支持仅安装 Navex，缺失时引导启用首选引擎");
         foreach (var (need, label) in new[]
         {
             (NavigationGuide.Need(goal, 130, point, true, true, false, false), "骑着坐骑"),
@@ -53,7 +77,8 @@ internal static partial class Program
         {
             var message = NavigationGuide.Missing(vnav, need);
             Check(message != null && message.Contains(label) && message.Contains("MappingTheRealm") &&
-                !message.Contains("vnavmesh") && NavigationGuide.Missing(nav, need) == null,
+                !message.Contains("vnavmesh") && !message.Contains("Navex") && NavigationGuide.Missing(nav, need) == null &&
+                NavigationGuide.Missing(navex, need) == message,
                 $"仅 MTR 可满足的行程提示正确插件，{label}");
         }
         foreach (var (need, realm, vnm, provider) in new[]
@@ -82,10 +107,18 @@ internal static partial class Program
                 Check(NavigationGuide.Missing(new(default, default, busy), ground) == null &&
                     NavigationGuide.Missing(new(default, busy, default), NavigationNeed.Transfer) == null,
                     $"导航占用时不提示安装其他插件，{state}");
-            Check(WayRoute.Select(nav with { Realm = busy }, retry) == NavigationEngine.None &&
-                  WayRoute.Select(nav with { Vnav = busy }, retry) == NavigationEngine.None &&
-                  WayRoute.Select(nav with { Navex = busy }, retry) == NavigationEngine.None,
+            Check(WayRoute.Select(nav with { Realm = busy }, retry == 1, false) == NavigationEngine.None &&
+                  WayRoute.Select(nav with { Vnav = busy }, retry == 1, false) == NavigationEngine.None &&
+                  WayRoute.Select(nav with { Navex = busy }, retry == 1, false) == NavigationEngine.None &&
+                  !WayRoute.CanSwitchToGround(transferring with { Navex = busy }) &&
+                  !WayRoute.CanSwitchToGround(transferring with { Vnav = busy }),
                   $"不抢占其他路线，状态 {state}，重算次数 {retry}");
+            Check(!WayRoute.OtherBusy(nav with { Navex = busy }, NavigationEngine.Navex) &&
+                  WayRoute.OtherBusy(nav with { Vnav = busy }, NavigationEngine.Navex) &&
+                  WayRoute.OtherBusy(nav with { Navex = busy }, NavigationEngine.Vnav) &&
+                  WayRoute.OtherBusy(nav with { Realm = busy }, NavigationEngine.Vnav) &&
+                  WayRoute.OtherBusy(nav with { Navex = busy }, NavigationEngine.Realm),
+                  "只让自己的引擎单独核验计划身份，不忽略其他引擎占用");
         }
     }
 }

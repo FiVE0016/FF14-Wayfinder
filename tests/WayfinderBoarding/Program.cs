@@ -114,7 +114,7 @@ Check(!reader.Read(plugin, new Func<string>(() => "UseWarp"), 613, out _), "不�
 Call(report, "Record", "Planned route (5 legs)", plan, true);
 Check(!Candidate(), "重算作废此前登船步骤");
 Report(caller: "Other");
-Check(!Candidate(), "报告不属于寻迹者");
+Check(!Candidate(), "报告不属于 WAYFINDER");
 Report(request: "MoveTo");
 Check(!Candidate(), "同一插件短途移动不可购票");
 Report(cmd: detail.Replace("3/5", "2/5"));

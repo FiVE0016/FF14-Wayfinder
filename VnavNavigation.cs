@@ -13,7 +13,7 @@ internal sealed class VnavNavigation : INavigationDriver
     private readonly ICallGateSubscriber<List<Vector3>, bool, object> move;
     private readonly ICallGateSubscriber<List<Vector3>> remaining;
     private readonly ICallGateSubscriber<object> stop;
-    private readonly NavigationChannel stopChannel;
+    private readonly NavigationChannel stopChannel, flagPoint;
     private readonly NavigationChannel[] observation, routing;
     private WeakReference<object>? submittedPlan;
     private List<Vector3>? submitted;
@@ -32,6 +32,7 @@ internal sealed class VnavNavigation : INavigationDriver
         remaining = pi.GetIpcSubscriber<List<Vector3>>("vnavmesh.Path.ListWaypoints");
         stop = pi.GetIpcSubscriber<object>("vnavmesh.Path.Stop");
         stopChannel = new(stop, true);
+        flagPoint = new(pi.GetIpcSubscriber<Vector3?>("vnavmesh.Query.Mesh.FlagToPoint"));
         observation = [new(ready), new(finding), new(simple), new(running)];
         routing = [new(allowed), new(calculate), new(move, true), new(remaining), stopChannel];
     }
@@ -129,6 +130,9 @@ internal sealed class VnavNavigation : INavigationDriver
         submittedPlan = null;
         stop.InvokeAction();
     }
+
+    internal Vector3? FlagPoint(Assembly provider) =>
+        flagPoint.Matches(provider) && flagPoint.Handler is Func<Vector3?> sample ? sample() : null;
 
     internal int Count(Assembly provider) => Matches(provider, routing) ? remaining.InvokeFunc()?.Count ?? -1 : -1;
 }

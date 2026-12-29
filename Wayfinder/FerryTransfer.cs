@@ -79,7 +79,7 @@ internal sealed unsafe class FerryTransfer(IDataManager data, IObjectTable objec
     {
         if (Status == reason) return;
         Status = reason;
-        if (Diagnostics) log.Information("[寻迹者] 渡船 · {Reason}", reason);
+        if (Diagnostics) log.Information("[WAYFINDER] 渡船 · {Reason}", reason);
     }
 
     private bool Visible(string name)

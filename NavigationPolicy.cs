@@ -29,23 +29,29 @@ internal readonly record struct NavigationSnapshot(NavigationStatus Realm, Navig
     internal bool Yield => Realm.Yield || Vnav.Yield || Navex.Yield;
 
     // Never bypass a busy engine, a pause or an unreadable provider by trying a different engine.
-    internal NavigationEngine Select(NavigationMode mode) => (Yield, mode) switch
+    // The legacy numeric value zero remains automatic for existing configurations.
+    internal NavigationEngine Select(NavigationMode mode) => Select(mode, false, false);
+
+    internal NavigationEngine Select(NavigationMode mode, bool excludeNavex, bool excludeVnav)
     {
-        (false, NavigationMode.PreferRealm or NavigationMode.RealmOnly)
-            when Realm is { State: NavigationState.Idle, CanRoute: true } => NavigationEngine.Realm,
-        (false, NavigationMode.PreferRealm or NavigationMode.VnavOnly)
-            when Vnav is { State: NavigationState.Idle, CanRoute: true } => NavigationEngine.Vnav,
-        _ => NavigationEngine.None,
-    };
+        if (Yield) return NavigationEngine.None;
+        if (mode == NavigationMode.PreferRealm && !excludeNavex && CanSubmit(NavigationEngine.Navex))
+            return NavigationEngine.Navex;
+        if (mode is NavigationMode.PreferRealm or NavigationMode.VnavOnly &&
+            !excludeVnav && CanSubmit(NavigationEngine.Vnav)) return NavigationEngine.Vnav;
+        if (mode is NavigationMode.PreferRealm or NavigationMode.RealmOnly &&
+            CanSubmit(NavigationEngine.Realm)) return NavigationEngine.Realm;
+        return NavigationEngine.None;
+    }
 
     internal bool CanSubmit(NavigationEngine engine) => !Yield &&
-        engine is NavigationEngine.Realm or NavigationEngine.Vnav &&
         Get(engine) is { State: NavigationState.Idle, CanRoute: true };
 
     internal bool CanContinue(NavigationEngine engine, bool calculating, bool ownsRoute)
     {
-        if (Navex.Yield || engine is not (NavigationEngine.Realm or NavigationEngine.Vnav) ||
-            (engine == NavigationEngine.Realm ? Vnav : Realm).Yield) return false;
+        if (engine != NavigationEngine.Navex && Navex.Yield ||
+            engine != NavigationEngine.Realm && Realm.Yield ||
+            engine != NavigationEngine.Vnav && Vnav.Yield) return false;
         var current = Get(engine);
         if (!current.CanRoute) return false;
         if (calculating) return !current.Own && current.State is NavigationState.Idle or NavigationState.Calculating;

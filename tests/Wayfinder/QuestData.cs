@@ -14,7 +14,10 @@ internal static partial class Program
         });
         var levels = game.Excel.GetSheet<Level>();
         var quests = game.Excel.GetSheet<Quest>();
+        ExcelSheet<RawRow> ReadScript(string name) => game.Excel.GetSheet<RawRow>(null, name);
+        string? NpcName(uint id) => game.Excel.GetSheet<ENpcResident>().GetRowOrDefault(id)?.Singular.ToString();
         Examples(quests, levels);
+        DialogueObjectives(quests, levels, ReadScript, NpcName);
         DialogueSheets(game, quests);
         StoryScenes(game, quests);
         CheckHints(QuestReader.Resolve(quests.GetRow(65542), 1, levels).Single());
@@ -25,6 +28,7 @@ internal static partial class Program
         var trusted = 0;
         var hasTrustedStage = 0;
         var visits = 0;
+        int confirmedByScript = 0, groups = 0, groupMembers = 0;
         var byKind = new Dictionary<GoalKind, int>();
         var empty = new QuestReader.Hints();
         foreach (var quest in quests)
@@ -40,8 +44,17 @@ internal static partial class Program
             {
                 ++stages;
                 var context = $"任务 {quest.RowId} 阶段 {sequence}";
-                var sites = QuestReader.Resolve(quest, sequence, levels);
+                var sites = QuestReader.Resolve(quest, sequence, levels, ReadScript, NpcName);
                 var selected = QuestReader.Select(sites, empty);
+                if (selected.Length > 1 && selected.Any(s => s.Confidence >= 80))
+                {
+                    Check(selected.All(s => s.AllRequired && s.Kind == GoalKind.Talk && s.Confidence >= 80 &&
+                            s.Territory == selected[0].Territory) &&
+                        selected.Select(s => s.BaseId).Distinct().Count() == selected.Length,
+                        $"{context} 多人任务须为同区且各有不同的必访对话角色");
+                    groups++;
+                    groupMembers += selected.Length;
+                }
                 if (selected.Length > 0) ++located;
                 Check(selected.Select(s => s.LevelId).Distinct().Count() == selected.Length, $"{context} 有重复地点");
                 foreach (var site in selected)
@@ -56,9 +69,11 @@ internal static partial class Program
                         Check(site.Confidence < 80 && confirmed.LevelId == site.LevelId && confirmed.Confidence >= 80,
                             $"{context} 到访必须依赖当前标记确认");
                     }
-                    if (site.Confidence < 80) continue;
+                    if (site.Confidence < 80 || site.AllRequired) continue;
                     Check(selected.Length == 1 && site.Kind is GoalKind.Talk or GoalKind.TurnIn or GoalKind.Interact,
                         $"{context} 静态数据不足以独立确定交互");
+                    if (QuestReader.Resolve(quest, sequence, levels).Single().Kind == GoalKind.Special)
+                        ++confirmedByScript;
                     if (site.Kind == GoalKind.TurnIn)
                         Check(sequence == byte.MaxValue && site.BaseId == quest.TargetEnd.RowId, $"{context} 错误交付对象");
                     ++trusted;
@@ -69,9 +84,50 @@ internal static partial class Program
         }
         Check(visits > 0, "未检出任何有效到访区域");
         Console.WriteLine($"国服 {total:N0} 个任务，{stages:N0} 个阶段，{located:N0} 个阶段含地点。");
-        Console.WriteLine($"{hasTrustedStage:N0} 个任务至少有一个阶段存在唯一可信静态目标，共 {trusted:N0} 个阶段。");
+        Console.WriteLine($"{hasTrustedStage:N0} 个任务至少有一个阶段存在唯一可信目标，共 {trusted:N0} 个阶段，其中任务原文补证 {confirmedByScript:N0} 个。");
+        Console.WriteLine($"另有 {groups:N0} 个同区逐人对话阶段，共 {groupMembers:N0} 位必访角色。");
         Console.WriteLine($"对话 {byKind[GoalKind.Talk]:N0}，调查 {byKind[GoalKind.Interact]:N0}，" +
                           $"交付 {byKind[GoalKind.TurnIn]:N0}。另有 {visits} 个到访候选需要实时标记。");
+    }
+
+    private static void DialogueObjectives(ExcelSheet<Quest> quests, ExcelSheet<Level> levels,
+        Func<string, ExcelSheet<RawRow>> script, Func<uint, string?> npcName)
+    {
+        QuestReader.Site[] From(uint id, byte stage) =>
+            QuestReader.Resolve(quests.GetRow(id), stage, levels, script, npcName);
+
+        var quest = quests.GetRow(69572);
+        Check(From(69572, 3).Single() is { BaseId: 1035133, Territory: 895, Kind: GoalKind.Talk, Confidence: >= 80 },
+            "村民们的想法第三阶段可根据原文与同阶段监听核实跨区对话");
+        Check(QuestReader.Resolve(quest, 3, levels, _ => throw new IOException(), npcName).Single().Kind == GoalKind.Special,
+            "任务原文不可用时保留原有分类");
+        Check(QuestReader.Resolve(quest, 3, levels, script, _ => "其他角色").Single().Kind == GoalKind.Special,
+            "不同角色的任务文字不能补证");
+        Check(From(66975, 2).Single().Kind == GoalKind.Talk && From(66976, 3).Single().Kind == GoalKind.Special,
+            "同一 NPC 与行为编号，原文只支持对话，不支持交付");
+        Check(!QuestReader.TalkInstruction("和商人交易后，再和老爹对话", "老爹", false) &&
+            !QuestReader.TalkInstruction("和矮人族老爹对话", "老爹", false) &&
+            !QuestReader.TalkInstruction("将物品交给老爹", "老爹", false), "拒绝复合、片段匹配或非对话目标");
+
+        var all = From(69572, 5);
+        var hints = new QuestReader.Hints();
+        var pending = QuestReader.Select(all, hints);
+        Check(pending.Length == 5 && pending.All(s => s.AllRequired &&
+            s.Territory == 895 && s.Kind == GoalKind.Talk && s.Confidence >= 80), "五个村民均须对话");
+        hints.Active.Add(all[0].LevelId);
+        hints.Map.Add(all[0].LevelId);
+        Check(QuestReader.Select(all, hints).Length == 5, "只显示一个标记时不丢失其他必访角色");
+        hints.Done.Add(all[0].LevelId);
+        Check(QuestReader.Select(all, hints).Length == 4 && QuestReader.Select(all, hints).All(s => s.BaseId != all[0].BaseId),
+            "过时的地图或任务栏标记不能恢复已完成的目标");
+        hints.Map.Add(all[1].LevelId);
+        hints.Active.Add(all[2].LevelId);
+        Check(QuestReader.Select(all, hints).All(s => s.Confidence < 80), "必访组也要保留冲突保护");
+        hints.Done.UnionWith(all.Select(s => s.LevelId));
+        Check(QuestReader.Select(all, hints).Length == 0, "全部完成后不再尝试对话");
+        Check(From(65856, 2).All(s => !s.AllRequired), "物品交付不能因为数量与地点相等就按逐人对话执行");
+        Check(QuestReader.Select(QuestReader.Resolve(quest, 5, levels), new()).All(s => s.Confidence < 80),
+            "没有原文印证时保留多地点保护");
     }
 
     private static void DialogueSheets(GameData game, ExcelSheet<Quest> quests)
@@ -124,7 +180,7 @@ internal static partial class Program
 
     private static void Examples(ExcelSheet<Quest> quests, ExcelSheet<Level> levels)
     {
-        // 固定示例只作回归对照。运行中的寻迹者不会加载此目录或根据任务编号决定路线。
+        // 固定示例只作回归对照。运行中的 WAYFINDER 不会加载此目录或根据任务编号决定路线。
         void Expect(uint id, byte seq, GoalKind kind, uint target, bool trusted)
         {
             var site = QuestReader.Resolve(quests.GetRow(id), seq, levels).Single();

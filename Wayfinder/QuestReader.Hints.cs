@@ -59,9 +59,17 @@ internal sealed unsafe partial class QuestReader
     internal static Site[] Select(Site[] sites, Hints hints)
     {
         if (sites.Length == 0) return [];
-        var pending = sites.Where(s => !hints.Done.Contains(s.LevelId) || hints.Active.Contains(s.LevelId)).ToArray();
+        var pending = sites.Where(s => !hints.Done.Contains(s.LevelId)).ToArray();
         var journal = pending.Any(s => hints.Active.Contains(s.LevelId));
         var map = pending.Any(s => hints.Map.Contains(s.LevelId));
+        if (pending.Length > 0 && pending.All(s => s.AllRequired))
+        {
+            // The tracker can show only one NPC of a mandatory group. A
+            // missing marker is not completion. Explicit conflicts still veto.
+            if (journal && map && !pending.Any(s => hints.Active.Contains(s.LevelId) && hints.Map.Contains(s.LevelId)))
+                return pending.Select(s => s with { Confidence = 45, Reason = "任务栏和地图标记不一致，等待刷新" }).ToArray();
+            return pending;
+        }
         if (journal) pending = pending.Where(s => hints.Active.Contains(s.LevelId)).ToArray();
         if (map)
         {

@@ -28,7 +28,7 @@ public sealed partial class Plugin
             nav.StopForInteraction(now);
             if (!ReadyAfterStop(now)) return;
         }
-        if (!nav.Running && (continuingRide || remote || distance >= LongLeg || wet))
+        if (!nav.Running && (continuingRide || remote || wet || !nav.GroundLeg && distance >= LongLeg))
         {
             if (identity.ContentId == 0 || crystals.ConfirmPending ||
                 data.GetExcelSheet<TerritoryType>().GetRowOrDefault(goal.Territory) is not { IsPvpZone: false } terrain ||
@@ -41,6 +41,10 @@ public sealed partial class Plugin
                 return;
             }
 
+            // A mismatched MTR installation can still leave local ground paths
+            // usable. It must not silently bypass full cross-zone fare comparison.
+            if (!realm && remote && state.Realm.State != LocalToolkit.NavigationState.Missing)
+            { Stop("MTR 跨区接口不兼容，未发起传送。"); return; }
             if (!realm && (continuingRide || wet))
             {
                 var need = ride.Flying ? NavigationNeed.Flight : wet ? NavigationNeed.Water : NavigationNeed.Riding;
@@ -65,7 +69,7 @@ public sealed partial class Plugin
                     if (!realm && !ground)
                     {
                         Stop(nav.PluginHint(now, NavigationNeed.Ground, state) ??
-                            "vnavmesh 已加载，但地面网格或移动接口未就绪，未发起传送。");
+                            "地面网格或移动接口未就绪，未发起传送。");
                         return;
                     }
                     if (WayNavigation.ManualMovement()) { Stop("手动操作优先，未传送。"); return; }
@@ -76,7 +80,9 @@ public sealed partial class Plugin
                     return;
                 }
             }
-            if (realm)
+            // Long distance alone does not require the MTR world graph. Both
+            // short walks and long ground rides use the same local priority.
+            if (realm && WayRoute.NeedsGraph(remote, wet, continuingRide, ground))
             {
                 var mount = options.Mount && (continuingRide || remote || ride.MayMount);
                 var fly = mount && options.Flight && (continuingRide && ride.Flying || remote || ride.MayFly);
@@ -103,7 +109,7 @@ public sealed partial class Plugin
             if (ground && options.Mount && ride.MayMount)
             {
                 passage = new(Transport.Ride, identity.ContentId, zone, goal, now);
-                Note("vnavmesh 地面行程，准备骑乘。");
+                Note("地面行程，准备骑乘。");
                 return;
             }
         }
@@ -238,6 +244,11 @@ public sealed partial class Plugin
             }
             else if (trip.Mode == Transport.Realm)
             {
+                if (nav.Stopping)
+                {
+                    if (ReadyAfterStop(now)) Resume(now);
+                    return;
+                }
                 var result = nav.CheckRoute(now, out var reason);
                 if (result == TravelState.Blocked)
                 {
@@ -262,6 +273,20 @@ public sealed partial class Plugin
                 {
                     trip.SeenMount = options.Mount && !taxi && ride.Mounted;
                     if (WatchFerry(trip, now)) return;
+                    // Keep transport, flight, water and paid route comparison with MTR.
+                    // Once safely on foot in the destination, hand the final walk
+                    // back to the preferred engine. Never resubmit a cross-zone leg.
+                    if (trip.CrossZone && destination && !taxi && !ride.Mounted && !ride.Flying &&
+                        !ride.Transition && !ride.InWater && !actor.IsCasting && !trip.CanResume(area, position) &&
+                        !ferry.Occupied && !crystals.ConfirmPending && selected != null &&
+                        run.Current(selected, reader.ReadProgress(selected)) &&
+                        nav.Layer(area, trip.Target.Position, now) == WaterLayer.Dry &&
+                        nav.TryGroundHandoff(now))
+                    {
+                        Note("已到达目标地图，等待 MTR 释放路线，再核对地面寻路。");
+                        if (ReadyAfterStop(now)) Resume(now);
+                        return;
+                    }
                     Note(ride.Diving ? "MTR 潜水中，按三维距离核对目标。" : ride.Flying ? "MTR 飞行中。" : taxi ? "MTR 正在搭乘交通工具。" :
                         ride.Transition ? "MTR 正在切换骑乘状态。" : ride.Mounted ? "MTR 骑乘中。" :
                         actor.IsCasting ? "MTR 行程中，等待读条结束。" : "MTR 行程中，等待实际抵达。");

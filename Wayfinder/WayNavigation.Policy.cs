@@ -53,9 +53,33 @@ namespace Wayfinder
             return true;
         }
 
-        internal static NavigationEngine Select(NavigationSnapshot snapshot, int retry) =>
-            retry == 1 && snapshot.CanSubmit(NavigationEngine.Vnav)
-                ? NavigationEngine.Vnav : snapshot.Select(NavigationMode.PreferRealm);
+        // Exclude only providers that failed on this leg. Provider availability
+        // may change between attempts (including loading after a zone change).
+        internal static NavigationEngine Select(NavigationSnapshot snapshot, bool skipNavex, bool skipVnav)
+        {
+            var next = snapshot.Select(NavigationMode.PreferRealm, skipNavex, skipVnav);
+            // Retain bounded retries when there is only one usable navigator.
+            return next != NavigationEngine.None || !(skipNavex || skipVnav)
+                ? next : snapshot.Select(NavigationMode.PreferRealm);
+        }
+
+        internal static bool GroundReady(NavigationSnapshot snapshot) =>
+            snapshot.CanSubmit(NavigationEngine.Navex) || snapshot.CanSubmit(NavigationEngine.Vnav);
+
+        internal static bool NeedsGraph(bool remote, bool wet, bool continuingRide, bool groundReady) =>
+            remote || wet || continuingRide || !groundReady;
+
+        internal static bool CanSwitchToGround(NavigationSnapshot state) =>
+            state.Realm is { State: NavigationState.Moving, Own: true } &&
+            GroundReady(state with { Realm = default });
+
+        internal static bool OtherBusy(NavigationSnapshot state, NavigationEngine current) => current switch
+        {
+            NavigationEngine.Navex => state.Vnav.Yield || state.Realm.Yield,
+            NavigationEngine.Vnav => state.Navex.Yield || state.Realm.Yield,
+            NavigationEngine.Realm => state.Navex.Yield || state.Vnav.Yield,
+            _ => true,
+        };
     }
 }
 

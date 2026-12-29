@@ -29,6 +29,7 @@ internal sealed partial class WayNavigation : IDisposable
     private Vector3 goal, lastPosition;
     private uint zone;
     private int retries;
+    private bool skipNavex, skipVnav;
     private NavigationEngine selected;
     private Task? local;
     private (Assembly Provider, ArrivalStop Stop)? arrivalStop;
@@ -42,6 +43,11 @@ internal sealed partial class WayNavigation : IDisposable
     internal string Status { get; private set; } = "未发起寻路";
     internal bool Running => selected != NavigationEngine.None;
     internal bool Stopping => arrivalStop.HasValue;
+    internal bool GroundLeg => zone != 0;
+
+    private INavigationDriver GroundDriver => selected == NavigationEngine.Navex ? navex : vnav;
+    private string GroundName => selected == NavigationEngine.Navex ? "Navex" : "vnavmesh";
+    private Assembly? GroundProvider => selected == NavigationEngine.Navex ? nx : vnm;
 
     internal WayNavigation(IDalamudPluginInterface pi, IPluginLog log)
     {
@@ -108,22 +114,23 @@ internal sealed partial class WayNavigation : IDisposable
         var observe = false;
         try
         {
-            bool installedRealm = false, installedVnav = false;
+            bool installedRealm = false, installedVnav = false, installedNavex = false;
             foreach (var plugin in pi.InstalledPlugins)
             {
                 var name = plugin.InternalName;
                 if (name is not ("MappingTheRealm" or "vnavmesh" or "Navex")) continue;
                 if (plugin.IsLoaded)
                 {
-                    if (name == "MappingTheRealm" || name == "vnavmesh" && NavigationGuide.AllowsGround(need))
+                    if (name == "MappingTheRealm" || NavigationGuide.AllowsGround(need))
                         return null;
                     observe = true;
                 }
                 else if (name == "MappingTheRealm") installedRealm = true;
                 else if (name == "vnavmesh") installedVnav = true;
+                else if (name == "Navex") installedNavex = true;
             }
             var state = current ?? (observe ? Snapshot(now) : default);
-            return NavigationGuide.Missing(state, need, installedRealm, installedVnav);
+            return NavigationGuide.Missing(state, need, installedRealm, installedVnav, installedNavex);
         }
         catch (Exception) { return null; }
         finally { if (observe && current == null) ForgetProviders(); }
@@ -202,13 +209,13 @@ internal sealed partial class WayNavigation : IDisposable
             if (Vector3.DistanceSquared(goal, destination) > 2.25f)
             {
                 goal = destination;
-                return Retry(now, "目标位置变化");
+                return Retry(now, "目标位置变化", providerFailed: false);
             }
             if (now < retryAt) return TravelState.Waiting;
             var snapshot = Snapshot(now);
             if (Running)
             {
-                if (snapshot.Navex.Yield || (selected == NavigationEngine.Realm ? snapshot.Vnav : snapshot.Realm).Yield)
+                if (WayRoute.OtherBusy(snapshot, selected))
                     return Halt("其他寻路服务正在工作，已让出控制");
                 if (selected == NavigationEngine.Realm)
                 {
@@ -219,9 +226,10 @@ internal sealed partial class WayNavigation : IDisposable
                 }
                 else
                 {
-                    if (vnm != issuedBy || vnm == null) return Halt("vnavmesh 实例已更换");
+                    if (issuedBy == null || GroundProvider != issuedBy) return Halt($"{GroundName} 实例已更换");
                     if (query != null) return FinishQuery(snapshot, player, tolerance, now);
-                    if (route == null || !vnav.Owns(vnm, route)) return Halt("vnavmesh 线路已结束或被接管");
+                    if (route == null || !snapshot.CanContinue(selected, false, GroundDriver.Owns(issuedBy, route)))
+                        return Halt($"{GroundName} 线路已结束、暂停或被接管");
                 }
                 if (Vector3.DistanceSquared(lastPosition, player) >= .36f)
                 {
@@ -229,15 +237,16 @@ internal sealed partial class WayNavigation : IDisposable
                     lastPosition = player;
                 }
                 if (now - lastMoved > 8000) return Retry(now, "连续 8 秒没有位移");
-                Status = selected == NavigationEngine.Realm ? "MTR 正在沿地面导航" : "vnavmesh 正在沿地面导航";
+                Status = selected == NavigationEngine.Realm ? "MTR 正在沿地面导航" : $"{GroundName} 正在沿地面导航";
                 return TravelState.Moving;
             }
 
-            var preferred = WayRoute.Select(snapshot, retries);
+            var preferred = WayRoute.Select(snapshot, skipNavex, skipVnav);
             if (preferred == NavigationEngine.None)
             {
                 if (snapshot.Yield) return Halt("已有导航、暂停或接口状态不明，未接管移动");
-                if (snapshot.Realm.State == NavigationState.Missing && snapshot.Vnav.State == NavigationState.Missing)
+                if (snapshot.Realm.State == NavigationState.Missing && snapshot.Vnav.State == NavigationState.Missing &&
+                    snapshot.Navex.State == NavigationState.Missing)
                     return Halt(PluginHint(now, NavigationNeed.Ground, snapshot) ?? "地面导航状态已变化，请重新核对。");
                 if (now - waitStart > 30000) return Halt("地面网格或导航接口未就绪，等待超时");
                 Status = "等待当前区域的地面导航网格";
@@ -255,14 +264,18 @@ internal sealed partial class WayNavigation : IDisposable
             }
             else
             {
-                issuedBy = vnm!;
+                issuedBy = GroundProvider!;
                 cancel = new();
-                query = vnav.Calculate(vnm!, player, goal, cancel.Token);
+                query = GroundDriver.Calculate(issuedBy, player, goal, cancel.Token);
                 Observe(query);
-                Status = "vnavmesh 正在计算地面路线";
+                Status = $"{GroundName} 正在计算地面路线";
             }
             if (Diagnostics?.Invoke() != false) log.Information("[寻路] {Engine} 第 {Attempt} 次规划，距离 {Distance} 米。", preferred, retries + 1, MathF.Round(Vector3.Distance(player, goal), 1));
             return TravelState.Waiting;
+        }
+        catch (NavigationDeclined) when (selected is NavigationEngine.Navex or NavigationEngine.Vnav)
+        {
+            return Retry(now, $"{GroundName} 无可行路线");
         }
         catch (Exception ex)
         {
@@ -276,29 +289,43 @@ internal sealed partial class WayNavigation : IDisposable
     {
         if (!query!.IsCompleted)
         {
-            if (state.Vnav.State is not (NavigationState.Calculating or NavigationState.Idle))
-                return Halt("vnavmesh 线路已被接管");
-            if (now - issuedAt > 10000) return Retry(now, "vnavmesh 算路超时");
+            if (!state.CanContinue(selected, true, false))
+                return Halt($"{GroundName} 线路已被接管或接口不可用");
+            if (now - issuedAt > 10000) return Retry(now, $"{GroundName} 算路超时");
             return TravelState.Waiting;
         }
         if (query.IsCanceled) return Halt("算路已取消");
-        if (query.IsFaulted) return Retry(now, "vnavmesh 无可行路线");
-        if (!state.CanSubmit(NavigationEngine.Vnav)) return Halt("其他导航任务已开始");
+        if (query.IsFaulted) return Retry(now, $"{GroundName} 无可行路线");
         if (Vector3.DistanceSquared(lastPosition, player) > 4) return Halt("算路期间角色已移动");
+        // A fully resolved task may race the provider clearing its own
+        // calculating flag. Never submit or switch providers during that gap.
+        if (!state.CanSubmit(selected))
+        {
+            if (state.Get(selected).State == NavigationState.Calculating && now - issuedAt < 10000)
+                return TravelState.Waiting;
+            return Halt("其他导航任务已开始或接口状态发生变化");
+        }
         var points = query.GetAwaiter().GetResult();
         if (!WayRoute.ValidPath(points, goal, tolerance)) return Retry(now, "路线无法到达目标范围");
+        // Preserve the complete calculated path and keep the exact list used for
+        // submission as the local identity for ownership and cancellation.
+        route = [.. points];
+        GroundDriver.Move(issuedBy!, route).GetAwaiter().GetResult();
         cancel!.Dispose();
         cancel = null;
         query = null;
-        route = [.. points];
         lastMoved = now;
-        vnav.Move(vnm!, route).GetAwaiter().GetResult(); // Synchronous MoveTo subscriber.
-        Status = "vnavmesh 正在沿地面导航";
+        Status = $"{GroundName} 正在沿地面导航";
         return TravelState.Moving;
     }
 
-    private TravelState Retry(long now, string reason)
+    private TravelState Retry(long now, string reason, bool providerFailed = true)
     {
+        if (providerFailed)
+        {
+            skipNavex |= selected == NavigationEngine.Navex;
+            skipVnav |= selected == NavigationEngine.Vnav;
+        }
         Release();
         if (++retries > 2) return Halt(reason + "，已达到重算上限");
         waitStart = now;
@@ -324,6 +351,7 @@ internal sealed partial class WayNavigation : IDisposable
         try
         {
             if (query is { IsCompleted: false }) cancel?.Cancel();
+            if (selected == NavigationEngine.Navex && query != null) navex.Abandon(issuedBy);
             if (issuedBy != null && pi.GetPlugin(issuedBy) is { IsLoaded: true } provider)
             {
                 if (local is { IsCompleted: false } && provider.InternalName == "MappingTheRealm" &&
@@ -333,8 +361,9 @@ internal sealed partial class WayNavigation : IDisposable
                     Observe(reply);
                     if (arrival is { } now) arrivalStop = (issuedBy, new(reply, now));
                 }
-                else if (route != null && provider.InternalName == "vnavmesh")
-                    vnav.Stop(issuedBy, route); // Rechecks plan identity and waypoint suffix.
+                else if (route != null && (selected == NavigationEngine.Navex && provider.InternalName == "Navex" ||
+                         selected == NavigationEngine.Vnav && provider.InternalName == "vnavmesh"))
+                    GroundDriver.Stop(issuedBy, route); // Rechecks the submitted plan identity.
             }
         }
         catch (Exception ex)
@@ -389,6 +418,7 @@ internal sealed partial class WayNavigation : IDisposable
         ForgetProviders();
         zone = 0;
         retries = 0;
+        skipNavex = skipVnav = false;
         retryAt = waitStart = 0;
         Status = "未发起寻路";
     }

@@ -215,4 +215,81 @@ Check(e.ForMode(RouteMode.Lead, [hint, battle], 132, remote) == null, "不自动
 foreach (var forbidden in new[]{hint with { Confidence=45 }, hint with { Position = Vector3.Zero },
         hint with { Position = new(float.NaN) }, hint with { Kind = GoalKind.Visit },hint with { Territory = 0 }})
     Check(e.ForMode(RouteMode.Lead, [forbidden], 132, remote) == null, "拒绝无效带路线索");
+// A quest-owned movie can disappear together with the local player.
+e = Submit();
+Check(!e.BeginSceneLoad(false, 20, 2100) && !e.BeginSceneLoad(true, 0, 2100),
+    "未核实剧情归属或角色时不接续");
+Check(e.BeginSceneLoad(true, 20, 2100) && e.State == Journey.SceneLoad, "自有剧情进入等待状态");
+Check(Step(e, 2300).Intent == Intent.Wait && !e.CheckSceneLoad(0, 0, null, 0, false, 2400),
+    "读条期间没有移动或交互");
+Check(!e.CheckSceneLoad(20, 140, q, 1, false, 2700) && e.Steps == 0, "换区本身不能计作任务进度");
+Check(!e.CheckSceneLoad(20, 140, q2, 2, false, 3000) &&
+      !e.CheckSceneLoad(20, 140, q2, 3, false, 3600) &&
+      !e.CheckSceneLoad(20, 140, q2, 3, false, 4050) &&
+      e.CheckSceneLoad(20, 140, q2, 3, false, 4200) && e.Steps == 1 && e.Locked == null &&
+      e.State == Journey.Planning && e.Current(q2, 3), "同角色、任务与稳定进度确认后重新解析");
+Check(e.Tick(q2, 3, false, 140, remote, [localGoal], 4800).Intent == Intent.Travel,
+    "剧情切图后按新地图规划");
+e = Submit();
+e.BeginSceneLoad(true, 20, 2100);
+Check(!e.CheckSceneLoad(21, 140, q2, 2, false, 2700) && !e.Active, "剧情换角色即停止");
+e = Submit();
+e.BeginSceneLoad(true, 20, 2100);
+Check(!e.CheckSceneLoad(20, 140, q2 with { Id = 68310 }, 2, false, 2700) && !e.Active, "任务不符时停止");
+e = Submit();
+e.BeginSceneLoad(true, 20, 2100);
+Check(!e.CheckSceneLoad(0, 0, null, 0, false, 48000) && !e.Active, "读条等待有上限");
+e = Submit();
+e.BeginSceneLoad(true, 20, 2100);
+Check(!e.CheckSceneLoad(20, 132, q, 1, false, 2500) &&
+      e.CheckSceneLoad(20, 132, q, 1, false, 3100) && Step(e, 3600).Intent == Intent.Watch &&
+      e.Steps == 0, "同图同阶段保留原交互，不重新点击");
+e = Start(RouteMode.OneStep);
+Step(e, 1500);
+Step(e, 2000);
+e.BeginSceneLoad(true, 20, 2100);
+e.CheckSceneLoad(20, 140, q2, 2, false, 2700);
+Check(!e.CheckSceneLoad(20, 140, q2, 2, false, 3300) && !e.Active && e.Steps == 1, "剧情换图不绕过单步");
+e = Submit();
+e.BeginSceneLoad(true, 20, 2100);
+e.CheckSceneLoad(20, 140, null, 0, true, 2700);
+Check(!e.CheckSceneLoad(20, 140, null, 0, true, 3300) && e.State == Journey.Complete, "剧情完成需游戏两次确认");
+e = Submit();
+e.BeginSceneLoad(true, 20, 2100);
+e.Pause("停止");
+Check(!e.CheckSceneLoad(20, 140, q2, 3, false, 3200) && !e.Active, "手动停止后不得恢复");
+
+var required = Enumerable.Range(0, 5).Select(i => npc with { AllRequired = true,
+    DataId = (uint)(1000100 + i), ObjectId = (ulong)(200 + i), Marked = i == 4 }).ToArray();
+var farGroup = required.Select(n => n with { Territory = 140, ObjectId = 0 }).ToArray();
+e = Start();
+e.CrossZones = true;
+Check(e.Preview(farGroup, 132, remote) == farGroup[4], "同区全员对话优先有标记者");
+Check(e.Preview([farGroup[0], farGroup[1] with { Territory = 141 }], 132, remote) == null &&
+      e.Preview([farGroup[0], farGroup[1] with { AllRequired = false }], 132, remote) == null, "混合未知目标或多区仍不自动选点");
+Check(Step(e, 1600, goals:required, position:remote).Goal == required[4], "本区也优先有标记且未访问的目标");
+var movedMark = required.Select(n => n with { Marked = n == required[1] }).ToArray();
+Check(Step(e, 1800, goals:movedMark, position:remote).Goal?.DataId == required[4].DataId, "标记改变不切换锁定对象");
+var visited = new HashSet<uint>();
+for (var i = 0; i < 5; i++)
+{
+    long t = 2400 + i * 2100;
+    var token = (ulong)(i + 1);
+    Step(e, t, token, required);
+    var action = Step(e, t + 500, token, required);
+    Check(action.Intent == Intent.Use && visited.Add(action.Goal!.DataId), "全员对话只交互剩余对象");
+    Step(e, t + 700, token + 1, required);
+    Step(e, t + 1100, token + 1, required);
+}
+Check(visited.Count == 5 && e.Steps == 5, "任务变量确认五人进度");
+e = Start();
+var marked = hint with { Marked = true };
+Check(Step(e, 1600, goals:[marked], position:remote).Intent == Intent.Travel, "连续执行可先到唯一任务标记");
+Check(Step(e, 2200, goals:[marked]).Intent == Intent.Wait && e.State == Journey.AwaitProgress, "到达特殊地点不代点");
+Check(Step(e, 3000, goals:[marked]).Intent == Intent.Wait && e.Steps == 0, "等待实际游戏进度");
+Step(e, 3400, 2);
+Step(e, 3800, 2);
+Check(e.Active && e.State == Journey.Planning && e.Steps == 1, "确认进度后不要求重新启动");
+Check(Step(e, 4500, 2, []).Intent == Intent.Wait && Step(e, 7000, 2, []).Intent == Intent.Wait &&
+      e.Active && Step(e, 7500, 2, [other]).Intent == Intent.Travel, "进度变化后允许任务标记延迟加载");
 Console.WriteLine($"PASS WayfinderEngine · {count} 项");

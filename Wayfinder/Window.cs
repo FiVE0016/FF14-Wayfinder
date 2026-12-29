@@ -60,7 +60,7 @@ public sealed partial class Plugin
         ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(.76f * em, .66f * em));
         try
         {
-            var visible = ImGui.Begin("WAYFINDER  /  寻迹者###Wayfinder.Main", ref open, ImGuiWindowFlags.NoCollapse);
+            var visible = ImGui.Begin("WAYFINDER###Wayfinder.Main", ref open, ImGuiWindowFlags.NoCollapse);
             try
             {
                 if (visible) Contents(em);
@@ -72,7 +72,7 @@ public sealed partial class Plugin
                     if (WindowCapture.Finish() && !captured)
                     {
                         captured = true;
-                        if (options.Diagnostics) log.Information("[寻迹者] 已首次接管窗口鼠标，阻止本帧点击传到游戏界面。");
+                        if (options.Diagnostics) log.Information("[WAYFINDER] 已首次接管窗口鼠标，阻止本帧点击传到游戏界面。");
                     }
                 }
                 finally { ImGui.End(); }
@@ -82,7 +82,7 @@ public sealed partial class Plugin
         {
             open = false;
             Stop("设置界面异常，已停止。");
-            log.Warning("[寻迹者] 窗口已关闭。{Type}", error.GetType().Name);
+            log.Warning("[WAYFINDER] 窗口已关闭。{Type}", error.GetType().Name);
         }
         finally { ImGui.PopStyleVar(4); ImGui.PopStyleColor(Palette.Length); }
         if (!open && run.Active) Stop("已关闭窗口，本次操作停止。");
@@ -171,7 +171,8 @@ public sealed partial class Plugin
             return wide ? "先在左侧选择任务，或点击下方按钮选任务。" : "点击下方按钮选择任务。";
         }
         if (context.Length != 0) return context;
-        if (run.Preview(goals, zone, position) == null)
+        if (run.Active) return run.Status;
+        if (run.ForMode(RouteMode.Continuous, goals, zone, position) == null)
             return run.Reason(RouteMode.Continuous, goals, zone, position);
         return $"已选 · {selected.Name}    {run.Status}";
     }
@@ -202,7 +203,7 @@ public sealed partial class Plugin
             {
                 RouteMode.Lead => "只到达目标附近，不点击对象。进入触发区可能推进任务。",
                 RouteMode.OneStep => "确认一次任务进度变化后停止。",
-                _ => "在所选任务内逐步执行。遇到未知条件时停止。",
+                _ => "逐步执行当前任务。只有地点可信时先到标记处，等进度更新后继续。",
             };
         ImGui.SetTooltip(message);
     }
@@ -259,7 +260,9 @@ public sealed partial class Plugin
         if (run.Active && lastEvent.Length > 0 && lastEvent != run.Status) ImGui.TextWrapped(lastEvent);
         Section("下一步");
         Help("仅带路到目标附近。单步执行到首次确认进度变化。连续执行只处理所选任务。传送和换区不消耗单步次数。按移动键、取消或关窗可停止后续操作，已被游戏接受的传送可能仍会完成。");
-        var standard = run.Preview(goals, zone, position);
+        var standard = run.ForMode(RouteMode.Continuous, goals, zone, position);
+        if (!run.Active && standard != null && !Expedition.CanAct(standard, standard.Territory))
+            ImGui.TextColored(Gold, "连续执行会先到标记处，等任务进度更新后继续。");
         var best = run.Locked ?? standard ?? run.ForMode(RouteMode.Lead, goals, zone, position);
         if (!run.Active && standard == null && best != null)
             ImGui.TextColored(Gold, "仅可带路 · 到达后手动处理");
@@ -303,9 +306,9 @@ public sealed partial class Plugin
         foreach (var item in history.Reverse()) ImGui.TextWrapped(item);
         Section("使用说明");
         ImGui.TextWrapped("选择一项已接任务，查看地点和判断依据。「仅带路」到达后停止，「单步执行」推进一次任务进度，「连续执行」仅继续已选任务。");
-        ImGui.TextWrapped("查看任务或在目标旁交互无需寻路插件。自动带路请在卫月插件安装器搜索 MappingTheRealm（MTR）或 vnavmesh。尚未安装时任选一个下载安装，已安装时检查启用和加载状态。");
-        ImGui.TextWrapped("飞行、水域、骑着坐骑出发和完整跨区需要 MTR。仅用 vnavmesh 时可在地面步行或长途骑乘，跨区需有符合费用策略的直达水晶。");
-        ImGui.TextWrapped("进度以游戏任务日志为准。战斗、任务道具、奖励或不能确认的分支需要手动处理。按移动键、取消或关闭窗口可停止，已提交的操作仍可能完成。");
+        ImGui.TextWrapped("查看任务或在目标旁交互无需寻路插件。地面寻路优先 Navex，其次 vnavmesh，最后 MappingTheRealm（MTR）。请在卫月插件安装器中搜索并启用可用的导航插件。");
+        ImGui.TextWrapped("飞行、水域、骑着坐骑出发和完整跨区需要 MTR。没有 MTR 时，跨区需要有符合费用策略的直达水晶。");
+        ImGui.TextWrapped("进度以游戏任务日志为准。连续执行可在标记处等待任务条件达成，不代选奖励、不确认未知分支。按移动键、取消或关闭窗口可停止，已提交的操作仍可能完成。");
         ImGui.TextWrapped(alias ? "/wf 打开任务，/wf settings 打开设置，/wf stop 停止。" : "请使用 /wayfinder、/wayfinder settings 或 /wayfinder stop。");
     }
 
@@ -362,7 +365,7 @@ public sealed partial class Plugin
             MountPicker();
             var flight = prefs.Flight;
             if (ImGui.Checkbox("允许飞行", ref flight)) { prefs.Flight = flight; Save(prefs); }
-            Help("自动飞行需要 MappingTheRealm（MTR）和当前区域的飞行权限。可在卫月插件安装器搜索插件名，检查安装和启用状态。仅用 vnavmesh 时仍走地面。手动停止后不会在空中强制下马。");
+            Help("自动飞行需要 MappingTheRealm（MTR）和当前区域的飞行权限。可在卫月插件安装器搜索插件名，检查安装和启用状态。仅使用 Navex 或 vnavmesh 时仍走地面。手动停止后不会在空中强制下马。");
         }
         finally { ImGui.EndDisabled(); }
     }
