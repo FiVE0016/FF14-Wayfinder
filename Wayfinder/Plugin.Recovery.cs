@@ -56,7 +56,7 @@ public sealed partial class Plugin
     // A loading screen may temporarily expose no player or no content ID.
     private bool YieldControl(long now)
     {
-        if (!Executing) return false;
+        if (!Executing) { manualUntil = 0; return false; }
         var loading = flags[ConditionFlag.BetweenAreas] || flags[ConditionFlag.BetweenAreas51];
         var current = identity.ContentId;
         if (flags[ConditionFlag.LoggingOut] || !loading && !client.IsLoggedIn ||
@@ -65,8 +65,7 @@ public sealed partial class Plugin
             Stop("已登出或切换角色，结束原角色的任务。");
             return true;
         }
-        if (nav.ManualMovement) manualUntil = now + 550;
-        var manual = now < manualUntil;
+        var (manual, resumed) = WayNavigation.MovementGate.Pause(nav.ManualMovement, now, ref manualUntil);
         var unavailable = client.IsPvP || flags[ConditionFlag.Unconscious] ||
             flags[ConditionFlag.BoundByDuty] || flags[ConditionFlag.BoundByDuty56] ||
             flags[ConditionFlag.BoundByDuty95] || flags[ConditionFlag.InDeepDungeon] ||
@@ -78,10 +77,25 @@ public sealed partial class Plugin
             var why = manual ? "手动移动中，松开后自动继续。" : "等待角色恢复行动或离开副本、对战区域。";
             if (!recovery.Pending && (nav.Running || passage != null || mapDirect != null || mapRoute ||
                 unavailable && run.Active))
-                Recover(why, failure: false);
-            else if (!recovery.Pending) Note(why);
+                Recover(manual ? "已停止原路线，等待重新规划。" : why, failure: false);
+            if (manual || resumed || !recovery.Pending) Note(why);
+            // Keep an in-flight offer's journal baseline current even if the
+            // player holds a direction for several seconds. Never send input.
+            if (manual && !unavailable && !loading && !recovery.Pending && current != 0 &&
+                offerSession is { Yielded: false } && options.WatchOffers)
+                ObserveAcceptance(now, observeOnly: true);
             recovery.Wait();
             return true;
+        }
+        if (resumed)
+        {
+            var status = loading || current == 0 ? "等待地图和角色数据恢复。" :
+                InMovie ? "正在播放剧情，结束后自动继续。" :
+                flags[ConditionFlag.InCombat] ? "等待战斗结束。" :
+                dialog.InEvent || dialog.RecoveryWindow ? "正在核对当前交互窗口。" :
+                recovery.Pending ? "正在核对位置和原路线。" :
+                offerSession != null ? "正在核对任务接取进度。" : "已恢复任务检查。";
+            Note($"手动移动已结束，{status}");
         }
         if (recovery.Pending) return PollRecovery(now, loading);
         if (current == 0 && !loading) return true;

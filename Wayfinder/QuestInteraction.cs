@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Numerics;
 using System.Text;
 using Dalamud.Game.ClientState.Conditions;
@@ -52,6 +53,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
     private MovieLink? movie;
     private bool resumed;
     internal bool Accepting { get; private set; }
+    internal uint AcceptingQuest => Accepting ? active?.Id ?? 0 : 0;
     private bool introduction;
     private readonly DailyDialogGate daily = new();
     private (int Hash, string First, string Second)? observedTalk;
@@ -59,6 +61,10 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
     internal Func<string, bool>? DailyEnabled { get; set; }
     private (string Name, int Hash)? candidate, last;
     internal Func<bool>? Diagnostics { get; init; }
+    internal Func<int>? ReadingSpeed { get; init; }
+    internal bool ReadingPage { get; private set; }
+    private (int Hash, int Characters)? measuredPage;
+    private OfferReading offerReading;
     internal IDataManager? Data { get; init; }
     internal ICondition? Conditions { get; init; }
     internal long LastSubmit => submitted;
@@ -67,6 +73,9 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
 
     internal void Reset()
     {
+        ReadingPage = false;
+        measuredPage = null;
+        offerReading = default;
         waitingForDialogue = false;
         active = null;
         selected = null;
@@ -315,6 +324,26 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         return true;
     }
 
+    // An issuer may open a Talk page long after the interaction request.
+    // Count only time on this page and retain its start when the speed changes.
+    internal struct OfferReading
+    {
+        private OfferSession? session;
+        private int hash;
+        private long since;
+
+        internal bool Ready(OfferSession step, int page, long now, int delay)
+        {
+            if (session != step || hash != page)
+            {
+                session = step;
+                hash = page;
+                since = now;
+            }
+            return now - since >= delay;
+        }
+    }
+
     internal OfferAction OfferStep(OfferSession step, long now, bool advance, bool rapid)
     {
         if (UnsafeScene() || ReadInput() != InputState.Clear || step.Submitted) return OfferAction.Waiting;
@@ -374,9 +403,12 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         var body = NodeText(talk->AtkTextNode228);
         if (speaker != step.Issuer.Name && body != step.Issuer.Name) return OfferAction.Waiting;
         var page = PageHash(talk);
-        if (page == 0 || !step.Ready("talk", page, now) ||
-            !rapid && now - step.LastAction < ReadingTime(Math.Max(speaker.Length, body.Length)))
+        if (page == 0) return OfferAction.Waiting;
+        var stable = step.Ready("talk", page, now);
+        if (!rapid && !offerReading.Ready(step, page, now,
+            PageDelay(page, speaker == step.Issuer.Name ? talk->AtkTextNode228 : talk->AtkTextNode220)))
             return OfferAction.Waiting;
+        if (!stable) return OfferAction.Waiting;
         return Advance(box, page) ? step.Sent(OfferAction.Advanced, page, now) : OfferAction.Waiting;
     }
 
@@ -822,6 +854,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         daily.Reset();
         observedTalk = null;
         storyAt = closed = unverified = 0;
+        if (Accepting) started = now;
         changed = submitted = now;
         seen = true;
         Status = "过场已结束，等待对话或任务进度。";
@@ -855,18 +888,52 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
     internal static (bool Advance, bool Rapid, bool SkipMovie, bool Reading) Playback(bool accepting,
         bool autoOffer, bool skipOffer, bool advance, bool rapid, bool skipMovie)
     {
-        if (!accepting || skipOffer) return (advance, rapid, skipMovie, false);
+        if (!accepting || skipOffer) return (advance, rapid, skipMovie, advance && !rapid);
         return (autoOffer, false, false, autoOffer);
     }
 
-    internal static int ReadingTime(int length) => Math.Clamp(700 + 125 * Math.Clamp(length, 0, 100), 1800, 10000);
+    internal const int DefaultReadingSpeed = 8, MinReadingSpeed = 2, MaxReadingSpeed = 30;
+    private const int MinReadingMs = 500;
 
-    internal static bool Stable(bool rapid, long stable, long cooldown) =>
-        rapid ? stable >= 110 && cooldown >= 180 : stable >= 850 && cooldown >= 1000;
+    internal static int ReadingCharacters(string body)
+    {
+        var count = 0;
+        for (var i = 0; i < body.Length; i += StringInfo.GetNextTextElementLength(body.AsSpan(i)))
+        {
+            if (!char.IsWhiteSpace(body[i]) && !char.IsControl(body[i]) &&
+                CharUnicodeInfo.GetUnicodeCategory(body, i) != UnicodeCategory.Format) count++;
+        }
+        return count;
+    }
+
+    internal static int ReadingTime(int length, int speed = DefaultReadingSpeed)
+    {
+        speed = Math.Clamp(speed, MinReadingSpeed, MaxReadingSpeed);
+        return (int)Math.Clamp((length * 1000L + speed - 1) / speed, MinReadingMs, 120000L);
+    }
+
+    // Keep the measured size, never a native pointer or a fixed deadline.
+    // Only the visible body contributes, excluding names and formatting codes.
+    private int PageDelay(int fingerprint, AtkTextNode* body)
+    {
+        if (measuredPage is not { } page || page.Hash != fingerprint)
+        {
+            var text = body == null ? default : body->NodeText.AsSpan();
+            var length = text.Length is > 0 and <= 4096
+                ? ReadingCharacters(new ReadOnlySeStringSpan(text).ToString()) : 0;
+            measuredPage = page = (fingerprint, length);
+        }
+        return ReadingTime(page.Characters, ReadingSpeed?.Invoke() ?? DefaultReadingSpeed);
+    }
+
+    internal static bool Stable(bool rapid, long stable, long cooldown, bool reading = false) =>
+        rapid ? stable >= 110 && cooldown >= 180 :
+        reading ? stable >= MinReadingMs && cooldown >= MinReadingMs : stable >= 850 && cooldown >= 1000;
 
     internal DialogState Poll(long now, bool advance, bool handIn, bool skip, bool choose, int preference,
         bool cinematic, bool trustedCinematic = false, bool allowHidden = false, bool crossZones = false, bool reading = false)
     {
+        ReadingPage = false;
         if (active is not { } quest || selected is not { } goal) return DialogState.Finished;
         var input = ReadInput();
         if (input == InputState.Wait) return DialogState.Waiting;
@@ -1009,7 +1076,9 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
             return Accepting ? End("无法确认当前对话属于本次接取。", true) : WaitForWindow(now, waiting);
         }
         unverified = 0;
-        if (Stalled(Accepting, pages, reading ? now - LastProgress : now - started, now - LastProgress))
+        // A verified choice can appear late in a movie, before the exit flags.
+        var elapsed = Accepting && cinematic ? 0 : reading ? now - LastProgress : now - started;
+        if (Stalled(Accepting, pages, elapsed, now - LastProgress))
             return End("当前交互长时间未推进，已停止重复操作。", true);
 
         int choice = -1;
@@ -1064,13 +1133,15 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
                 "等待当前界面稳定，优先让出其他插件和手动操作。";
             return DialogState.Progress;
         }
-        if (yielding || !Stable(skip && !menu && results == null, now - changed, now - submitted)) return DialogState.Waiting;
-        if (reading && !menu && results == null)
+        var normalTalk = reading && !skip && !menu && results == null;
+        if (normalTalk && last != current && now - changed < PageDelay(fingerprint, ((AddonTalk*)talk)->AtkTextNode228))
         {
-            var page = (AddonTalk*)talk;
-            var length = Math.Max(NodeText(page->AtkTextNode220).Length, NodeText(page->AtkTextNode228).Length);
-            if (now - changed < ReadingTime(length)) return DialogState.Waiting;
+            ReadingPage = true;
+            if (!yielding) Status = "正在按正文字数留出阅读时间。";
+            return DialogState.Waiting;
         }
+        if (yielding || !Stable(skip && !menu && results == null, now - changed, now - submitted, normalTalk))
+            return DialogState.Waiting;
         if (last == current || menu && menus.Contains(fingerprint) || results != null && completeSent ||
             reply is { } answer && answers?.Reserve(answer) != true)
             return now - submitted > 4500
@@ -1257,7 +1328,8 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
             var key = (name, hash);
             var yielding = grace.Wait(name, hash, now, dailyEnabled);
             if (candidate != key) { candidate = key; since = now; return false; }
-            if (yielding || last == key || now - since < delay || !Stable(false, now - since, now - submitted))
+            if (yielding || last == key || now - since < delay ||
+                !Stable(false, now - since, now - submitted, reading: name == "Talk"))
                 return false;
             if (reply is { } answer && !replies.Add(answer.Question)) return false;
             submitted = now;
@@ -1283,8 +1355,11 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
 
     internal void PollFree(long now, bool advance, bool choose, int preference, bool movie)
     {
-        if (Active || !InEvent || AcceptanceBlocker() != null || ReadInput() != InputState.Clear)
+        if (Active || !InEvent || AcceptanceBlocker() != null)
         { Free.Pause(); return; }
+        // Dragging the reading-speed slider must not restart the current page.
+        // If a manual click changed pages, Ready will see the new fingerprint.
+        if (ReadInput() != InputState.Clear) return;
         var scene = Find("CutSceneSelectString");
         var text = Find("SelectString");
         var icon = Find("SelectIconString");
@@ -1327,8 +1402,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         var box = (AddonTalk*)talk;
         var page = PageHash(box);
         if (page == 0) { Free.Pause(); return; }
-        var length = Math.Max(NodeText(box->AtkTextNode220).Length, NodeText(box->AtkTextNode228).Length);
-        if (!Free.Ready("Talk", page, now, ReadingTime(length), DailyEnabled, null)) return;
+        if (!Free.Ready("Talk", page, now, PageDelay(page, box->AtkTextNode228), DailyEnabled, null)) return;
         if (!Advance(talk, page)) { Free.Pause(); return; }
         if (Diagnostics?.Invoke() == true) log.Information("[WAYFINDER] 日常对话已翻页。");
     }

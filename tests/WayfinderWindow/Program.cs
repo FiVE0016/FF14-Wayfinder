@@ -86,6 +86,7 @@ internal static unsafe class Program
                 "旧版缺少新配置时默认处理剧情，关闭窗口继续执行");
             Check(Read(legacy, "FreeAdvance") is false && Read(legacy, "FreeChoices") is false,
                 "旧配置不替玩家接管任务外的日常对话");
+            Check(Read(legacy, "ReadingSpeed") is 8, "旧配置未指定阅读速度时默认每秒八字");
             Write(legacy, "FreeAdvance", !advance);
             Write(legacy, "FreeChoices", advance);
             Write(legacy, "AutoHandleScenes", false);
@@ -126,6 +127,14 @@ internal static unsafe class Program
                 "回复偏好越界回退，不修改原对象");
         }
         Upgrade(options);
+        foreach (var (speed, expected) in new[] { (int.MinValue, 2), (2, 2), (13, 13), (30, 30), (int.MaxValue, 30) })
+        {
+            var reading = Copy(options);
+            Write(reading, "ReadingSpeed", speed);
+            Upgrade(reading);
+            Check(Read(Copy(reading), "ReadingSpeed").Equals(expected) && Read(options, "ReadingSpeed") is 8,
+                $"阅读速度按范围修正并独立保存 {speed}");
+        }
         Check(Read(options, "StartOnAccept") is true && Read(options, "SkipOnAccept") is false,
             "默认自动开始真正新接到的任务，剧情跳过独立控制");
         var mount = Copy(options);
@@ -307,6 +316,7 @@ internal static unsafe class Program
                             lastText.Contains("接取任务后立刻开始做接取的任务") &&
                             lastText.Contains("接取任务后自动跳过一切") && lastText.Contains("自动进行接取阶段的剧情") && lastText.Contains("回复偏好") &&
                             lastText.Contains("自动进行对话") && lastText.Contains("自动跳过所有动画 CG") &&
+                            lastText.Contains("自动翻页阅读速度") && lastText.Contains("20 字") && lastText.Contains("40 字") &&
                             lastText.Contains("自动对话翻页") && lastText.Contains("自动选择对话选项") &&
                             lastText.Contains("自动选择选项") && lastText.Contains("传送与换区") &&
                             lastText.Contains("坐骑与飞行"), $"设置页两组控件均可见 {width}");
@@ -474,6 +484,17 @@ internal static unsafe class Program
             var activeQuest = Activator.CreateInstance(T("QuestEntry"), all, null, [42u, "测试", (byte)1], null)!;
             T("Expedition").GetMethod("Start", all)!.Invoke(expedition,
                 [activeQuest, 1UL, (ushort)132, modes.GetValue(0), 1000L, true]);
+            command("/wf", "settings");
+            Render(840);
+            var beforeSpeed = Get("options");
+            var speedControl = Render(840).DC.ChildWindows[0].DC.CursorStartPos + new Vector2(8, .55f) * ImGui.GetFontSize();
+            io.AddMousePosEvent(speedControl.X, speedControl.Y); Render(840); Render(840);
+            io.AddMouseButtonEvent(0, true); Render(840);
+            io.AddMouseButtonEvent(0, false); Render(840);
+            Check(config.Saved == Get("options") && Read(Get("options"), "ReadingSpeed") is > 8 and <= 30 &&
+                Read(beforeSpeed, "ReadingSpeed") is 8 && T("Expedition").GetProperty("Active", all)!.GetValue(expedition) is true,
+                "任务执行中可调整自动翻页阅读速度，保存新值且不中断行程");
+            command("/wf", "");
             foreach (var width in new[] { 840f, 350f })
             {
                 var labels = Labels(width);

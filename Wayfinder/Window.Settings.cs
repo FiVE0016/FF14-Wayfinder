@@ -13,7 +13,21 @@ public sealed partial class Plugin
 
     private void SettingsPage(float em)
     {
-        if (Executing) ImGui.TextColored(Warning, "任务执行中，停止后可调整设置。");
+        // Reading speed applies to the current page and can be edited without
+        // changing any permissions or resetting the running interaction.
+        var speed = options.ReadingSpeed;
+        ImGui.SetNextItemWidth(em * 9);
+        if (ImGui.SliderInt("自动翻页阅读速度", ref speed, QuestInteraction.MinReadingSpeed,
+            QuestInteraction.MaxReadingSpeed, "%d 字/秒", ImGuiSliderFlags.AlwaysClamp))
+        {
+            var updated = options.Copy();
+            updated.ReadingSpeed = speed;
+            Persist(updated);
+        }
+        Help("默认每秒 8 字。日常对话、接取剧情和任务对白共用这个速度。按当前页正文计时，标点算字，名字、空白和换行不计。调整后当前页立即生效，不影响快速跳过和过场自动播放。");
+        ImGui.TextWrapped($"按当前速度，20 字约需 {QuestInteraction.ReadingTime(20, options.ReadingSpeed) / 1000.0:0.#} 秒，" +
+            $"40 字约需 {QuestInteraction.ReadingTime(40, options.ReadingSpeed) / 1000.0:0.#} 秒。");
+        if (Executing) ImGui.TextColored(Warning, "任务执行中，停止后可调整其他设置。");
         if (saveIssue.Length != 0) ImGui.TextColored(Warning, saveIssue);
         ImGui.BeginDisabled(Executing);
         try
@@ -82,7 +96,7 @@ public sealed partial class Plugin
         Toggle("自动进行接取阶段的剧情", options.AdvanceOnAccept, static (s,v) => s.AdvanceOnAccept = v,
             "默认开启。关闭接取时跳过后，按每页字数留出阅读时间，正常播放动画，选项沿用下方回复偏好。两项都关闭则自行翻页。");
         Toggle("自动进行对话", options.Advance, static (s,v) => s.Advance = v,
-            "执行任务时，按正常节奏推进已核实的对白。关闭后仍会与目标互动。想自己翻页，请同时关闭快速跳过。");
+            "执行任务时，按每页字数和上方阅读速度翻页。关闭后仍会与目标互动。想自己翻页，请同时关闭快速跳过。");
         Toggle("自动跳过所有对话", options.SkipDialogue, static (s,v) => s.SkipDialogue = v,
             "快速翻过当前任务的普通对白，CG 中的对白交给游戏播放。开启后优先于正常节奏，不代选选项、奖励或确认付款。");
         Toggle("自动跳过所有动画 CG", options.SkipCutscenes, static (s,v) => s.SkipCutscenes = v,

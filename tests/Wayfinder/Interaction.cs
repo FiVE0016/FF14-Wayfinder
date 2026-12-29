@@ -1,6 +1,7 @@
 using System.Reflection;
 using Dalamud.Game.ClientState.Objects.Enums;
 using FFXIVClientStructs.FFXIV.Client.System.Input;
+using AtkTextNode = FFXIVClientStructs.FFXIV.Component.GUI.AtkTextNode;
 using static Wayfinder.QuestInteraction;
 
 namespace Wayfinder.OfflineTests;
@@ -11,6 +12,7 @@ internal static partial class Program
     {
         EmoteAliases();
         FreeDialogueChecks();
+        LongAcceptanceScene();
         Check(MayRecheck(GoalKind.Talk, false, false, false, false), "普通空交互交还给行程重查");
         Check(!MayRecheck(GoalKind.Talk, false, false, true, false) &&
             !MayRecheck(GoalKind.Talk, false, false, false, true) &&
@@ -26,13 +28,12 @@ internal static partial class Program
         foreach (var movies in new[] { false, true })
         {
             var offer = Playback(true, autoOffer, skipOffer, advance, rapid, movies);
-            Check(offer == (skipOffer ? (advance, rapid, movies, false) : (autoOffer, false, false, autoOffer)),
+            Check(offer == (skipOffer ? (advance, rapid, movies, advance && !rapid) : (autoOffer, false, false, autoOffer)),
                 "接取时跳过优先，否则按独立开关正常阅读或手动");
-            Check(Playback(false, autoOffer, skipOffer, advance, rapid, movies) == (advance, rapid, movies, false),
+            Check(Playback(false, autoOffer, skipOffer, advance, rapid, movies) == (advance, rapid, movies, advance && !rapid),
                 "接取结束不改变后续任务的对话或动画设置");
         }
-        Check(ReadingTime(1) >= 1500 && ReadingTime(40) > ReadingTime(20) && ReadingTime(512) == 10000,
-            "接取阅读时间随正文长度变化");
+        AutomaticReading();
         var reading = new AcceptanceWatch();
         reading.Observe(7, 814, [], 100);
         Check(reading.Introduce(69090, 120), "长篇接取对白绑定");
@@ -125,6 +126,78 @@ internal static partial class Program
         Check(!dialog.Accepting && !dialog.Active, "清理接取状态后主动执行不继承权限");
     }
 
+    private static void LongAcceptanceScene()
+    {
+        // Exercise both journal timings. The game can register a quest only
+        // after its entire introduction, or before the first movie frame.
+        foreach (var registered in new[] { false, true })
+        {
+            var watch = new AcceptanceWatch();
+            var session = new QuestInteraction(null!, null!, null!);
+            var keys = new WayNavigation.MovementGate();
+            AcceptanceWatch.Slot old = new(4, 2), fresh = new(17, 1);
+            uint id = 0x10000u | fresh.Id;
+            var quest = new QuestEntry(id, "接取样例", fresh.Stage);
+            var intro = quest with { Sequence = 0 };
+            const long start = 1000, end = start + 360000;
+            watch.Observe(7, 42, [old], start - 100, autoStart: true);
+            Check(watch.Introduce(id, start), "接取前剧情建立临时阶段");
+            session.BindAcceptance(intro, new(1, 2, "发放人", 42, default, GoalKind.Talk, 100, ""), true, start);
+            bool Register(long now) => watch.Observe(7, 42, [old, fresh], now, autoStart: true) &&
+                session.CommitAcceptance(quest);
+            if (registered) Check(Register(start + 10), "日志先登记时保留接取对白");
+            var w = WayNavigation.MovementGate.Bit(SeVirtualKey.W);
+            var retained = true;
+            long until = 0;
+            var resumes = 0;
+            for (var now = start + 500; now <= end; now += 500)
+            {
+                var held = now - start is <= 4500 or 7500 or 8000;
+                var cinematic = now - start >= 6500;
+                var moving = keys.Read(held ? w : 0, held ? w : 0, false, false, cinematic) != 0;
+                var pause = WayNavigation.MovementGate.Pause(moving, now, ref until);
+                if (pause.Resumed) resumes++;
+                if (cinematic && watch.Active && session.AcceptingQuest == watch.Quest) watch.Reading(now);
+                retained &= !watch.Observe(7, 42, registered ? [old, fresh] : [old], now, autoStart: true) &&
+                    watch.Quest == id && watch.Introducing != registered && watch.PendingStart == (registered ? id : 0u) &&
+                    watch.TakeStart(now, false) == 0 &&
+                    session.AcceptingQuest == id && session.Active && moving == (held && !cinematic);
+                if (pause.Waiting) { session.SuspendDialogue(); continue; }
+                retained &= watch.Occupied(true, now);
+            }
+            Check(retained && resumes == 1 && until == 0 && session.LastSubmit == start,
+                "WASD 后只恢复一次，长过场保留接取上下文，不代翻页、不提前启动");
+            // The last Talk timestamp arrives before the cutscene exit is
+            // dispatched and can be much older than the last live movie frame.
+            watch.Reading(start + 6000);
+            Check(!watch.Observe(7, 42, registered ? [old, fresh] : [old], end + 1, autoStart: true) &&
+                watch.Quest == id && watch.Introducing != registered && session.AcceptingQuest == id,
+                "退出过场时收到旧对白时间，仍沿用最近的剧情活动记录");
+            session.ResumeAfterScene(end + 1);
+            var restart = (long)typeof(QuestInteraction).GetField("started", BindingFlags.NonPublic | BindingFlags.Instance)!
+                .GetValue(session)!;
+            Check(restart == end + 1 && !Stalled(true, 1, end + 500 - restart, 499) &&
+                Stalled(true, 1, end + 180002 - restart, 180001),
+                "剧情时长不计入接取下一页的等待时间，恢复后无反馈仍会超时");
+            Check(!session.ResumeDialogue(end + 2) && session.LastProgress == end + 1 &&
+                session.Accepting && !session.CommitAcceptance(quest with { Id = id + 1 }),
+                "过场结束重新核实当前对白，不再次恢复或接续其他任务");
+            Check(!watch.Occupied(false, end + 50) && watch.Active && watch.Occupied(true, end + 350),
+                "过场退出短暂清空事件标记时不点击，随后接续同一段对白");
+            if (!registered) Check(Register(end + 400), "长剧情结束后首次登记仍能接续同一任务");
+            Check(!session.CommitAcceptance(quest) && !watch.Introducing && watch.PendingStart == id,
+                "同一段接取剧情只转入正式阶段一次");
+            watch.End();
+            Check(watch.TakeStart(end + 500, false) == 0 && watch.TakeStart(end + 600, true) == 0 &&
+                watch.TakeStart(end + 749, true) == 0 && watch.TakeStart(end + 750, true) == id &&
+                watch.TakeStart(end + 800, true) == 0, "窗口关闭并稳定后仅启动一次");
+            session.Reset();
+            session.ResumeAfterScene(end + 1000);
+            Check(!session.Active && !session.Accepting && session.AcceptingQuest == 0,
+                "停止后迟到的过场结束通知不会自启");
+        }
+    }
+
     private static void EmoteAliases()
     {
         const string todo = "对粗俗的市民做“质疑”的情感动作";
@@ -215,6 +288,84 @@ internal static partial class Program
         ReplyMatching();
         AnswerWindows();
         JourneyFallback();
+    }
+
+    private unsafe delegate int MeasurePage(int fingerprint, AtkTextNode* body);
+
+    private static unsafe void AutomaticReading()
+    {
+        Check(ReadingCharacters("") == 0 && ReadingCharacters(" \r\n\t\u3000\u0001") == 0 &&
+            ReadingCharacters(" 你好，\r\n  世界！") == 6 && ReadingCharacters("e\u0301👩‍🚀") == 2,
+            "正文只计算可见字符和标点，忽略换行与控制符，组合字符不重复计数");
+        Check(ReadingTime(0) == 500 && ReadingTime(4) == 500 && ReadingTime(5) == 625 &&
+            ReadingTime(40) == 5000 && ReadingTime(160) == 20000 &&
+            ReadingTime(int.MaxValue, 2) == 120000, "短句留出阅读时间，长句按每秒八字计算且不溢出");
+        Check(ReadingTime(40, 2) == 20000 && ReadingTime(40, 12) == 3334 &&
+            ReadingTime(40, 30) == 1334 && ReadingTime(40, 0) == 20000 &&
+            ReadingTime(60, int.MaxValue) == 2000, "速度可调，零值和异常值限制在合法范围内，毫秒向上取整");
+
+        // Synthetic Talk text, entirely on the stack. Reuse one page while
+        // changing the configured speed, then replace it with a shorter page.
+        var speed = 8;
+        var dialog = new QuestInteraction(null!, null!, null!) { ReadingSpeed = () => speed };
+        var delay = typeof(QuestInteraction).GetMethod("PageDelay", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .CreateDelegate<MeasurePage>(dialog);
+        AtkTextNode body = default;
+        ref var text = ref body.NodeText;
+        var bytes = System.Text.Encoding.UTF8.GetBytes("一二三四五六七八\n一二三四五六七八", text.InlineBuffer);
+        fixed (byte* buffer = text.InlineBuffer)
+        {
+            text.StringPtr = buffer;
+            text.BufSize = text.InlineBuffer.Length;
+            text.BufUsed = bytes + 1;
+            text.StringLength = bytes;
+            text.IsUsingInlineBuffer = true;
+            Check(delay(40, &body) == 2000, "按中文正文字数计时，忽略换行与 UTF-8 字节长度");
+            speed = 16;
+            Check(delay(40, &body) == 1000, "同一页调整速度立即生效，不沿用旧截止时间");
+            text.BufUsed = 4;
+            text.StringLength = 3;
+            buffer[3] = 0;
+            Check(delay(41, &body) == 500, "正文节点复用时按新页重新计字");
+        }
+
+        var flow = new FreeDialogue();
+        Check(flow.Enter(1, 22, true, 1000), "进入日常对话");
+        int longPage = ReadingTime(ReadingCharacters(new string('字', 96)), 6);
+        int shortPage = ReadingTime(ReadingCharacters("走吧。"), 6);
+        Check(!flow.Ready("Talk", 20, 1000, longPage, null, null) &&
+            !flow.Ready("Talk", 20, 16999, longPage, null, null) &&
+            flow.Ready("Talk", 20, 17000, longPage, null, null) &&
+            !flow.Ready("Talk", 20, 34000, longPage, null, null),
+            "长页按正文和速度完整等待读完，停在同页不再次提交");
+        Check(!flow.Ready("Talk", 21, 35000, longPage, null, null) &&
+            !flow.Ready("Talk", 22, 50000, shortPage, null, null) &&
+            !flow.Ready("Talk", 22, 50499, shortPage, null, null) &&
+            flow.Ready("Talk", 22, 50500, shortPage, null, null),
+            "玩家提前翻页后，下一页从文字实际出现时独立计时");
+        Check(!Stable(false, 499, 500, true) && !Stable(false, 500, 499, true) &&
+            Stable(false, 500, 500, true) && !Stable(false, 500, 500) &&
+            Stable(true, 110, 180, true) && !Stable(true, 109, 180, true),
+            "短句阅读不额外等待普通选单的冷却，快速跳过仍用独立时间");
+
+        var quest = new CatalogQuest(0x10001, "示例", 22, 1, 1, "发放人", default, false, false, false, true, "", "");
+        var issuer = new Objective(1, 2, "发放人", 22, default, GoalKind.Talk, 100, "");
+        var first = new OfferSession(quest, issuer, 1000);
+        var clock = new OfferReading();
+        Check(!clock.Ready(first, 31, 30000, longPage) && !clock.Ready(first, 31, 45999, longPage) &&
+            clock.Ready(first, 31, 46000, longPage), "接取前等待 NPC 出现的时间不计入本页阅读");
+        first.Sent(OfferAction.Advanced, 31, 46000);
+        Check(!first.Ready("talk", 31, 62000) && !first.Ready("talk", 31, 63000),
+            "接取前已提交的页即使停留超时也不会重复翻页");
+        Check(!clock.Ready(first, 32, 64000, longPage) && !clock.Ready(first, 33, 79999, shortPage) &&
+            !clock.Ready(first, 33, 80498, shortPage) && clock.Ready(first, 33, 80499, shortPage),
+            "接取前玩家手动切到下一页时重新计算等待时长");
+        var next = new OfferSession(quest, issuer, 81500);
+        Check(!clock.Ready(next, 33, 83000, shortPage) && clock.Ready(next, 33, 83500, shortPage),
+            "重新接取时相同正文不沿用上一次的计时");
+        Check(!clock.Ready(next, 34, 84000, ReadingTime(48, 4)) &&
+            !clock.Ready(next, 34, 86999, ReadingTime(48, 16)) && clock.Ready(next, 34, 87000, ReadingTime(48, 16)),
+            "阅读途中加速按新速度重新计算，保留已等待的时间");
     }
 
     private static void FreeDialogueChecks()
@@ -399,6 +550,30 @@ internal static partial class Program
         mix.Read(1, 0, true, false);
         Check(mix.Read(1, 1, false, false) == 0 && mix.Read(9, 9, false, false) == 8,
             "一直按着输入的 W 时新按下 D 依然能中断");
+        long until = 0;
+        (bool Waiting, bool Resumed) Pause(bool moving, long now) =>
+            WayNavigation.MovementGate.Pause(moving, now, ref until);
+        Check(Pause(false, 100) == (false, false) && Pause(true, 110) == (true, false) &&
+            Pause(true, 800) == (true, false) && Pause(false, 1349) == (true, false),
+            "方向键按住时让行，按最后一次移动重新计算恢复时间");
+        Check(Pause(false, 1350) == (false, true) && until == 0 &&
+            Pause(false, 1351) == (false, false) && Pause(false, 181351) == (false, false),
+            "松开 550 毫秒仅通知一次恢复，不让旧的暂停提示留到下一段过场");
+        Check(Pause(true, 190000).Waiting, "新一次手动移动仍可暂让");
+        until = 0; // Explicit stop clears the pending release.
+        Check(Pause(false, 192000) == (false, false), "手动停止清除恢复资格");
+        foreach (var bit in new uint[] { 1, 2, 4, 8 })
+        {
+            var movie = new WayNavigation.MovementGate();
+            var other = bit == 8 ? 1u : bit << 1;
+            Check(movie.Read(bit, bit, false, false, cinematic: true) == 0 &&
+                movie.Read(bit, 0, false, false, cinematic: true) == 0 &&
+                movie.Read(bit, bit, false, false) == 0 &&
+                movie.Read(bit | other, bit | other, false, false) == other,
+                "过场按住的方向键不遗留暂停，退出后新按的其他方向键仍有效");
+            Check(movie.Read(0, 0, false, false) == 0 && movie.Read(bit, bit, false, false) == bit,
+                "过场结束松手后同键重新按下，恢复正常手动移动");
+        }
     }
 
     private static void HiddenResume()

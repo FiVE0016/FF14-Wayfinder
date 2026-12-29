@@ -143,8 +143,13 @@ internal sealed unsafe partial class QuestReader
         }
         // ToDo text uses the slot in TodoParams, not the stage number. Only
         // consult the local script for a complete, unambiguous set of targets.
-        if (tasks == 1 && locations > 0 && locations == required && sites.Count == locations && script != null)
-            ConfirmDialogue(row, sequence, index, sites, script, npcName);
+        if (tasks == 1 && locations > 0 && sites.Count == locations && script != null)
+        {
+            if (required is >= 1 and <= 8 && locations >= required &&
+                CompanionTalk(row, sequence, index, required, sites, levels, script) is { } talks)
+                return talks;
+            if (locations == required) ConfirmDialogue(row, sequence, index, sites, script, npcName);
+        }
         return sites.ToArray();
     }
 

@@ -16,7 +16,8 @@ internal sealed class AcceptanceWatch
     private long lastPage;
     internal void Reading(long when)
     {
-        if (Active && when >= started) lastPage = when;
+        // The last Talk timestamp can predate a long movie on its exit frame.
+        if (Active && when >= started) lastPage = Math.Max(lastPage, when);
     }
     private bool registered;
     internal void Unavailable(long now)

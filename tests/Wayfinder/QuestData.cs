@@ -264,6 +264,36 @@ internal static partial class Program
             return QuestReader.WithInterviews(q, seq, sites, levels, areas,
                 path => missingScene ? null : game.GetFile<Lumina.Data.Files.LgbFile>(path), ReadScript);
         }
+        QuestReader.Site[] Company(uint id, byte step)
+        {
+            var q = quests.GetRow(id);
+            return QuestReader.WithProgressFlags(q, step, QuestReader.Resolve(q, step, levels, ReadScript, NpcName),
+                name => game.GetFile(name)?.Data);
+        }
+        Check(Company(70974, 2) is [{ Kind: GoalKind.Talk, BaseId: 1056308, Confidence: >= 80 }],
+            "同行开始时主动和唯一同伴交谈");
+        var fans = Company(70974, 3);
+        Check(fans.Length == 3 && fans.All(s => s.AllRequired && s.Kind == GoalKind.Talk && s.Confidence >= 80) &&
+            fans.OrderBy(s => s.BaseId).Select(s => (s.BaseId, (int)s.CompletionMask))
+                .SequenceEqual([(1056310u, 128), (1056311u, 64), (1056312u, 32)]),
+            "同行的两人不是三名支持者，进度来自当前任务脚本");
+        for (var bits = 0; bits < 8; bits++)
+        {
+            var remaining = QuestReader.Select(fans, new(), [(byte)System.Numerics.BitOperations.PopCount((uint)bits),
+                0, 0, 0, 0, (byte)(bits << 5)]);
+            Check(remaining.Length == 3 - System.Numerics.BitOperations.PopCount((uint)bits) &&
+                remaining.All(s => s.ProgressVerified && (s.CompletionMask & (bits << 5)) == 0),
+                "同行对话从未完成名单续接 " + bits);
+        }
+        Check(Company(70974, 255) is [{ Kind: GoalKind.TurnIn, BaseId: 1049787, Confidence: >= 80 }],
+            "同行交付只和任务指定的工作人员对话");
+        Check(Company(69639, 3) is { Length: 3 } group && group.All(s => s.AllRequired && s.Kind == GoalKind.Talk) &&
+            Company(70531, 2) is { Length: 4 } interviews && interviews.All(s => s.AllRequired && s.Kind == GoalKind.Talk),
+            "单同伴的分组对话与收集情报");
+        Check(!Company(70713, 2).Any(s => s.Kind == GoalKind.Talk) &&
+            !Company(70531, 4).Any(s => s.Kind == GoalKind.Talk) &&
+            !QuestReader.Resolve(quests.GetRow(70974), 3, levels, _ => throw new InvalidDataException())
+                .Any(s => s.Kind == GoalKind.Talk), "区域触发、寻找和原文缺失不可猜成聊天");
         var residents = Interviews(70704, 1);
         Check(residents.Length == 3 && residents.All(s => s is { Territory: 1186, AllRequired: true,
             Kind: GoalKind.Talk, Confidence: >= 80 }) &&
@@ -485,7 +515,7 @@ internal static partial class Program
                     if (site.Confidence < 80 || site.AllRequired) continue;
                     Check(selected.Length == 1 && site.Kind is GoalKind.Talk or GoalKind.TurnIn or GoalKind.Interact,
                         $"{context} 静态数据不足以独立确定交互");
-                    if (QuestReader.Resolve(quest, sequence, levels).Single().Kind == GoalKind.Special)
+                    if (QuestReader.Resolve(quest, sequence, levels).Single(s => s.LevelId == site.LevelId).Kind == GoalKind.Special)
                         ++confirmedByScript;
                     if (site.Kind == GoalKind.TurnIn)
                         Check(sequence == byte.MaxValue && site.BaseId == quest.TargetEnd.RowId, $"{context} 错误交付对象");

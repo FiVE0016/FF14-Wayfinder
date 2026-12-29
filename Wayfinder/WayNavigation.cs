@@ -1,5 +1,6 @@
 using System.Numerics;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Ipc;
 using Dalamud.Plugin.Services;
@@ -167,17 +168,26 @@ internal sealed partial class WayNavigation : IDisposable
             SeVirtualKey.W => 1, SeVirtualKey.A => 2, SeVirtualKey.S => 4, SeVirtualKey.D => 8, _ => 0,
         };
 
-        internal uint Read(uint held, uint movement, bool textOrInactive, bool pluginStopOnly)
+        internal uint Read(uint held, uint movement, bool textOrInactive, bool pluginStopOnly, bool cinematic = false)
         {
             held &= 15;
-            if (textOrInactive || pluginStopOnly)
+            if (textOrInactive || pluginStopOnly || cinematic)
             {
-                // Native chat may swallow all game key states until it closes.
+                // Chat and cutscenes can swallow game key states until they close.
                 ignored = 15;
                 return 0;
             }
             ignored &= held;
             return held & movement & ~ignored;
+        }
+
+        internal static (bool Waiting, bool Resumed) Pause(bool moving, long now, ref long until)
+        {
+            if (moving) until = now + 550;
+            if (until == 0) return (false, false);
+            if (now < until) return (true, false);
+            until = 0;
+            return (false, true);
         }
     }
 
@@ -190,36 +200,35 @@ internal sealed partial class WayNavigation : IDisposable
         InputId.MOVE_STRIFE_L, InputId.MOVE_STRIFE_R,
     ];
 
-    internal unsafe void SampleMovement(bool textInput, bool pluginStopOnly)
+    [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
+
+    internal unsafe void SampleMovement(bool textInput, bool pluginStopOnly, bool cinematic = false)
     {
         Movement = 0;
         var game = FFXIVClientStructs.FFXIV.Client.System.Framework.Framework.Instance();
         var input = UIInputData.Instance();
         var ui = RaptureAtkModule.Instance();
-        if (pluginStopOnly || textInput || game == null || game->WindowInactive || input == null ||
-            ui == null || ui->IsTextInputActive())
+        var window = game != null && game->GameWindow != null ? game->GameWindow->WindowHandle : 0;
+        if (pluginStopOnly || cinematic || textInput || game == null || game->WindowInactive || input == null ||
+            window == 0 || window != GetForegroundWindow() || ui == null || ui->IsTextInputActive())
         {
-            keyGate.Read(0, 0, true, pluginStopOnly);
+            keyGate.Read(0, 0, true, pluginStopOnly, cinematic);
             return;
         }
+        // The game can retain a down bit after focus changes or a key-up
+        // outside its window. Only verify these four keys, in the foreground.
         uint held = 0, movement = 0;
-        if (input->IsKeyDown(SeVirtualKey.W)) held |= 1;
-        if (input->IsKeyDown(SeVirtualKey.A)) held |= 2;
-        if (input->IsKeyDown(SeVirtualKey.S)) held |= 4;
-        if (input->IsKeyDown(SeVirtualKey.D)) held |= 8;
-        if (held != 0 && InputData.MemberFunctionPointers.IsInputIdDownIgnoreGamepadModifier != null)
+        if (input->IsKeyDown(SeVirtualKey.W) && GetAsyncKeyState('W') < 0) held |= 1;
+        if (input->IsKeyDown(SeVirtualKey.A) && GetAsyncKeyState('A') < 0) held |= 2;
+        if (input->IsKeyDown(SeVirtualKey.S) && GetAsyncKeyState('S') < 0) held |= 4;
+        if (input->IsKeyDown(SeVirtualKey.D) && GetAsyncKeyState('D') < 0) held |= 8;
+        if (held != 0 && InputData.MemberFunctionPointers.IsInputIdDownIgnoreGamepadModifier != null &&
+            input->Keybinds != null && InputData.MemberFunctionPointers.GetKeybind != null)
         {
             foreach (var direction in Directions)
             {
                 if (!input->IsInputIdDownIgnoreGamepadModifier(direction)) continue;
-                // A missing binding service must not turn a harmless input
-                // into a framework exception. Still require both an actual
-                // movement action and an actual W/A/S/D key in this frame.
-                if (input->Keybinds == null || InputData.MemberFunctionPointers.GetKeybind == null)
-                {
-                    movement = held;
-                    break;
-                }
                 var binding = input->GetKeybind(direction);
                 if (binding == null) continue;
                 foreach (var key in binding->KeySettings) movement |= MovementGate.Bit(key.Key);

@@ -30,7 +30,10 @@ internal sealed class CutsceneGate
     private int choice;
     private (uint Quest, short Scene, uint Movie)? manual;
 
-    internal static bool Expired(bool activeRun, long elapsed) => !activeRun && elapsed > 180000;
+    // A live offer can contain a movie longer than the idle timeout. This
+    // affects lifetime only, never Source, TrustedDialog or skip permission.
+    internal static bool Expired(bool activeRun, long elapsed, bool liveAcceptance = false) =>
+        !activeRun && !liveAcceptance && elapsed > 180000;
 
     internal static MovieSource Source(uint quest, uint first, uint second, bool interaction, bool activeRun = false)
     {
@@ -250,7 +253,7 @@ internal sealed unsafe class QuestCutscene(IGameGui gui, ICondition flags, IPlug
     }
 
     internal CutsceneResult Poll(uint quest, long now, bool diagnosticLog, bool skipEnabled = true,
-        bool nativeOnly = false, bool activeRun = false)
+        bool nativeOnly = false, bool activeRun = false, bool liveAcceptance = false)
     {
         diagnostics = diagnosticLog;
         if (!flags[ConditionFlag.WatchingCutscene] && !flags[ConditionFlag.WatchingCutscene78] &&
@@ -267,7 +270,7 @@ internal sealed unsafe class QuestCutscene(IGameGui gui, ICondition flags, IPlug
             flags[ConditionFlag.BetweenAreas] || flags[ConditionFlag.BetweenAreas51] ||
             flags[ConditionFlag.InCombat] || flags[ConditionFlag.Unconscious] || flags[ConditionFlag.LoggingOut])
             return Block("过场期间角色或任务状态改变，已交还操作。");
-        if (CutsceneGate.Expired(activeRun, now - started)) return Block("过场等待超时，已交还操作。");
+        if (CutsceneGate.Expired(activeRun, now - started, liveAcceptance)) return Block("过场等待超时，已交还操作。");
         if (now < next) return CutsceneResult.Waiting;
         next = now + 100;
 

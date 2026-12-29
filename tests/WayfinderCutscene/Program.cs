@@ -40,11 +40,28 @@ var quest = 68552u;
 Check(CutsceneGate.Owns(quest, quest, 0) && CutsceneGate.Owns(quest, 0, quest), "任务事件");
 Check(!CutsceneGate.Owns(quest, quest, quest + 1) && !CutsceneGate.Owns(quest, quest + 1, quest), "冲突任务");
 Check(!CutsceneGate.Owns(quest, 0, 0) && !CutsceneGate.Owns(0, 0, 0), "未知任务");
+// A long introduction can leave both event slots empty while the journal
+// still lacks an entry. Waiting longer never grants permission to skip it.
+var introGate = new CutsceneGate();
+var introKey = new MovieKey(quest, -1, 77, 42);
+foreach (var elapsed in new long[] { 0, 350, 179999, 180000, 180001, 360000, 900000 })
+{
+    var source = CutsceneGate.Source(quest, 0, 0, false);
+    Check(!CutsceneGate.Expired(false, elapsed, liveAcceptance: true) &&
+        !CutsceneGate.Expired(true, elapsed), "当前接取剧情和已启动的任务均可等待长过场");
+    Check(source == MovieSource.Unknown && !CutsceneGate.Permitted(source, false) &&
+        !CutsceneGate.TrustedDialog(source, false) && !introGate.TryRequest(introKey, false, elapsed) &&
+        !introGate.Pending && !introGate.Answered, "空事件过场只等待，不将保活当作跳过或对白授权");
+}
+Check(!CutsceneGate.Expired(false, 180000) && CutsceneGate.Expired(false, 180001) &&
+    CutsceneGate.Expired(false, 900000, liveAcceptance: false),
+    "没有接取上下文时仍限制被动等待，停止接取后不继承长剧情资格");
+Check(CutsceneGate.Source(quest, 0, quest + 1, true) == MovieSource.Conflict &&
+    CutsceneGate.Source(quest, quest, 0, false) == MovieSource.Native,
+    "长过场恢复后按新事件重新核实归属");
 foreach (var id in new uint[] { 68688, 68701, 68702 })
 {
     Check(game.Excel.GetSheet<Quest>().GetRow(id).RowId == id, "国服日志对应任务");
-    Check(!CutsceneGate.Expired(true, 900000) && CutsceneGate.Expired(false, 180001),
-        "主动行程支持长剧情，接取监听保持原超时");
     Check(CutsceneGate.Source(id, 0, 0, true) == MovieSource.Interaction &&
         CutsceneGate.Source(id, 0x20001, 0, true) == MovieSource.Interaction,
         "两个事件槽未给出任务编号时，核实本次任务交互");

@@ -244,7 +244,7 @@ public sealed partial class Plugin
         return true;
     }
 
-    private void ObserveAcceptance(long now)
+    private void ObserveAcceptance(long now, bool observeOnly = false)
     {
         if (!options.WatchOffers || flags[ConditionFlag.LoggingOut] ||
             !client.IsLoggedIn && !flags[ConditionFlag.BetweenAreas] && !flags[ConditionFlag.BetweenAreas51] ||
@@ -270,8 +270,16 @@ public sealed partial class Plugin
             return;
         }
 
-        if (dialog.Accepting && options.AdvanceOnAccept && !options.SkipOnAccept)
-            acceptance.Reading(InMovie && dialog.InEvent ? now : dialog.LastProgress);
+        // An unskippable (or deliberately watched) introduction is activity,
+        // even before the game registers the quest. Do not grant skip rights.
+        bool LiveMovie() => options.AutoHandleScenes && InMovie && acceptance.Active &&
+            dialog.AcceptingQuest == acceptance.Quest &&
+            (offerSession == null || !offerSession.Yielded && offerSession.Quest.Id == acceptance.Quest);
+        var playback = QuestInteraction.Playback(true, options.AdvanceOnAccept, options.SkipOnAccept,
+            options.Advance, options.SkipDialogue, options.SkipCutscenes);
+        if (LiveMovie()) acceptance.Reading(now);
+        else if (dialog.Accepting && playback.Reading)
+            acceptance.Reading(dialog.LastProgress);
         var visible = dialog.VisibleOffer();
         var fresh = QuestReader.ObserveAcceptance(acceptance, identity.ContentId, area, now,
             options.StartOnAccept && !MapActive && !BatchActive, visible.Length > 0 || offerWindow && now - offerSeen <= 10000);
@@ -300,7 +308,7 @@ public sealed partial class Plugin
         if (!options.HandleOffer)
         {
             if (acceptance.Active || dialog.Accepting) EndAcceptance();
-            StartAccepted(now, area);
+            if (!observeOnly) StartAccepted(now, area);
             return;
         }
         if (fresh)
@@ -320,7 +328,7 @@ public sealed partial class Plugin
                 log.Information("[WAYFINDER] 接取剧情 {Quest}，接取窗匹配 {Offer}，现场对象 {Issuer}。",
                     live.Quest.Id, matched, live.Issuer.ObjectId != 0);
         }
-        if (nav.ManualMovement) { HoldAcceptance(now); return; }
+        if (observeOnly || nav.ManualMovement) { HoldAcceptance(now); return; }
         if (!acceptance.Active && dialog.Accepting)
         {
             dialog.Reset();
@@ -353,7 +361,9 @@ public sealed partial class Plugin
             EndAcceptance(blocked);
             return;
         }
-        if (!acceptance.Occupied(dialog.InEvent, now))
+        // The final movie frame can also clear all event flags. Let Poll
+        // report that exit and reset dialogue timers before the idle check.
+        if (!(cutscene.Active && !InMovie) && !acceptance.Occupied(dialog.InEvent, now))
         {
             if (!acceptance.Active)
             {
@@ -365,14 +375,25 @@ public sealed partial class Plugin
         // Allow the initial click to be released and settings to be changed.
         var input = dialog.ReadInput();
         if (input != QuestInteraction.InputState.Clear) return;
-        var playback = QuestInteraction.Playback(true, options.AdvanceOnAccept, options.SkipOnAccept,
-            options.Advance, options.SkipDialogue, options.SkipCutscenes);
-        var movie = cutscene.Poll(acceptance.Quest, now, options.Diagnostics, playback.SkipMovie);
+        var wasPlaying = cutscene.Active;
+        var previousStatus = cutscene.Status;
+        var movie = cutscene.Poll(acceptance.Quest, now, options.Diagnostics, playback.SkipMovie,
+            liveAcceptance: LiveMovie());
+        if (movie is CutsceneResult.Waiting or CutsceneResult.Dialog)
+        {
+            if (!wasPlaying)
+                Note(playback.SkipMovie ? "接取剧情播放中，等待可跳过的片段或剧情结束。" :
+                    "接取剧情按设置正常播放，结束后自动继续。");
+            if (offerSession is { } offer && (!wasPlaying || previousStatus != cutscene.Status))
+                mapStatus = $"接取剧情 · {offer.Quest.Name} · {cutscene.Status}";
+        }
         if (movie == CutsceneResult.Waiting) return;
-        if (movie == CutsceneResult.Blocked) { EndAcceptance(); return; }
+        if (movie == CutsceneResult.Blocked) { EndAcceptance(cutscene.Status); return; }
         if (movie == CutsceneResult.Ended)
         {
             dialog.ResumeAfterScene(now);
+            if (offerSession is { } offer) mapStatus = $"核对接取进度 · {offer.Quest.Name}";
+            Note("接取剧情已结束，正在核对对白和任务日志。");
             nextAcceptance = now + 250;
             return;
         }

@@ -38,6 +38,7 @@ public sealed class Settings : IPluginConfiguration
     internal bool WatchOffers => HandleOffer || StartOnAccept;
     public bool FreeAdvance { get; set; }
     public bool FreeChoices { get; set; }
+    public int ReadingSpeed { get; set; } = QuestInteraction.DefaultReadingSpeed;
     internal bool FreeEnabled => FreeAdvance || FreeChoices;
     public bool Advance { get; set; } = true;
     public bool SkipDialogue { get; set; }
@@ -49,6 +50,7 @@ public sealed class Settings : IPluginConfiguration
         if (Version < 3) SelectOptions = Advance;
         Version = Math.Max(3, Version);
         if (AnswerStyle is < 0 or > 2) AnswerStyle = 0;
+        ReadingSpeed = Math.Clamp(ReadingSpeed, QuestInteraction.MinReadingSpeed, QuestInteraction.MaxReadingSpeed);
         if (MountId != 0) UseRoulette = false;
     }
     public bool HandIn { get; set; } = true;
@@ -124,7 +126,11 @@ public sealed partial class Plugin : IDisposable
         ride = new(flags, objects, client, data);
         ferry = new(data, objects, client, flags, gui, log) { DailyEnabled = daily.Enabled };
         reader = new(data, objects);
-        dialog = new(gui, objects, log) { Data = data, Conditions = flags, Diagnostics = () => options.Diagnostics, DailyEnabled = daily.Enabled };
+        dialog = new(gui, objects, log)
+        {
+            Data = data, Conditions = flags, Diagnostics = () => options.Diagnostics,
+            DailyEnabled = daily.Enabled, ReadingSpeed = () => options.ReadingSpeed,
+        };
         cutscene = new(gui, flags, log) { DailyEnabled = daily.Enabled, OwnsInteraction = dialog.OwnsMovie };
         nav = new(pi, log) { Territory = () => client.TerritoryType, Diagnostics = () => options.Diagnostics };
         try
@@ -305,7 +311,12 @@ public sealed partial class Plugin : IDisposable
         lastEvent = note;
         while (history.Count >= 10) history.Dequeue();
         history.Enqueue($"{DateTime.Now:HH:mm:ss}   {note}");
-        if (options.Diagnostics) log.Information("[WAYFINDER] 任务 {Id}，{Note}", chosen, note);
+        if (options.Diagnostics)
+        {
+            var id = MapActive && !BatchActive ? seeking?.Id ?? following?.Source ?? chosen :
+                !run.Active && acceptance.Active ? acceptance.Quest : chosen;
+            log.Information("[WAYFINDER] 任务 {Id}，{Note}", id, note);
+        }
     }
 
     private void Stop(string reason)
@@ -379,7 +390,8 @@ public sealed partial class Plugin : IDisposable
         var outcome = dialog.Poll(now, playback.Advance, !dialog.Accepting && options.HandIn, playback.Rapid,
             options.SelectOptions, options.AnswerStyle, cinematic, trustedCinematic: !cinematic || cutscene.TrustedDialog,
             allowHidden: options.AutoHandleScenes, crossZones: options.CrossZones, reading: playback.Reading);
-        if (outcome == DialogState.Waiting && dialog.LastProgress == now) run.ReadingPage(now);
+        if (outcome == DialogState.Waiting && (dialog.ReadingPage || dialog.LastProgress == now))
+            run.ReadingPage(now);
         return outcome;
     }
 
@@ -669,7 +681,7 @@ public sealed partial class Plugin : IDisposable
         try
         {
             if (now < readBackoff) return;
-            nav.SampleMovement(now < typingUntil, pluginStopOnly: false);
+            nav.SampleMovement(now < typingUntil, pluginStopOnly: false, cinematic: InMovie);
             if (YieldControl(now)) return;
             CheckPartyTravel(now);
             if (recovery.Pending) return;
@@ -713,6 +725,7 @@ public sealed partial class Plugin : IDisposable
                     var input = dialog.ReadInput();
                     if (input == QuestInteraction.InputState.Wait)
                     {
+                        if (interaction && dialog.ReadingPage) run.ReadingPage(now);
                         if (Unsafe(true, allowMovie: true) is { } refuse) Recover(refuse, failure: false);
                         return;
                     }
