@@ -275,6 +275,8 @@ public sealed partial class Plugin
                 options.Strategy == FareMode.FreeOnly ? "仅允许零金币路线，找不到时暂停。" :
                 $"{FareName(options.Strategy)} · 启动后可能自动消耗金币。");
         }
+        if (goals.Length > 0 && goals.All(g => g.AllRequired && g.ProgressVerified))
+            ImGui.TextColored(Gold, $"还需交谈 {goals.Length} 人");
         foreach (var g in goals)
         {
             var pick = best != null && Expedition.Same(best, g);

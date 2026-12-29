@@ -282,6 +282,90 @@ for (var i = 0; i < 5; i++)
     Step(e, t + 1100, token + 1, required);
 }
 Check(visited.Count == 5 && e.Steps == 5, "任务变量确认五人进度");
+
+e = Submit();
+e.DialogProgress(2200);
+Step(e, 2500, 2);
+Check(e.Tick(q, 2, false, 132, npc.Position, [other], 3150, awaitingReply:true) is
+    { Intent: Intent.Watch, Goal: var held } && held == npc && e.Steps == 0,
+    "已提交答复，计数先变化时继续等原对象回话，不切换互动");
+Check(e.Tick(q, 2, false, 132, npc.Position, [other], 3800).Intent == Intent.Wait &&
+    e.Steps == 1 && e.Locked == null, "回话结束后仅推进一次");
+e = Submit();
+e.Tick(q2, 2, false, 132, npc.Position, [], 2600, awaitingReply:true);
+Check(e.Tick(q2, 2, false, 132, npc.Position, [], 3200, awaitingReply:true).Intent == Intent.Wait &&
+    e.Steps == 1 && e.Locked == null, "答复等待不能跨越任务阶段");
+e = Submit();
+Step(e, 2400, 2);
+Check(e.Tick(q, 2, false, 132, npc.Position, [], 48000, awaitingReply:true).Intent == Intent.Wait &&
+    e.Steps == 1, "答复等待有上限");
+e = Submit();
+var stillPending = npc with { AllRequired = true, ProgressVerified = true };
+Step(e, 2400, 2);
+Step(e, 2800, 2);
+Step(e, 3400, 2, [stillPending]);
+Check(Step(e, 5400, 2, [stillPending]).Intent == Intent.Wait && e.State == Journey.Paused &&
+    e.Status.Contains("仍将") && e.Preview([stillPending], 132, npc.Position) == stillPending,
+    "最新名单仍提示同一人时暂停核实，不连续点同一人，保留重启入口");
+
+// A single mandatory group can span manual stops and one-step runs. Simulate
+// a tracker which keeps reporting every member after each conversation.
+Expedition GroupRun(RouteMode mode = RouteMode.OneStep, bool dialogue = true)
+{
+    var r = Start(mode);
+    r.ObserveJournal(17, [q]);
+    Step(r, 1500, goals:required);
+    Check(Step(r, 2000, goals:required).Goal == required[4], "首位村民已提交交互");
+    if (dialogue) r.DialogProgress(2100);
+    Check(r.Remaining(q, 1, required).Length == 5, "仅对话或打开选项未完成");
+    Step(r, 2400, 2, required);
+    Check(r.Remaining(q, 2, required).Length == 5, "任务进度尚未稳定时不记作完成");
+    Step(r, 2800, 2, required);
+    return r;
+}
+
+e = GroupRun();
+Check(!e.Active && e.Remaining(q, 2, required).SequenceEqual(required[..4]), "单步确认后名单排除已交谈者");
+e.Clear();
+e.ObserveJournal(17, [q, q with { Id = q.Id + 1 }]);
+var refreshed = required.Select(g => g with { ObjectId = g.ObjectId + 700 }).ToArray();
+var remaining = e.Remaining(q, 2, refreshed);
+Check(remaining.Length == 4 && e.Preview(remaining, 132, npc.Position) == refreshed[0],
+    "切换选择再返回时，预览、重新加载的对象与实际选人一致");
+e.Start(q, 2, 132, RouteMode.Continuous, 3100);
+Step(e, 3700, 2, remaining);
+Check(Step(e, 4200, 2, remaining).Goal == refreshed[0], "连续接续不选已完成者");
+e.DialogProgress(4300);
+Step(e, 4500, 3, remaining);
+Check(e.Remaining(q, 3, required).Length == 5 && e.Remaining(q, 2, required).Length == 4,
+    "暂时的变量跳动不覆盖最后一次确认");
+Step(e, 4900, 3, remaining);
+Check(e.Remaining(q, 3, required).SequenceEqual(required[1..4]), "连续执行保留同组多次确认");
+e.Pause("测试暂停");
+Check(e.Remaining(q with { Id = q.Id + 1 }, 3, required).Length == 5,
+    "进度值相同的其他任务互不影响");
+Check(e.Remaining(q, 3, [required[0] with { AllRequired = false }]).Length == 1, "不隐藏非逐一对话目标");
+var verifiedGroup = required[2..].Select(g => g with { ProgressVerified = true }).ToArray();
+Check(e.Remaining(q, 3, verifiedGroup).SequenceEqual(verifiedGroup) && e.Remaining(q, 3, required).Contains(required[4]),
+    "游戏确认某个角色仍待交谈时撤销对它的推断");
+Check(e.Remaining(q, 1, required).Length == 5 && e.Remaining(q, 3, required).Length == 5,
+    "手动进度变更后不复用旧记录");
+e = GroupRun(dialogue:false);
+Check(e.Remaining(q, 2, required).Length == 5, "只发出交互时其他进度变化不能证明此人完成");
+foreach (var (owner, entries) in new (ulong, QuestEntry[])[] { (17, []), (17, [q2]), (23, [q]), (0, []) })
+{
+    e = GroupRun(RouteMode.Continuous);
+    e.Pause("测试停止");
+    e.ObserveJournal(owner, entries);
+    Check(e.Remaining(q, 2, required).Length == 5, "任务消失、进入下阶段、换人或登出清空记录");
+}
+e = Start();
+e.ObserveJournal(17, [q]);
+Step(e, 1500, goals:required);
+Step(e, 2000, goals:required);
+e.DialogProgress(2100);
+e.Pause("玩家取消");
+Check(e.Remaining(q, 1, required).Length == 5, "中断对白不能隐藏任务目标");
 e = Start();
 var marked = hint with { Marked = true };
 Check(Step(e, 1600, goals:[marked], position:remote).Intent == Intent.Travel, "连续执行可先到唯一任务标记");

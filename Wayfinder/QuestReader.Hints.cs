@@ -10,6 +10,7 @@ internal sealed unsafe partial class QuestReader
         internal readonly HashSet<uint> Map = [];
         internal readonly HashSet<uint> Active = [];
         internal readonly HashSet<uint> Done = [];
+        internal readonly List<(int Completed, int Total)> Counts = [];
     }
 
     // Only bind a native marker to a Level row already belonging to this quest
@@ -48,6 +49,8 @@ internal sealed unsafe partial class QuestReader
             foreach (ref var goal in item.Objectives[..item.ObjectivesCount])
             {
                 if (goal.Sequence != quest.Sequence) continue;
+                if (goal.TodoArg1 is >= 2 and <= 8 && goal.TodoArg0 >= 0 && goal.TodoArg0 <= goal.TodoArg1)
+                    hints.Counts.Add((goal.TodoArg0, goal.TodoArg1));
                 foreach (ref var level in goal.LevelEntries)
                     if (level.LevelId != 0)
                         (goal.IsTodoChecked ? hints.Done : hints.Active).Add(level.LevelId);
@@ -56,7 +59,7 @@ internal sealed unsafe partial class QuestReader
         return hints;
     }
 
-    internal static Site[] Select(Site[] sites, Hints hints)
+    internal static Site[] Select(Site[] sites, Hints hints, ReadOnlySpan<byte> variables = default)
     {
         if (sites.Length == 0) return [];
         var pending = sites.Where(s => !hints.Done.Contains(s.LevelId)).ToArray();
@@ -64,10 +67,40 @@ internal sealed unsafe partial class QuestReader
         var map = pending.Any(s => hints.Map.Contains(s.LevelId));
         if (pending.Length > 0 && pending.All(s => s.AllRequired))
         {
-            // The tracker can show only one NPC of a mandatory group. A
-            // missing marker is not completion. Explicit conflicts still veto.
-            if (journal && map && !pending.Any(s => hints.Active.Contains(s.LevelId) && hints.Map.Contains(s.LevelId)))
-                return pending.Select(s => s with { Confidence = 45, Reason = "任务栏和地图标记不一致，等待刷新" }).ToArray();
+            var conflict = journal && map && !pending.Any(s => hints.Active.Contains(s.LevelId) && hints.Map.Contains(s.LevelId));
+            var verified = false;
+            var remaining = hints.Counts is [var tally] && tally.Total == sites.Length ? tally.Total - tally.Completed : -1;
+            // Completion on the entire group cannot be inferred from the absence of markers.
+            // A count plus *both* complete, identical sets is independent corroboration.
+            var marked = pending.Where(s => hints.Active.Contains(s.LevelId)).ToArray();
+            var completeSet = remaining > 0 && marked.Length == remaining &&
+                pending.Count(s => hints.Map.Contains(s.LevelId)) == remaining && marked.All(s => hints.Map.Contains(s.LevelId));
+            if (variables.Length == 6 && sites.All(s => s.CompletionMask != 0))
+            {
+                // Native GetQuestUI8AL reads the low nibble of the first variable.
+                // GetQuestBitFlag8 indexes the final byte from the high bit down.
+                var flags = variables[5];
+                var completed = variables[0] & 15;
+                if (completed == sites.Count(s => (flags & s.CompletionMask) != 0))
+                {
+                    pending = pending.Where(s => (flags & s.CompletionMask) == 0).ToArray();
+                    conflict |= pending.Length != sites.Length - completed ||
+                        remaining >= 0 && remaining != pending.Length ||
+                        completeSet && marked.Any(s => (flags & s.CompletionMask) != 0);
+                    verified = true;
+                }
+                else conflict = true;
+            }
+            else if (completeSet)
+            {
+                pending = marked;
+                verified = true;
+            }
+            if (conflict)
+                return pending.Select(s => s with { Confidence = 45, Reason = "任务进度或标记不一致，等待刷新" }).ToArray();
+            if (verified)
+                return pending.Select(s => s with { ProgressVerified = true,
+                    Reason = $"已核实对话进度 {sites.Length - pending.Length}/{sites.Length}" }).ToArray();
             return pending;
         }
         if (journal) pending = pending.Where(s => hints.Active.Contains(s.LevelId)).ToArray();

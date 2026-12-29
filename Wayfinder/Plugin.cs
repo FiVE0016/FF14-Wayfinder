@@ -215,11 +215,14 @@ public sealed partial class Plugin : IDisposable
         if (Unsafe(false) is { } blocked) { Stop(blocked); return; }
         if (objects.LocalPlayer is not { } player || player.EntityId != owner || zone != client.TerritoryType)
         { Stop("角色或地图已经变化，请重新核对。"); return; }
-        var current = reader.ReadJournal().FirstOrDefault(q => q.Id == chosen);
+        journal = reader.ReadJournal();
+        run.ObserveJournal(identity.ContentId, journal);
+        var current = journal.FirstOrDefault(q => q.Id == chosen);
         if (current == null) { Stop("所选任务已不在已接列表，请重新核对。"); return; }
         // Re-read the same quest at launch rather than rejecting a stale preview.
         selected = current;
-        goals = reader.ReadObjectives(current, zone, player.Position);
+        var stamp = reader.ReadProgress(current);
+        goals = run.Remaining(current, stamp, reader.ReadObjectives(current, zone, player.Position));
         if (run.ForMode(mode, goals, zone, player.Position) is not { } target)
         { RecordGoals(current); Stop(run.Reason(mode, goals, zone, player.Position)); return; }
         var mount = options.Mount && options.MountId != 0 && RideController.Unlocked(options.MountId) &&
@@ -235,7 +238,7 @@ public sealed partial class Plugin : IDisposable
         ResetAcceptance();
         journeyOwner = identity.ContentId;
         sceneGrace = 0;
-        run.Start(current, reader.ReadProgress(current), zone, mode, Environment.TickCount64);
+        run.Start(current, stamp, zone, mode, Environment.TickCount64);
         next = 0;
         Note(run.Active ? $"启动{ModeName(mode)}，阶段 {current.Sequence}，候选 {target.DataId}，{target.Evidence}。" : run.Status);
     }
@@ -450,6 +453,7 @@ public sealed partial class Plugin : IDisposable
             {
                 if (owner != 0)
                 {
+                    run.ObserveJournal(0, []);
                     owner = chosen = 0;
                     goals = []; journal = []; selected = null;
                     history.Clear(); filter = lastEvent = ""; initialized = false; run.Clear();
@@ -472,6 +476,7 @@ public sealed partial class Plugin : IDisposable
             zone = (ushort)client.TerritoryType;
             position = player.Position;
             journal = reader.ReadJournal();
+            run.ObserveJournal(identity.ContentId, journal);
             if (!initialized)
             {
                 initialized = true;
@@ -492,7 +497,9 @@ public sealed partial class Plugin : IDisposable
             }
             context = Unsafe(run.State == Journey.Verifying) ?? "";
             selected = journal.FirstOrDefault(q => q.Id == chosen);
-            goals = selected != null && !client.IsPvP ? reader.ReadObjectives(selected, zone, position) : [];
+            var stamp = selected == null || client.IsPvP ? 0 : reader.ReadProgress(selected);
+            goals = selected != null && stamp != 0
+                ? run.Remaining(selected, stamp, reader.ReadObjectives(selected, zone, position)) : [];
             navigationHint = null;
             if (!run.Active)
             {
@@ -504,11 +511,16 @@ public sealed partial class Plugin : IDisposable
             }
             if (!ReadyAfterStop(now)) return;
             var revision = run.Revision;
-            var step = run.Tick(selected, selected == null ? 0 : reader.ReadProgress(selected),
-                selected == null && reader.Completed(chosen), zone, position, goals, now, requireLanding: initialMount != 0 && !ride.InWater);
+            var step = run.Tick(selected, stamp,
+                selected == null && reader.Completed(chosen), zone, position, goals, now,
+                requireLanding: initialMount != 0 && !ride.InWater, awaitingReply: dialog.AwaitingReply);
             if (revision != run.Revision)
             {
-                if (selected != null && run.State == Journey.Paused) RecordGoals(selected);
+                if (selected != null)
+                {
+                    goals = run.Remaining(selected, stamp, goals);
+                    if (run.State == Journey.Paused) RecordGoals(selected);
+                }
                 ResetInputs(keepDive: run.Active);
                 Note(run.Status);
                 return;

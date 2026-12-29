@@ -128,6 +128,7 @@ internal static partial class Program
         Check(Normalize(" 这是用来测试的\r\n合成样例句。 ") == line, "规范化仅去换行和前后空白");
         DialogueSettings();
         ReplyMatching();
+        AnswerWindows();
     }
 
     private static void DialogueSettings()
@@ -157,6 +158,70 @@ internal static partial class Program
             Check(CanReply(false, proof) == (proof is Proof.Native or Proof.Handler or Proof.Cinematic),
                 $"剧情答复必须有当前事件或已核实过场，证据 {proof}");
         }
+    }
+
+    private static void AnswerWindows()
+    {
+        foreach (var occupied in new[] { false, true })
+        {
+            var maximum = occupied ? 35000 : 12000;
+            Check(QuestDialogue.AwaitNext(false, occupied, 2800) &&
+                !QuestDialogue.AwaitNext(false, occupied, 2801), "普通菜单关闭后仍然及时返回");
+            foreach (var elapsed in new[] { -1, 0, 40, 2801, 3054, 6570, maximum, maximum + 1 })
+                Check(QuestDialogue.AwaitNext(false, occupied, elapsed, true) == (elapsed >= 0 && elapsed <= maximum),
+                    $"答后等待限制 {occupied} {elapsed}");
+        }
+        var script = new QuestDialogue();
+        var answers = new QuestAnswers();
+        void Add(string key, string value)
+        {
+            script.Read("TEXT_TRIAL_00100_" + key, value);
+            answers.Read("TEXT_TRIAL_00100_" + key, value);
+        }
+        const string speaker = "测试人物";
+        const string opening = "前往目的地之前你有什么看法？";
+        Add("NPC_000_100", opening);
+        Add("Q1_000_000", "如何作答？");
+        Add("A1_000_001", "晴天");
+        Add("A1_000_002", "雨天");
+        Add("NPC_000_102", "好。");
+        Add("NPC_000_103", "嗯。");
+        Add("NPC_000_104", "真的？");
+        Add("NPC_000_105", "嗯。");
+        Add("NPC_000_106", "再见！");
+        Add("NPC_000_107", "无论怎么决定我们都会一起出发。");
+        Add("NPC_001_108", "别的场景。");
+        script.Observed(speaker, opening);
+        var anchor = script.NextQuestionRow;
+        Check(answers.Match(["晴天", "雨天"], "", 2, out var reply, anchor) == 1 &&
+            reply is { Question: 1, Start: 4 }, "提交后绑定实际答复组");
+        Check(reply is { } first && answers.Reserve(first) &&
+            answers.Match(["雨天", "晴天"], "", 2, out var reordered, anchor) == 0 &&
+            reordered is { } rebuilt && !answers.Reserve(rebuilt), "选项顺序刷新不能重新提交同一问题");
+        script.Answered(null, anchor, speaker);
+        Check(!script.AfterReply && !script.InBranch, "同名任务菜单不授权等待和衔接");
+        script.Answered(reply, -1, speaker);
+        Check(script.AfterReply && !script.InBranch, "核实选项但无前文时只能等待，不能靠短句推断");
+        script.Answered(reply, anchor, speaker);
+        Check(script.Follows(speaker, "真的？", true, true, false) &&
+            !script.Follows(speaker, "嗯。", true, true, false) &&
+            !script.Follows(speaker, "别的场景。", true, true, false), "同角色分支不等长，首句须唯一且同一场景");
+        script.Observed(speaker, "真的？");
+        Check(script.Follows(speaker, "嗯。", true, true, false) &&
+            !script.Follows(speaker, "再见！", true, true, false), "分支锁定后仅接续紧邻短句");
+        Check(script.Follows(speaker, "无论怎么决定我们都会一起出发。", true, true, false) &&
+            !script.Follows("另一人", "无论怎么决定我们都会一起出发。", true, true, false),
+            "跳过其他分支后可以核实同一场景内的唯一长句");
+        script.Observed(speaker, "嗯。");
+        Check(script.Follows(speaker, "再见！", true, true, false) &&
+            !script.Follows("另一人", "再见！", true, true, false), "末页保留同一演员限制");
+        script.Break();
+        Check(!script.AfterReply && !script.InBranch, "取消后答复和分支证据清空");
+        Add("Q2_000_000", "如何作答？");
+        Add("A2_000_001", "晴天");
+        Add("A2_000_002", "雨天");
+        Check(answers.Match(["晴天", "雨天"], "", 1, out var ambiguous) < 0 && ambiguous == null,
+            "重复题组不能留下授权上下文");
     }
 
     private static void ReplyMatching()

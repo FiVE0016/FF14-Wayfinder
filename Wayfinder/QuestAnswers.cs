@@ -26,16 +26,20 @@ internal sealed class DailyDialogGate
 }
 
 // A continuation requires a previously verified Talk page and a real page
-// transition. The index belongs to one quest interaction, never a menu.
+// transition. Only a submitted, script-matched reply may bridge a question.
 internal sealed class QuestDialogue
 {
-    private readonly record struct Line(int Number, string Actor, string Body);
+    private readonly record struct Line(int Number, string Source, string Actor, string Body);
     private readonly List<Line?> rows = [];
     private readonly Dictionary<string, int> index = new(StringComparer.Ordinal);
     private int previous = -1;
 
-    internal static bool AwaitNext(bool afterTalk, bool occupied, long elapsed) =>
-        elapsed >= 0 && elapsed <= (afterTalk ? occupied ? 35000 : 12000 : 2800);
+    private (int Start, int End, string Speaker)? branch;
+    internal bool InBranch => branch != null;
+    internal bool AfterReply { get; private set; }
+
+    internal static bool AwaitNext(bool afterTalk, bool occupied, long elapsed, bool afterReply = false) =>
+        elapsed >= 0 && elapsed <= (afterTalk || afterReply ? occupied ? 35000 : 12000 : 2800);
 
     // Keep a gap in the index for metadata, choices, or a different branch.
     internal void Read(string key, string text)
@@ -57,19 +61,67 @@ internal sealed class QuestDialogue
             text = text[(end + 2)..].Trim();
             if (actor.Length == 0 || text.Length == 0) return;
         }
-        rows[current] = new Line(number, actor, text);
+        rows[current] = new Line(number, key[..key.LastIndexOf('_')], actor, text);
         if (!index.TryAdd(text, current)) index[text] = -1;
     }
 
     private static bool Matches(Line line, string actor, string body) =>
         actor.Length != 0 && (line.Actor == "" || line.Actor == actor) && line.Body == body;
 
-    internal bool Follows(string first, string second, bool close, bool occupied, bool conflict)
+    internal void Answered(QuestAnswers.Reply? reply, int anchor, string speaker)
     {
-        if (previous < 0 || previous + 1 >= rows.Count || conflict || !close || !occupied ||
+        Break();
+        if (reply is not { } group) return;
+        AfterReply = true;
+        // The row immediately before this exact question was verified against
+        // the live speaker. Require the same script actor and scene afterwards.
+        if (speaker.Length == 0 || anchor != group.Question || anchor <= 0 || anchor >= rows.Count ||
+            group.Start <= anchor + 1 || group.Start >= rows.Count || rows[anchor - 1] is not { } from ||
+            from.Actor != "" && speaker != from.Actor) return;
+        var end = group.Start;
+        int? prior = null;
+        while (end < rows.Count && rows[end] is { } line && line.Source == from.Source &&
+            (line.Actor == "" || line.Actor == speaker))
+        {
+            if (prior is { } number && line.Number - number is < 0 or > 1) break;
+            prior = line.Number;
+            end++;
+        }
+        if (end > group.Start) branch = (group.Start, end, speaker);
+    }
+
+    internal bool Follows(string first, string second, bool close, bool occupied, bool conflict) =>
+        !conflict && close && occupied && FollowingRow(first, second) >= 0;
+
+    private int FollowingRow(string first, string second)
+    {
+        if (branch is { } range)
+        {
+            // Script answer numbers are not branch offsets. Identify the
+            // branch from the actual line shown, never guess its length.
+            if (first != range.Speaker && second != range.Speaker) return -1;
+            var body = first == range.Speaker ? second : first;
+            // A branch can rejoin the common dialogue after skipping the
+            // other answers. Only a unique long line in this scene can re-anchor.
+            if (previous >= 0 && Locate(range.Speaker, body) is var shared &&
+                shared > previous && shared < range.End) return shared;
+            var found = -1;
+            for (var row = previous < 0 ? range.Start : previous + 1; row < range.End; row++)
+            {
+                if (rows[row] is { } line && Matches(line, range.Speaker, body))
+                {
+                    if (found != -1) return -1;
+                    found = row;
+                }
+                // After the first reply, short lines must be adjacent.
+                if (previous >= 0) break;
+            }
+            return found;
+        }
+        if (previous < 0 || previous + 1 >= rows.Count ||
             rows[previous] is not { } from || rows[previous + 1] is not { } to ||
-            (to.Number - from.Number) is < 0 or > 1) return false;
-        return Matches(to, first, second) || Matches(to, second, first);
+            (to.Number - from.Number) is < 0 or > 1) return -1;
+        return Matches(to, first, second) || Matches(to, second, first) ? previous + 1 : -1;
     }
 
     internal bool UniqueLine(string first, string second) =>
@@ -77,8 +129,9 @@ internal sealed class QuestDialogue
 
     internal void Observed(string first, string second)
     {
-        if (Follows(first, second, true, true, false)) { previous++; return; }
-        previous = -1;
+        AfterReply = false;
+        if (FollowingRow(first, second) is >= 0 and var row) { previous = row; return; }
+        Break();
         // A short or repeated phrase cannot anchor a chain by itself.
         if (Locate(first, second) is >= 0 and var a) previous = a;
         else if (Locate(second, first) is >= 0 and var b) previous = b;
@@ -94,7 +147,12 @@ internal sealed class QuestDialogue
         rows[previous] is { } line && line.Body.Length >= 8 &&
         index.TryGetValue(line.Body, out var at) && at == previous ? previous + 1 : -1;
 
-    internal void Break() => previous = -1;
+    internal void Break()
+    {
+        previous = -1;
+        branch = null;
+        AfterReply = false;
+    }
 }
 
 // Group by contiguous rows. Q1 may be reused and the A suffix is not an answer index.
@@ -130,14 +188,25 @@ internal sealed class QuestAnswers
         "退出", "返回", "不再", "稍后", "算了", "离开", "挑战", "开战", "派遣", "交易", "出售",
     ];
 
+    internal readonly record struct Reply(int Question, int Start);
+    private readonly HashSet<int> submitted = [];
+
+    // A popup can be rebuilt in a different order after the callback.
+    internal bool Reserve(Reply reply) => submitted.Add(reply.Question);
+
     // Map the player's preference back to an actual enabled row. Only a
     // complete, unique group from this quest is evidence for a story reply.
-    internal int Match(string[] values, string question, int preference, int? questionRow = null)
+    internal int Match(string[] values, string question, int preference, int? questionRow = null) =>
+        Match(values, question, preference, out _, questionRow);
+
+    internal int Match(string[] values, string question, int preference, out Reply? reply, int? questionRow = null)
     {
+        reply = null;
         if (preference is < 0 or > 2 || values.Length is < 1 or > 16 || preference == 0 && values.Length != 1 ||
             values.Any(v => string.IsNullOrWhiteSpace(v) || v.Length > 256 || Restricted.Any(v.Contains)) ||
             values.Distinct(StringComparer.Ordinal).Count() != values.Length) return -1;
         var found = -1;
+        Reply? matched = null;
         foreach (var group in groups)
         {
             var labels = group.Labels;
@@ -146,7 +215,9 @@ internal sealed class QuestAnswers
             // An identical group elsewhere in this quest is still ambiguous.
             if (found >= 0 || questionRow.HasValue && questionRow.Value != group.Row) return -1;
             found = Array.IndexOf(values, preference == 2 ? labels[^1] : labels[0]);
+            matched = new(group.Row, group.Row + labels.Count + 1);
         }
+        reply = matched;
         return found;
     }
 }

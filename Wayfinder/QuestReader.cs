@@ -67,9 +67,15 @@ internal sealed unsafe partial class QuestReader(IDataManager data, IObjectTable
     {
         if (quest.Id is <= 0x10000 or > 0x1FFFF || quest.Sequence == 0 || territory == 0 ||
             !Valid(player) || QuestManager.Instance() == null) return [];
+        Span<byte> variables = stackalloc byte[6];
         var active = false;
         foreach (ref readonly var work in QuestManager.Instance()->NormalQuests)
-            if (work.QuestId == (ushort)quest.Id && work.Sequence == quest.Sequence) { active = true; break; }
+        {
+            if (work.QuestId != (ushort)quest.Id || work.Sequence != quest.Sequence) continue;
+            if (active || work.Variables.Length != variables.Length) return [];
+            work.Variables.CopyTo(variables);
+            active = true;
+        }
         if (!active) return [];
         if (cached != (quest.Id, quest.Sequence))
         {
@@ -77,10 +83,11 @@ internal sealed unsafe partial class QuestReader(IDataManager data, IObjectTable
             cachedSites = Resolve(row, quest.Sequence, data.GetExcelSheet<Level>(),
                 name => data.GetExcelSheet<Lumina.Excel.RawRow>(null, name),
                 id => data.GetExcelSheet<ENpcResident>().GetRowOrDefault(id)?.Singular.ToString());
+            cachedSites = WithProgressFlags(row, quest.Sequence, cachedSites, name => data.GetFile(name)?.Data);
             cached = (quest.Id, quest.Sequence);
         }
         var hints = ReadHints(quest);
-        var sites = Select(cachedSites, hints);
+        var sites = Select(cachedSites, hints, variables);
         List<Objective> result = [];
         foreach (var site in sites)
         {
@@ -127,6 +134,7 @@ internal sealed unsafe partial class QuestReader(IDataManager data, IObjectTable
             }
             if (id != 0) evidence += " · 现场已确认";
         }
-        return new(site.BaseId, id, title, site.Territory, best, site.Kind, score, evidence, source is "任务栏" or "地图标记", site.AllRequired);
+        return new(site.BaseId, id, title, site.Territory, best, site.Kind, score, evidence,
+            source is "任务栏" or "地图标记", site.AllRequired, site.ProgressVerified);
     }
 }

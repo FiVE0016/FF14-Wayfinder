@@ -10,7 +10,8 @@ namespace Wayfinder;
 internal sealed unsafe partial class QuestReader
 {
     internal readonly record struct Site(uint LevelId, uint BaseId, ushort Territory,
-        Vector3 Position, GoalKind Kind, int Confidence, string Reason, bool AllRequired = false);
+        Vector3 Position, GoalKind Kind, int Confidence, string Reason, bool AllRequired = false,
+        byte CompletionMask = 0, bool ProgressVerified = false);
 
     internal static Site[] Resolve(Quest row, byte sequence, ExcelSheet<Level> levels,
         Func<string, ExcelSheet<RawRow>>? script = null, Func<uint, string?>? npcName = null)

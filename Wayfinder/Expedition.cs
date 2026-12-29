@@ -20,6 +20,39 @@ internal sealed class Expedition
     internal int Revision { get; private set; }
     internal bool Expired(long now) => now >= limit;
     private readonly List<Objective> used = [];
+    // Attempts suppress a second click in this run. Only a verified dialogue
+    // followed by a stable journal change can also narrow a later preview.
+    private sealed record Group(byte Sequence, ulong Stamp, HashSet<uint> Finished);
+    private readonly Dictionary<uint, Group> groups = [];
+    private ulong groupOwner;
+    private bool sawDialogue;
+
+    internal void ObserveJournal(ulong character, QuestEntry[] quests)
+    {
+        if (character == 0 || character != groupOwner) groups.Clear();
+        groupOwner = character;
+        if (groups.Count == 0) return;
+        foreach (var (id, group) in groups)
+            if (!quests.Any(q => q.Id == id && q.Sequence == group.Sequence)) groups.Remove(id);
+    }
+
+    internal Objective[] Remaining(QuestEntry quest, ulong stamp, Objective[] goals)
+    {
+        if (!groups.TryGetValue(quest.Id, out var group)) return goals;
+        if (stamp == 0 || quest.Sequence != group.Sequence || stamp != group.Stamp)
+        {
+            // An active journal read can change transiently before Advance.
+            if (!Active || quest.Id != QuestId) groups.Remove(quest.Id);
+            return goals;
+        }
+        // A verified list of pending actors overrides any local inference.
+        if (goals.Any(g => g.ProgressVerified))
+        {
+            foreach (var g in goals) group.Finished.Remove(g.DataId);
+            return goals;
+        }
+        return goals.Where(g => !g.AllRequired || !group.Finished.Contains(g.DataId)).ToArray();
+    }
     private ushort zone;
     internal bool CrossZones { get; set; }
     private byte sequence;
@@ -51,6 +84,7 @@ internal sealed class Expedition
     {
         Revision++;
         Locked = null;
+        sawDialogue = false;
         if (sequence != seq) used.Clear();
         sequence = seq;
         progress = stamp;
@@ -65,6 +99,7 @@ internal sealed class Expedition
     {
         Revision++;
         Locked = null;
+        if (complete) groups.Remove(QuestId);
         State = complete ? Journey.Complete : Journey.Paused;
         Status = reason;
     }
@@ -237,6 +272,15 @@ internal sealed class Expedition
 
     private Decision Advance(byte seq, ulong stamp, long now)
     {
+        if (groupOwner != 0 && seq == sequence && sawDialogue && State == Journey.Verifying &&
+            Locked is { AllRequired: true, Kind: GoalKind.Talk, DataId: > 0 } actor)
+        {
+            var finished = groups.TryGetValue(QuestId, out var prior) &&
+                prior.Sequence == sequence && prior.Stamp == progress ? prior.Finished : [];
+            finished.Add(actor.DataId);
+            groups[QuestId] = new(seq, stamp, finished);
+        }
+        else groups.Remove(QuestId);
         Steps++;
         if (Mode != RouteMode.Continuous) return Stop("已确认一步进度变化，单步执行结束。");
         if (Steps >= 60) return Stop("本次已确认 60 次进度变化，请核对后再继续。");
@@ -262,14 +306,16 @@ internal sealed class Expedition
     {
         // A verified advance keeps a long conversation alive, but cannot extend
         // the step deadline or count as a change to the quest journal.
-        if (State == Journey.Verifying && now > atGoal) atGoal = now;
+        if (State != Journey.Verifying || now <= atGoal) return;
+        sawDialogue = true;
+        atGoal = now;
     }
 
     internal static float Tolerance(Objective o) => o.Kind == GoalKind.Visit ? 1.4f : 2.85f;
 
     // Compare journal identity and progress before *every* action, including an outstanding dialog.
     internal Decision Tick(QuestEntry? quest, ulong stamp, bool completed, ushort territory,
-        Vector3 player, Objective[] goals, long now, bool requireLanding = false)
+        Vector3 player, Objective[] goals, long now, bool requireLanding = false, bool awaitingReply = false)
     {
         if (!Active || State == Journey.SceneLoad) return new(Intent.Wait, null, Status);
         if (territory != zone || !Valid(player)) return Stop("已切换地图或角色位置不可用，需重新启动。");
@@ -290,6 +336,11 @@ internal sealed class Expedition
                 pendingSince = now;
             }
             if (now - pendingSince < 350) return Wait("任务数据变化，等待游戏确认。");
+            // A same-stage counter can tick while the NPC is still replying.
+            // Only poll this owned dialogue, never start the next interaction.
+            if (awaitingReply && sequence == quest.Sequence && State == Journey.Verifying &&
+                Locked is { Kind: GoalKind.Talk } && now - atGoal <= 45_000)
+                return new(Intent.Watch, Locked, Status);
             return Advance(quest.Sequence, stamp, now);
         }
         pendingSince = 0;
@@ -309,6 +360,8 @@ internal sealed class Expedition
                  goals.Length > 1 && goals.All(g => !g.Marked && g.Confidence < 80)) ? 10_000 : 1800;
             if (now - missingSince < grace) return Wait("等待有效标记或任务对象出现。");
             if (Locked != null) return Stop("原目标已消失或身份发生变化，未自动改点其他对象。");
+            if (goals.Any(o => o.ProgressVerified && AlreadyUsed(used, o)))
+                return Stop("游戏仍将刚交谈过的角色列为待办。已暂停，重新启动时会再次核对。");
             if (goals.Any(o => CanAct(o, zone) && AlreadyUsed(used, o)))
                 return Stop("本阶段的目标已经交互过，未重复提交。请确认剩余条件。");
             return Stop(Reason(Mode, goals, zone, player));

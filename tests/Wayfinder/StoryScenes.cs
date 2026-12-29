@@ -76,5 +76,62 @@ internal static partial class Program
         }
         CheckScene(68701, 255, 1026581, 250, Enumerable.Repeat("青龙", 17).ToArray());
         CheckScene(68702, 1, 1026480, 50, ["玄武", "玄武", "青龙", "玄武", "青龙", "塔塔露", "玄武", "玄武", "塔塔露", "玄武"]);
+        VillagerReplies(game, quests.GetRow(69572));
+    }
+
+    private static void VillagerReplies(GameData game, Quest quest)
+    {
+        var sheet = game.Excel.GetSheet<RawRow>(null, $"quest/{(ushort)quest.RowId / 100:000}/{quest.Id}");
+        var residents = game.Excel.GetSheet<ENpcResident>();
+        var answers = new QuestAnswers();
+        var dialogue = new QuestDialogue();
+        List<(string Key, string Body)> rows = [];
+        foreach (var line in sheet)
+        {
+            var key = line.ReadStringColumn(0).ToString();
+            var body = ScriptBody(line.ReadStringColumn(1).AsSpan(), "测试冒险者");
+            rows.Add((key, body));
+            answers.Read(key, body);
+            dialogue.Read(key, body);
+        }
+        for (var n = 6; n <= 10; n++)
+        foreach (var preference in new[] { 1, 2 })
+        {
+            var speaker = residents.GetRow((uint)(1035144 + n - 6)).Singular.ToString();
+            var question = rows.FindIndex(r => r.Key.EndsWith($"_Q{n}_000_000", StringComparison.Ordinal));
+            var start = question + (preference == 1 ? 3 : 5);
+            var step = $"村民 Q{n} 第 {preference} 个回答";
+            Check(question > 0 && question + 7 < rows.Count, step + " 原文窗口完整");
+            if (n == 7 && preference == 1)
+                Check(rows[start].Key.EndsWith("_000_258", StringComparison.Ordinal), "复现现场答后 _258");
+            dialogue.Observed(speaker, rows[question - 1].Body);
+            var anchor = dialogue.NextQuestionRow;
+            dialogue.Break(); // Menu display clears ordinary line continuity.
+            string[] reversed = [rows[question + 2].Body, rows[question + 1].Body];
+            Check(answers.Match(reversed, "", preference, out var reply, anchor) == 2 - preference &&
+                reply?.Question == question && reply?.Start == question + 3, step + " 反序菜单仍定位同一组");
+            Check(!dialogue.AfterReply && !dialogue.Follows(speaker, rows[start].Body, true, true, false),
+                step + " 仅显示菜单不能授权");
+            dialogue.Answered(reply, anchor, speaker);
+            Check(dialogue.InBranch && dialogue.AfterReply &&
+                QuestDialogue.AwaitNext(false, false, 3054, dialogue.AfterReply) &&
+                QuestDialogue.AwaitNext(false, true, 6570, dialogue.AfterReply), step + " 现场等待不会误结束");
+            var first = rows[start].Body;
+            Check(!dialogue.Follows("其他人", first, true, true, false) &&
+                !dialogue.Follows(speaker, first, true, true, true) &&
+                !dialogue.Follows(speaker, first, true, false, false) &&
+                !dialogue.Follows(speaker, first, false, true, false), step + " 演员、冲突、占用和距离");
+            Check(!dialogue.Follows(speaker, rows[question + 7].Body, true, true, false) &&
+                !dialogue.Follows(speaker, rows[question - 1].Body, true, true, false) &&
+                !dialogue.Follows(speaker, reversed[0], true, true, false), step + " 排除下一人物、先前问题和选项");
+            Check(dialogue.Follows(first, speaker, true, true, false), step + " 识别客户端实际分支");
+            dialogue.Observed(first, speaker);
+            Check(!dialogue.AfterReply && !dialogue.Follows(speaker, first, true, true, false) &&
+                dialogue.Follows(speaker, rows[start + 1].Body, true, true, false),
+                step + " 不重复点击，接续同一分支下一句");
+            dialogue.Break();
+            Check(!dialogue.InBranch && !dialogue.Follows(speaker, rows[start + 1].Body, true, true, false),
+                step + " 取消后不延续答复");
+        }
     }
 }

@@ -18,6 +18,7 @@ internal static partial class Program
         string? NpcName(uint id) => game.Excel.GetSheet<ENpcResident>().GetRowOrDefault(id)?.Singular.ToString();
         Examples(quests, levels);
         DialogueObjectives(quests, levels, ReadScript, NpcName);
+        VillagerProgress(game, quests.GetRow(69572), levels, ReadScript, NpcName);
         DialogueSheets(game, quests);
         StoryScenes(game, quests);
         CheckHints(QuestReader.Resolve(quests.GetRow(65542), 1, levels).Single());
@@ -28,7 +29,7 @@ internal static partial class Program
         var trusted = 0;
         var hasTrustedStage = 0;
         var visits = 0;
-        int confirmedByScript = 0, groups = 0, groupMembers = 0;
+        int confirmedByScript = 0, groups = 0, groupMembers = 0, trackedGroups = 0;
         var byKind = new Dictionary<GoalKind, int>();
         var empty = new QuestReader.Hints();
         foreach (var quest in quests)
@@ -54,6 +55,14 @@ internal static partial class Program
                         $"{context} 多人任务须为同区且各有不同的必访对话角色");
                     groups++;
                     groupMembers += selected.Length;
+                    var bound = QuestReader.WithProgressFlags(quest, sequence, sites, name => game.GetFile(name)?.Data);
+                    if (bound.Any(s => s.CompletionMask != 0))
+                    {
+                        Check(bound.All(s => System.Numerics.BitOperations.IsPow2((uint)s.CompletionMask)) &&
+                            bound.Select(s => s.CompletionMask).Distinct().Count() == bound.Length,
+                            $"{context} 逐人进度必须是完整且一一对应的标志位");
+                        trackedGroups++;
+                    }
                 }
                 if (selected.Length > 0) ++located;
                 Check(selected.Select(s => s.LevelId).Distinct().Count() == selected.Length, $"{context} 有重复地点");
@@ -86,6 +95,7 @@ internal static partial class Program
         Console.WriteLine($"国服 {total:N0} 个任务，{stages:N0} 个阶段，{located:N0} 个阶段含地点。");
         Console.WriteLine($"{hasTrustedStage:N0} 个任务至少有一个阶段存在唯一可信目标，共 {trusted:N0} 个阶段，其中任务原文补证 {confirmedByScript:N0} 个。");
         Console.WriteLine($"另有 {groups:N0} 个同区逐人对话阶段，共 {groupMembers:N0} 位必访角色。");
+        Console.WriteLine($"其中 {trackedGroups:N0} 个阶段可通过客户端任务变量核实逐人进度。");
         Console.WriteLine($"对话 {byKind[GoalKind.Talk]:N0}，调查 {byKind[GoalKind.Interact]:N0}，" +
                           $"交付 {byKind[GoalKind.TurnIn]:N0}。另有 {visits} 个到访候选需要实时标记。");
     }
@@ -128,6 +138,46 @@ internal static partial class Program
         Check(From(65856, 2).All(s => !s.AllRequired), "物品交付不能因为数量与地点相等就按逐人对话执行");
         Check(QuestReader.Select(QuestReader.Resolve(quest, 5, levels), new()).All(s => s.Confidence < 80),
             "没有原文印证时保留多地点保护");
+    }
+
+    private static void VillagerProgress(GameData game, Quest quest, ExcelSheet<Level> levels,
+        Func<string, ExcelSheet<RawRow>> text, Func<uint, string?> npcName)
+    {
+        var all = QuestReader.Resolve(quest, 5, levels, text, npcName);
+        byte[]? Load(string path) => game.GetFile(path)?.Data;
+        var bound = QuestReader.WithProgressFlags(quest, 5, all.Reverse().ToArray(), Load);
+        var ordered = bound.OrderBy(s => s.BaseId).ToArray();
+        Check(ordered.Select(s => s.BaseId).SequenceEqual(new uint[] { 1035144, 1035145, 1035146, 1035147, 1035148 }) &&
+            ordered.Select(s => s.CompletionMask).SequenceEqual(new byte[] { 128, 64, 32, 16, 8 }),
+            "按任务原生提示条件核实五人进度，改变地点顺序不影响角色与标志位的对应");
+        foreach (var state in Enumerable.Range(0, 32))
+        {
+            var count = System.Numerics.BitOperations.PopCount((uint)state);
+            var pending = QuestReader.Select(bound, new(), [(byte)(0xA0 | count), 1, 2, 3, 4, (byte)(state << 3 | 3)]);
+            Check(pending.Length == 5 - count && pending.All(s => s.ProgressVerified && s.Confidence >= 80) &&
+                pending.Select(s => s.BaseId).Order().SequenceEqual(
+                    ordered.Where((_, i) => (state & (16 >> i)) == 0).Select(s => s.BaseId)),
+                "无会话历史、无地图标记时正确识别全部五人进度组合，忽略不相关任务变量");
+        }
+        var hints = new QuestReader.Hints();
+        hints.Active.Add(ordered[4].LevelId);
+        hints.Map.Add(ordered[4].LevelId);
+        var afterTalk = QuestReader.Select(bound, hints, [1, 0, 0, 0, 0, 8]);
+        Check(afterTalk.Length == 4 && afterTalk.All(s => s.ProgressVerified && s.BaseId != ordered[4].BaseId),
+            "交谈过的目标不受滞后标记影响");
+        Check(QuestReader.Select(bound, hints, [2, 0, 0, 0, 0, 8]).All(s => !s.ProgressVerified && s.Confidence < 80),
+            "任务计数与标志位不同步时等待刷新");
+        hints.Counts.Add((4, 5));
+        Check(QuestReader.Select(all, hints).Single() is { BaseId: 1035148, ProgressVerified: true },
+            "任务栏数量及两个完整标记集合共同确认最后一人");
+        Check(QuestReader.Select(bound, hints, [4, 0, 0, 0, 0, 120]).Single() is { ProgressVerified: false, Confidence: < 80 },
+            "两个渠道对剩余目标意见冲突时不自动前往");
+        hints.Map.Clear();
+        Check(QuestReader.Select(all, hints).Length == 5, "缺少独立交叉核对时单个标记不能排除其余目标");
+        Check(QuestReader.WithProgressFlags(quest, 6, all, Load).All(s => s.CompletionMask == 0) &&
+            QuestReader.WithProgressFlags(quest, 5, all, name => Load(name)?[..128]).All(s => s.CompletionMask == 0) &&
+            QuestReader.WithProgressFlags(quest, 5, all, _ => null).All(s => s.CompletionMask == 0),
+            "阶段错误、脚本损坏或缺失时均不可假定标志位映射");
     }
 
     private static void VillagerMenus(GameData game, Quest quest)
