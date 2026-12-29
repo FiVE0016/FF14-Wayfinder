@@ -24,7 +24,7 @@ namespace Wayfinder;
 // A short-lived lease on one interaction. All native objects and UI nodes are
 // resolved again on the game thread. A passive introduction binds only
 // the originating offer and never grants ordinary quest execution.
-internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects, IPluginLog log)
+internal sealed unsafe partial class QuestInteraction(IGameGui gui, IObjectTable objects, IPluginLog log)
 {
     private static readonly string[] Protected =
     [

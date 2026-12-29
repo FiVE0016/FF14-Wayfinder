@@ -182,6 +182,7 @@ internal static partial class Program
         var quests = game.Excel.GetSheet<Quest>();
         ExcelSheet<RawRow> ReadScript(string name) => game.Excel.GetSheet<RawRow>(null, name);
         string? NpcName(uint id) => game.Excel.GetSheet<ENpcResident>().GetRowOrDefault(id)?.Singular.ToString();
+        DutyUnlockChecks(game);
         CatalogCoverage(game, quests);
         Examples(quests, levels);
         Rewards(game);

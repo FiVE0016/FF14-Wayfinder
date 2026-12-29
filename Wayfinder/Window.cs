@@ -438,6 +438,7 @@ public sealed partial class Plugin
         updated.Upgrade();
         var old = options;
         if (!Persist(updated)) return;
+        if (old.AutoUnlockDuties != updated.AutoUnlockDuties) dialog?.CancelUnlocks();
         if (old.FreeEnabled && !updated.FreeEnabled) dialog?.Free.Reset();
         else if (old.FreeAdvance != updated.FreeAdvance || old.FreeChoices != updated.FreeChoices ||
             old.AnswerStyle != updated.AnswerStyle) dialog?.Free.Pause();

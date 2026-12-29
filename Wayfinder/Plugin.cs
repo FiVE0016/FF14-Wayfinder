@@ -38,8 +38,9 @@ public sealed class Settings : IPluginConfiguration
     internal bool WatchOffers => HandleOffer || StartOnAccept;
     public bool FreeAdvance { get; set; }
     public bool FreeChoices { get; set; }
+    public bool AutoUnlockDuties { get; set; }
     public int ReadingSpeed { get; set; } = QuestInteraction.DefaultReadingSpeed;
-    internal bool FreeEnabled => FreeAdvance || FreeChoices;
+    internal bool FreeEnabled => FreeAdvance || FreeChoices || AutoUnlockDuties;
     public bool Advance { get; set; } = true;
     public bool SkipDialogue { get; set; }
     public bool SkipCutscenes { get; set; }
@@ -48,7 +49,8 @@ public sealed class Settings : IPluginConfiguration
     internal void Upgrade()
     {
         if (Version < 3) SelectOptions = Advance;
-        Version = Math.Max(3, Version);
+        if (Version < 4) AutoUnlockDuties = FreeChoices;
+        Version = Math.Max(4, Version);
         if (AnswerStyle is < 0 or > 2) AnswerStyle = 0;
         ReadingSpeed = Math.Clamp(ReadingSpeed, QuestInteraction.MinReadingSpeed, QuestInteraction.MaxReadingSpeed);
         if (MountId != 0) UseRoulette = false;
@@ -104,7 +106,7 @@ public sealed partial class Plugin : IDisposable
 
     public Plugin(IDalamudPluginInterface pi, IFramework framework, ICommandManager commands,
         IClientState client, IObjectTable objects, ICondition flags, IDataManager data, IGameGui gui, IPluginLog log, ITextureProvider textures, IPlayerState identity,
-        IAddonLifecycle lifecycle, IPartyList party)
+        IAddonLifecycle lifecycle, IPartyList party, IUnlockState unlocks, ITargetManager targets)
     {
         this.pi = pi;
         this.framework = framework;
@@ -129,6 +131,7 @@ public sealed partial class Plugin : IDisposable
         dialog = new(gui, objects, log)
         {
             Data = data, Conditions = flags, Diagnostics = () => options.Diagnostics,
+            Unlocks = unlocks, Targets = targets,
             DailyEnabled = daily.Enabled, ReadingSpeed = () => options.ReadingSpeed,
         };
         cutscene = new(gui, flags, log) { DailyEnabled = daily.Enabled, OwnsInteraction = dialog.OwnsMovie };
@@ -329,6 +332,7 @@ public sealed partial class Plugin : IDisposable
         recovery.Clear();
         manualUntil = retryPoll = readBackoff = 0;
         dialog?.Free.Stop();
+        dialog?.CancelUnlocks();
         batch = null;
         if (offerSession is { } offer) stoppedOffer = (identity.ContentId, offer.Quest.Id);
         else if (acceptance.Introducing) stoppedOffer = (identity.ContentId, acceptance.Quest);
@@ -628,20 +632,29 @@ public sealed partial class Plugin : IDisposable
         var free = dialog.Free;
         if (!client.IsLoggedIn || flags[ConditionFlag.LoggingOut] || flags[ConditionFlag.BetweenAreas] ||
             flags[ConditionFlag.BetweenAreas51] || objects.LocalPlayer is not { IsDead: false } player)
-        { free.Reset(); return; }
-        if (!free.Enter(player.GameObjectId, client.TerritoryType, dialog.InEvent, now)) return;
+        { free.Reset(); dialog.CancelUnlocks(); return; }
+        var occupied = dialog.InEvent;
+        var openDialogue = free.Enter(player.GameObjectId, client.TerritoryType, occupied, now);
+        if (!openDialogue && (occupied || !dialog.Unlocking)) return;
         // Do not take over a task or an offer when its own options were disabled,
         // the user just stopped it, or the last quest window is still closing.
         if (Executing || dialog.Active || acceptance.Active || acceptance.PendingStart != 0 ||
             offerWindow && now - offerSeen <= 10000 || dialog.VisibleOffer().Length != 0)
-        { free.Stop(); return; }
+        { free.Stop(); dialog.CancelUnlocks(); return; }
         if (client.IsPvP || flags[ConditionFlag.InCombat] || flags[ConditionFlag.TradeOpen] ||
             flags[ConditionFlag.Unconscious] || flags[ConditionFlag.PlayingMiniGame] ||
             !options.AutoHandleScenes && (InMovie || gui.GameUiHidden) || player.IsCasting ||
             nav.ManualMovement)
-        { free.Pause(); return; }
+        { free.Pause(); dialog.CancelUnlocks(); return; }
         daily.Poll(now, options.CoordinateDaily, options.Diagnostics);
-        dialog.PollFree(now, options.FreeAdvance, options.FreeChoices, options.AnswerStyle, InMovie);
+        if (options.AutoUnlockDuties && identity.IsLoaded && identity.ContentId != 0 &&
+            !InMovie && !flags[ConditionFlag.BoundByDuty] && !flags[ConditionFlag.BoundByDuty56] &&
+            !flags[ConditionFlag.BoundByDuty95] && registeredStart == default &&
+            dialog.PollUnlock(identity.ContentId, client.TerritoryType, now,
+                !nav.Running && !nav.Stopping && !nav.ManualMovement && !ride.Transition && !ride.Mounted))
+            return;
+        if (openDialogue)
+            dialog.PollFree(now, options.FreeAdvance, options.FreeChoices, options.AnswerStyle, InMovie);
     }
 
     private readonly HandInWatch handIns = new();
@@ -705,7 +718,11 @@ public sealed partial class Plugin : IDisposable
             ObserveHandIns(now);
             if (!initialized || open || run.Active || BatchActive || MapActive || acceptance.Active)
                 daily.Poll(now, options.CoordinateDaily, options.Diagnostics);
-            if (options.FreeEnabled && (Executing || acceptance.Active)) dialog.Free.Stop();
+            if (options.FreeEnabled && (Executing || acceptance.Active))
+            {
+                dialog.Free.Stop();
+                dialog.CancelUnlocks();
+            }
             if (MapActive && !BatchActive) { UpdateMap(now); return; }
             if (BatchActive && UpdateBatch(now)) return;
             // Independent of the preview refresh and the visibility of /wf.
@@ -921,7 +938,7 @@ public sealed partial class Plugin : IDisposable
         {
             readBackoff = now + 1500;
             if (Executing) Recover("数据读取异常，稍后重试。");
-            else { dialog.Free.Stop(); HoldAcceptance(now); nextAcceptance = now + 1500; }
+            else { dialog.Free.Stop(); dialog.CancelUnlocks(); HoldAcceptance(now); nextAcceptance = now + 1500; }
             context = "暂时无法核对游戏数据。";
             next = now + 5000;
             if (now >= warnAt)

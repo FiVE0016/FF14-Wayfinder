@@ -73,6 +73,8 @@ public sealed partial class Plugin
             "手动与 NPC 交谈时按对白长度翻页，CG 中由游戏自行播放。不会主动找人、接取任务或跳过动画。输入 /wf stop 可停止这一次对话。");
         Toggle("自动选择对话选项", options.FreeChoices, static (s,v) => s.FreeChoices = v,
             "独立于翻页。仅自动回答剧情问题，沿用回复偏好。没有剧本时按屏幕顺序选择。不会操作商店、交通、付款和确认窗口。");
+        Toggle("自动处理副本解锁菜单", options.AutoUnlockDuties, static (s,v) => s.AutoUnlockDuties = v,
+            "主动与解锁 NPC 或终端交互后，按菜单顺序选择可用且尚未解锁的副本。游戏确认后才继续下一项。不会排本。普通对白翻页和剧情回答由上方两项控制，/wf stop 可停止。");
         Section("任务对话与剧情");
         ImGui.TextWrapped("手动处理剧情、交付或行程后，会自动核对任务再继续。批量执行遇到多次尝试仍做不了的任务，会暂放并做下一项。");
         Toggle("过场或界面隐藏时自动处理", options.AutoHandleScenes, static (s,v) => s.AutoHandleScenes = v,
