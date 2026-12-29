@@ -341,7 +341,7 @@ public sealed partial class Plugin : IDisposable
     private DialogState Talk(long now, bool cinematic) =>
         dialog.Poll(now, options.Advance, !dialog.Accepting && options.HandIn, options.SkipDialogue,
             options.SelectOptions, options.AnswerStyle, cinematic, trustedCinematic: !cinematic || cutscene.TrustedDialog,
-            allowHidden: options.AutoHandleScenes);
+            allowHidden: options.AutoHandleScenes, crossZones: options.CrossZones);
 
     private void Recheck(long now, string reason, bool retry = false)
     {
@@ -483,9 +483,13 @@ public sealed partial class Plugin : IDisposable
         }
         if (now < next) return true;
         next = now + 160;
-        bool busy = loading || !client.IsLoggedIn || gui.GameUiHidden || flags[ConditionFlag.WatchingCutscene] ||
-            flags[ConditionFlag.WatchingCutscene78] || flags[ConditionFlag.OccupiedInCutSceneEvent] ||
-            client.TerritoryType > ushort.MaxValue;
+        // A story room can start its cutscene before the HUD is shown again.
+        // Once the room and journal have settled, let the normal scene handler run.
+        var roomMovie = !loading && options.AutoHandleScenes && InMovie &&
+            run.Locked is { Kind: GoalKind.Talk, GateTo: > 0 } guide && client.TerritoryType == guide.GateTo;
+        bool busy = loading || !client.IsLoggedIn || client.TerritoryType > ushort.MaxValue ||
+            !roomMovie && (gui.GameUiHidden || flags[ConditionFlag.WatchingCutscene] ||
+                flags[ConditionFlag.WatchingCutscene78] || flags[ConditionFlag.OccupiedInCutSceneEvent]);
         var player = busy ? null : objects.LocalPlayer;
         var area = player == null ? (ushort)0 : (ushort)client.TerritoryType;
         var id = player == null || player.EntityId is 0 or 0xE0000000 || !Expedition.Valid(player.Position)

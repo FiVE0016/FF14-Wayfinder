@@ -16,6 +16,7 @@ internal sealed unsafe partial class QuestReader(IDataManager data, IObjectTable
     private (uint Quest, byte Sequence) cached;
     private Site[] cachedSites = [];
     private Quest? cachedRow;
+    private StoryEntrance? entrance;
 
     internal QuestEntry[] ReadJournal()
     {
@@ -82,6 +83,7 @@ internal sealed unsafe partial class QuestReader(IDataManager data, IObjectTable
         {
             cachedRow = data.GetExcelSheet<Quest>().GetRowOrDefault(quest.Id);
             cachedSites = [];
+            entrance = null;
             if (cachedRow is { } row)
             {
                 cachedSites = Resolve(row, quest.Sequence, data.GetExcelSheet<Level>(),
@@ -90,6 +92,9 @@ internal sealed unsafe partial class QuestReader(IDataManager data, IObjectTable
                 cachedSites = WithEventObjects(row, quest.Sequence, cachedSites, data.GetExcelSheet<Level>(),
                     zone => data.GetExcelSheet<TerritoryType>().GetRowOrDefault(zone)?.Bg.ToString(),
                     path => data.GetFile<Lumina.Data.Files.LgbFile>(path));
+                cachedSites = WithNamedTalkers(row, quest.Sequence, cachedSites,
+                    name => data.GetExcelSheet<Lumina.Excel.RawRow>(null, name),
+                    id => data.GetExcelSheet<ENpcResident>().GetRowOrDefault(id)?.Singular.ToString());
                 cachedSites = WithSingleArea(row, quest.Sequence, cachedSites, data.GetExcelSheet<Level>(),
                     data.GetExcelSheet<TerritoryType>(),
                     path => data.GetFile<Lumina.Data.Files.LgbFile>(path),
@@ -99,6 +104,8 @@ internal sealed unsafe partial class QuestReader(IDataManager data, IObjectTable
                 cachedSites = WithDelivery(row, quest.Sequence, cachedSites, data.GetExcelSheet<Level>(),
                     name => data.GetExcelSheet<Lumina.Excel.RawRow>(null, name),
                     id => data.GetExcelSheet<ENpcResident>().GetRowOrDefault(id)?.Singular.ToString());
+                entrance = FindEntrance(row, quest.Sequence, cachedSites, data.GetExcelSheet<Level>(),
+                    data.GetExcelSheet<TerritoryType>(), name => data.GetExcelSheet<Lumina.Excel.RawRow>(null, name));
                 cachedSites = WithProgressFlags(row, quest.Sequence, cachedSites, name => data.GetFile(name)?.Data);
             }
             cached = (quest.Id, quest.Sequence);
@@ -113,6 +120,8 @@ internal sealed unsafe partial class QuestReader(IDataManager data, IObjectTable
             var source = hints.Active.Contains(site.LevelId) ? "任务栏" :
                 hints.Map.Contains(site.LevelId) ? "地图标记" : "任务表";
             var obj = MakeObjective(site, territory, source);
+            if (entrance is { } gate && obj.Kind == GoalKind.Talk && obj.Confidence >= 80)
+                obj = obj with { GateTo = gate.Destination, GatePrompt = gate.Question };
             result.Add(obj);
         }
         return result.OrderByDescending(x => x.Territory == territory).ThenByDescending(x => x.Confidence)

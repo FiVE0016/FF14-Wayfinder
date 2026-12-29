@@ -711,7 +711,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         rapid ? stable >= 110 && cooldown >= 180 : stable >= 850 && cooldown >= 1000;
 
     internal DialogState Poll(long now, bool advance, bool handIn, bool skip, bool choose, int preference,
-        bool cinematic, bool trustedCinematic = false, bool allowHidden = false)
+        bool cinematic, bool trustedCinematic = false, bool allowHidden = false, bool crossZones = false)
     {
         if (active is not { } quest || selected is not { } goal) return DialogState.Finished;
         var input = ReadInput();
@@ -729,7 +729,8 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
             if (dialogue is { AfterReply: true } or { InBranch: true }) dialogue.Break();
             if (!daily.Wait(name, 0, now, DailyEnabled))
             {
-                if (name == "SelectYesno" && goal.GateTo != 0 && !Accepting && !cinematic && choose && !gui.GameUiHidden)
+                if (name == "SelectYesno" && goal.GateTo != 0 && !Accepting && !cinematic && choose &&
+                    !gui.GameUiHidden && (goal.Kind == GoalKind.Interact || crossZones && InEvent && !resumed))
                     return ConfirmGate(goal, now);
                 if (name == "Request" && !Accepting && !cinematic && handIn && !gui.GameUiHidden)
                     return HandOver(quest, now);
@@ -1152,7 +1153,8 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         gateSent = seen = true;
         submitted = now;
         if (!PressButton(window, prompt->YesButton)) return End("区域入口确认按钮不可用。", true);
-        Status = $"已请求{goal.Name}，等待换区。";
+        Status = goal.Kind == GoalKind.Talk ? $"已确认剧情入口，等待进入区域 {goal.GateTo}。" :
+            $"已请求{goal.Name}，等待换区。";
         return DialogState.Progress;
     }
 

@@ -5,7 +5,7 @@ namespace Wayfinder;
 internal sealed record QuestEntry(uint Id, string Name, byte Sequence);
 internal sealed record Objective(uint DataId, ulong ObjectId, string Name, ushort Territory, Vector3 Position,
     GoalKind Kind, int Confidence, string Evidence, bool Marked = false, bool AllRequired = false,
-    bool ProgressVerified = false, ushort GateTo = 0);
+    bool ProgressVerified = false, ushort GateTo = 0, string? GatePrompt = null);
 
 // Free event-area connections. Use the client's own Level rows for the
 // coordinates. These links describe geography, independent of quest IDs.
@@ -35,7 +35,11 @@ internal readonly record struct AreaGate(ushort From, ushort To, uint Level, uin
 
     internal static bool Confirm(Objective goal, string prompt)
     {
-        if (goal.GateTo == 0 || goal.Kind != GoalKind.Interact || goal.ObjectId == 0) return false;
+        if (goal.GateTo == 0 || goal.ObjectId is 0 or 0xE0000000 or ulong.MaxValue) return false;
+        if (goal.Kind == GoalKind.Talk)
+            return goal.Territory != goal.GateTo && goal.DataId is >= 1000000 and < 2000000 &&
+                goal.Confidence >= 80 && goal.GatePrompt is { Length: > 0 } && prompt == goal.GatePrompt;
+        if (goal.Kind != GoalKind.Interact) return false;
         if (goal is { Territory: 896, GateTo: 896, DataId: 2010879 })
             return goal.Name == ReturnToFirst.Title && prompt == "要前往第一区吗？";
         var gate = Next(goal.Territory, [goal with { Territory = goal.GateTo }], true);

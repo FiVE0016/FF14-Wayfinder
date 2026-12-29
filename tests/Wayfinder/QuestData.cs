@@ -46,6 +46,50 @@ internal static partial class Program
                 ReadScript, actor => wrong ? "其他人" : NpcName(actor),
                 actor => wrong ? "坏掉的探索辅助机？" : game.Excel.GetSheet<EObjName>().GetRowOrDefault(actor)?.Singular.ToString());
         }
+        QuestReader.Site[] Named(uint id, byte seq)
+        {
+            var q = quests.GetRow(id);
+            return QuestReader.WithNamedTalkers(q, seq, QuestReader.Resolve(q, seq, levels, ReadScript, NpcName),
+                ReadScript, NpcName);
+        }
+        var named = Named(65855, 2);
+        Check(named.Length == 2 && named.All(s => s.AllRequired && s.Kind == GoalKind.Talk) &&
+            named.Select(s => s.BaseId).Order().SequenceEqual([1002686u, 1002713u]), "分行点名须分别访谈");
+        var partial = new QuestReader.Hints();
+        partial.Done.Add(named[0].LevelId);
+        Check(QuestReader.Select(named, partial).Single().BaseId == named[1].BaseId, "每人独立的地点完成标记");
+        Check(Named(69977, 5) is [{ BaseId: 1039722, AllRequired: false }], "多人同场只访问任务点名的富尔什诺");
+        foreach (var (qid, step) in new (uint, byte)[] { (65855, 7), (66245, 1), (68288, 1), (68689, 1),
+            (68816, 2), (69500, 1), (69919, 3) })
+        {
+            var q = quests.GetRow(qid);
+            var original = QuestReader.Resolve(q, step, levels, ReadScript, NpcName);
+            Check(QuestReader.WithNamedTalkers(q, step, original, ReadScript, NpcName) == original,
+                $"不推断带额外条件、同名或数量不明的任务 {qid}");
+        }
+        var sharedTalk = QuestReader.WithProgressFlags(quests.GetRow(67006), 5, Search(67006, 5), name => game.GetFile(name)?.Data);
+        Check(sharedTalk.Length == 3 && sharedTalk.All(s => s.AllRequired && s.Kind == GoalKind.Talk) &&
+            QuestReader.Select(sharedTalk, new(), [2, 0, 0, 0, 0, 160]).Single().BaseId == 1009156,
+            "同一搜索范围内逐人核实交谈进度");
+        QuestReader.StoryEntrance? Entrance(uint id, byte seq) =>
+            QuestReader.FindEntrance(quests.GetRow(id), seq, Search(id, seq), levels, areas, ReadScript);
+        const string question = "要前往阿卡狄亚协会的休息室吗？";
+        Check(Entrance(70496, 1) is { Destination: 1224, Question: question } &&
+            Entrance(70825, 5) is { Destination: 1224, Question: question } &&
+            Entrance(70286, 1) is { Destination: 844, Question: "要前往观星室吗？" },
+            "用任务原文、接引人和下一阶段的非副本房间核对入口");
+        Check(Entrance(70496, 2) == null && Entrance(70496, 255) == null && Entrance(68464, 4) == null,
+            "已在屋内、交付和副本相关场景不授权入口");
+        var guide = new Objective(1049787, 17, "工作人员", 1186, new(1, 2, 3), GoalKind.Talk, 90, "",
+            GateTo: 1224, GatePrompt: question);
+        Check(AreaGate.Confirm(guide, question) && !AreaGate.Confirm(guide, "要前往休息室吗？") &&
+            !AreaGate.Confirm(guide with { ObjectId = 0 }, question) &&
+            !AreaGate.Confirm(guide with { GateTo = 0 }, question) &&
+            !AreaGate.Confirm(guide with { GatePrompt = null }, question) &&
+            !AreaGate.Confirm(guide with { Kind = GoalKind.TurnIn }, question), "仅确认本次入口对应的完整原文");
+        foreach (var invalid in new[] { "要前往休息室吗？确认", "要支付100金币前往休息室吗？", "要前往战斗场吗？",
+            "要前往需要支付金币的休息室吗？", "要前往副本：测试的休息室吗？" })
+            Check(!QuestReader.EntranceQuestion(invalid, "休息室"), "排除费用和其他场景 " + invalid);
         Check(Search(65748, 3).Single() is { Kind: GoalKind.Talk, BaseId: 1010607, Confidence: >= 80 },
             "单人区域定位佩利姆·哈乌利姆");
         Check(Search(65748, 4).Single() is { Kind: GoalKind.Talk, BaseId: 1010611, Confidence: >= 80 },

@@ -51,7 +51,14 @@ internal sealed unsafe partial class QuestReader
         if (actors.Count is 0 or > 8 || locations != actors.Count ||
             quantity != 1 && quantity != actors.Count) return sites;
         var talk = actors.Any(id => id < 2000000);
-        if (talk && actors.Count != 1) return sites;
+        var group = talk && actors.Count > 1;
+        if (group)
+        {
+            if (quantity != actors.Count || actors.Any(id => id >= 2000000)) return sites;
+            foreach (var l in row.QuestListenerParams)
+                if (l.ActorSpawnSeq == sequence && actors.Contains(l.Listener) && l.ActorDespawnSeq != index)
+                    return sites;
+        }
         var prefix = talk ? "ACTOR" : "EOBJECT";
         HashSet<uint> aliases = [];
         foreach (var p in row.QuestParams)
@@ -89,7 +96,12 @@ internal sealed unsafe partial class QuestReader
                     suffix = true;
                 }
                 var instruction = value.ToString();
-                if (!SearchInstruction(instruction, talk, talk ? npcName(actors.Single()) : null, suffix)) return sites;
+                if (group)
+                {
+                    if (!TalkInstruction(instruction, null, true) ||
+                        instruction.IndexOfAny(['或', '任', '选', '先', '再', ' ']) >= 0) return sites;
+                }
+                else if (!SearchInstruction(instruction, talk, talk ? npcName(actors.Single()) : null, suffix)) return sites;
                 // If only one of several objects is needed, a search circle may contain decoys.
                 if (quantity == 1 && actors.Count > 1)
                 {
@@ -136,7 +148,7 @@ internal sealed unsafe partial class QuestReader
             if (points.Count != actors.Count || points.Values.Distinct().Count() != actors.Count) return sites;
             return points.Select(p => site with { BaseId = p.Key, Position = p.Value, Confidence = 88,
                 AllRequired = quantity > 1, Kind = talk ? GoalKind.Talk : GoalKind.Interact,
-                Reason = quantity > 1 ? $"同一搜索区内需逐件调查，共 {quantity} 件" : "搜索区域、当前任务原文和场景对象一致" }).ToArray();
+                Reason = group ? $"同一区域逐一交谈，共 {quantity} 人" : quantity > 1 ? $"同一搜索区内需逐件调查，共 {quantity} 件" : "搜索区域、当前任务原文和场景对象一致" }).ToArray();
         }
         catch (Exception) { return sites; }
     }
