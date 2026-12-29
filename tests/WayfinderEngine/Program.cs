@@ -376,4 +376,46 @@ Step(e, 3800, 2);
 Check(e.Active && e.State == Journey.Planning && e.Steps == 1, "确认进度后不要求重新启动");
 Check(Step(e, 4500, 2, []).Intent == Intent.Wait && Step(e, 7000, 2, []).Intent == Intent.Wait &&
       e.Active && Step(e, 7500, 2, [other]).Intent == Intent.Travel, "进度变化后允许任务标记延迟加载");
+e = Submit();
+Check(e.BeginSceneLoad(true, 20, 2200, waitForScreen:true) &&
+    !e.CheckSceneLoad(0, 0, null, 0, false, 52000) && e.State == Journey.SceneLoad &&
+    !e.CheckSceneLoad(20, 132, q, 1, false, 53000) && e.CheckSceneLoad(20, 132, q, 1, false, 53600) &&
+    e.State == Journey.Verifying, "已核实剧情转场后可等待较长的界面隐藏，恢复仍重验身份");
+var ui = new ScreenWait();
+Check(ui.Check(1000, false, false, 0, 0) == UiStep.Normal, "正常界面不改变行程");
+Check(ui.Check(1000, true, false, 123, 123) == UiStep.Cancel, "关闭自动处理不接管过场");
+Check(ui.Check(1000, true, true, 0, 0) == UiStep.Cancel, "角色未确认时禁止排队");
+Check(ui.Check(1000, true, true, 123, 123) == UiStep.Hold && ui.Active, "游戏界面隐藏时等待");
+Check(ui.Check(1300, false, true, 123, 123) == UiStep.Hold &&
+    ui.Check(1700, false, true, 123, 123) == UiStep.Hold, "复现一帧不放行");
+Check(ui.Check(1800, true, true, 123, 123) == UiStep.Hold &&
+    ui.Check(2400, false, true, 123, 123) == UiStep.Hold &&
+    ui.Check(2949, false, true, 123, 123) == UiStep.Hold, "重新隐藏要再等稳定");
+Check(ui.Check(2950, false, true, 123, 123) == UiStep.Resume && !ui.Active &&
+    ui.Check(3000, false, true, 123, 123) == UiStep.Normal, "稳定后只放行一次");
+ui.Check(3000, true, true, 123, 123);
+Check(ui.Check(3100, false, true, 123, 124) == UiStep.Cancel, "切换角色拒绝恢复");
+ui.Reset();
+ui.Check(4200, true, true, 123, 123);
+Check(ui.Check(184200, false, true, 123, 123) == UiStep.Cancel, "超时不能自动接续");
+ui.Reset();
+Check(ui.Check(184500, false, true, 123, 123) == UiStep.Normal, "取消后没有残留启动请求");
+foreach (var mode in new[] { RouteMode.Lead, RouteMode.OneStep, RouteMode.Continuous })
+{
+    e = new();
+    e.Start(q, 1, 132, mode, 1000, waitForUi:true);
+    Check(e.Active && e.Mode == mode && e.State == Journey.WaitingForUi &&
+        Step(e, 1600, position:remote).Intent == Intent.Wait && Step(e, 2300, 2).Intent == Intent.Wait &&
+        e.Locked == null && e.Steps == 0, "待启动期间不导航、不点击、不计步");
+    e.Pause("停止");
+    Check(!e.Active && Step(e, 3800).Intent == Intent.Wait, "待启动期间停止不会自动恢复");
+}
+e = Submit();
+e.ResumeUi(52000);
+Check(Step(e, 52400).Intent == Intent.Watch && e.Steps == 0, "隐藏恢复后继续核对，不计对白超时或任务进展");
+e = Start();
+Step(e, 1500);
+e.ResumeUi(3600);
+Check(Step(e, 3900).Intent == Intent.Wait && Step(e, 4500).Intent == Intent.Use,
+    "恢复后需重新等目标稳定才能交互");
 Console.WriteLine($"PASS WayfinderEngine · {count} 项");

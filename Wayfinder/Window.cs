@@ -21,7 +21,7 @@ public sealed partial class Plugin
     private static string Stage(Journey j) => j switch
     {
         Journey.Travelling => "寻路中", Journey.Verifying => "核对进度", Journey.Planning => "规划中",
-        Journey.Complete => "已完成", Journey.Paused => "已暂停", _ => "仅分析",
+        Journey.WaitingForUi => "等待界面恢复", Journey.Complete => "已完成", Journey.Paused => "已暂停", _ => "仅分析",
     };
 
     private string Region(ushort id)
@@ -49,7 +49,12 @@ public sealed partial class Plugin
 
     private void Draw()
     {
-        if (!open || disposed) return;
+        if (disposed) return;
+        if (!open)
+        {
+            if (run.Active || dialog?.Accepting == true) dialog?.CaptureMouse(ImGui.GetIO().WantCaptureMouse);
+            return;
+        }
         var em = ImGui.GetFontSize();
         ImGui.SetNextWindowSize(new Vector2(49 * em, 34 * em), ImGuiCond.FirstUseEver);
         ImGui.SetNextWindowSizeConstraints(new Vector2(24 * em, 24 * em), new Vector2(10000));
@@ -69,7 +74,9 @@ public sealed partial class Plugin
             {
                 try
                 {
-                    if (WindowCapture.Finish() && !captured)
+                    var owned = WindowCapture.Finish();
+                    dialog?.CaptureMouse(owned || ImGui.GetIO().WantCaptureMouse);
+                    if (owned && !captured)
                     {
                         captured = true;
                         if (options.Diagnostics) log.Information("[WAYFINDER] 已首次接管窗口鼠标，阻止本帧点击传到游戏界面。");
@@ -85,7 +92,17 @@ public sealed partial class Plugin
             log.Warning("[WAYFINDER] 窗口已关闭。{Type}", error.GetType().Name);
         }
         finally { ImGui.PopStyleVar(4); ImGui.PopStyleColor(Palette.Length); }
-        if (!open && run.Active) Stop("已关闭窗口，本次操作停止。");
+        if (!open && run.Active)
+        {
+            if (options.KeepRunningWhenHidden) HideWindow();
+            else Stop("已关闭窗口，本次操作停止。");
+        }
+    }
+
+    private void HideWindow()
+    {
+        open = false;
+        if (run.Active) Note("已隐藏窗口，任务继续。输入 /wf 重新打开，/wf stop 停止。");
     }
 
     private void Contents(float em)
@@ -259,7 +276,7 @@ public sealed partial class Plugin
         }
         if (run.Active && lastEvent.Length > 0 && lastEvent != run.Status) ImGui.TextWrapped(lastEvent);
         Section("下一步");
-        Help("仅带路到目标附近。单步执行到首次确认进度变化。连续执行只处理所选任务。传送和换区不消耗单步次数。按移动键、取消或关窗可停止后续操作，已被游戏接受的传送可能仍会完成。");
+        Help("仅带路到目标附近。单步执行到首次确认进度变化。连续执行只处理所选任务。传送和换区不消耗单步次数。按移动键、取消或输入 /wf stop 可停止后续操作。点 × 默认只隐藏窗口，已被游戏接受的传送可能仍会完成。");
         var standard = run.ForMode(RouteMode.Continuous, goals, zone, position);
         if (!run.Active && standard != null && !Expedition.CanAct(standard, standard.Territory))
             ImGui.TextColored(Gold, "连续执行会先到标记处，等任务进度更新后继续。");
@@ -297,8 +314,16 @@ public sealed partial class Plugin
     private void StopButton(float em)
     {
         ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(.45f,.16f,.24f,1));
-        try { if (ImGui.Button("停止执行     /wayfinder stop", new Vector2(-1, 2.1f * em))) Stop("手动停止。"); }
+        var canHide = options.KeepRunningWhenHidden;
+        var width = canHide ? Math.Max(em * 7, ImGui.GetContentRegionAvail().X - 7 * em) : -1;
+        try { if (ImGui.Button("停止执行  /wf stop", new Vector2(width, 2.1f * em))) Stop("手动停止。"); }
         finally { ImGui.PopStyleColor(); }
+        if (canHide)
+        {
+            ImGui.SameLine();
+            if (ImGui.Button("隐藏窗口", new Vector2(-1, 2.1f * em))) open = false;
+            if (ImGui.IsItemHovered()) ImGui.SetTooltip("隐藏后继续执行，/wf 重新打开，/wf stop 停止。");
+        }
     }
 
     private void Records()

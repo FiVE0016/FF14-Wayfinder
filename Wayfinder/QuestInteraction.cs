@@ -15,6 +15,7 @@ using FFXIVClientStructs.FFXIV.Client.UI;
 using FFXIVClientStructs.FFXIV.Client.System.Input;
 using FFXIVClientStructs.FFXIV.Component.GUI;
 using GameObject = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject;
+using ClientFramework = FFXIVClientStructs.FFXIV.Client.System.Framework.Framework;
 using QuestRow = Lumina.Excel.Sheets.Quest;
 
 namespace Wayfinder;
@@ -61,6 +62,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
 
     internal void Reset()
     {
+        waitingForDialogue = false;
         active = null;
         selected = null;
         started = changed = submitted = closed = 0;
@@ -96,6 +98,103 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         return blocked ? DialogState.NeedsUser : DialogState.Finished;
     }
 
+    internal enum InputState { Clear, Wait, Takeover }
+
+    private const MouseButtonFlags Clicks = MouseButtonFlags.LBUTTON | MouseButtonFlags.RBUTTON;
+    private readonly InputGate inputGate = new();
+
+    internal static bool DialogueWindow(string? name) => name is "Talk" or "SelectString" or
+        "SelectIconString" or "CutSceneSelectString" or "SelectString2" or "SelectIconString2" or
+        "JournalAccept" or "JournalResult" or "SelectYesno" or "SelectYesNo" or "SelectOk" or
+        "Request" or "RequestItem";
+
+    internal sealed class InputGate
+    {
+        private uint? frame, capture;
+        private MouseButtonFlags capturedButtons;
+        internal bool CapturedClick { get; private set; }
+        internal InputState State { get; private set; }
+        internal bool Sampled(uint number) => frame == number;
+        internal InputState Unavailable()
+        {
+            frame = capture = null;
+            capturedButtons = 0;
+            CapturedClick = false;
+            return State = InputState.Wait;
+        }
+        internal void Capture(uint number, bool claimed) => capture = claimed ? number : null;
+
+        internal InputState Read(uint number, bool command, bool available, MouseButtonFlags down,
+            MouseButtonFlags pressed, MouseButtonFlags released, string? hit)
+        {
+            if (Sampled(number)) return State;
+            if (frame is not { } previous || unchecked(number - previous) != 1) capturedButtons = 0;
+            frame = number;
+            CapturedClick = false;
+            // The raw and filtered cursors can disagree on the release frame.
+            // A release cancels a stale hold, but not a fresh down event.
+            down = ((down & ~released) | pressed) & Clicks;
+            // Preserve the origin of a press when its ImGui window disappears
+            // underneath the mouse. A fresh press must establish its own origin.
+            capturedButtons &= down & ~pressed;
+            if (command) return State = InputState.Takeover;
+            if (!available) return State = InputState.Wait;
+            if (down == 0)
+                return State = (released & Clicks) != 0 ? InputState.Wait : InputState.Clear;
+            // Framework updates and rendering may be a frame apart.
+            if (capture is { } at && unchecked(number - at) <= 1) capturedButtons |= down;
+            CapturedClick = (down & ~capturedButtons) == 0;
+            return State = !CapturedClick && DialogueWindow(hit) ? InputState.Takeover : InputState.Wait;
+        }
+    }
+
+    internal void CaptureMouse(bool claimed)
+    {
+        if (!claimed) { inputGate.Capture(0, false); return; }
+        var game = ClientFramework.Instance();
+        if (game != null) inputGate.Capture(game->FrameCounter, true);
+    }
+
+    internal bool CapturedClick => ReadInput() == InputState.Wait && inputGate.CapturedClick;
+
+    internal InputState ReadInput()
+    {
+        var game = ClientFramework.Instance();
+        if (game == null) return inputGate.Unavailable();
+        var frame = game->FrameCounter;
+        if (inputGate.Sampled(frame)) return inputGate.State;
+        var input = UIInputData.Instance();
+        if (input == null) return inputGate.Read(frame, false, false, 0, 0, 0, null);
+        var command = input->IsInputIdDownIgnoreGamepadModifier(InputId.PAD_OK) ||
+            input->IsInputIdDownIgnoreGamepadModifier(InputId.OK) ||
+            input->IsInputIdDownIgnoreGamepadModifier(InputId.PAD_CANCEL) ||
+            input->IsInputIdDownIgnoreGamepadModifier(InputId.CANCEL) ||
+            input->IsInputIdDownIgnoreGamepadModifier(InputId.ESC);
+        var cursor = input->CursorInputs;
+        var filtered = input->UIFilteredCursorInputs;
+        var raw = game->CursorInputs;
+        var held = cursor.MouseButtonHeldFlags | filtered.MouseButtonHeldFlags | raw.MouseButtonHeldFlags;
+        var pressed = cursor.MouseButtonPressedFlags | filtered.MouseButtonPressedFlags | raw.MouseButtonPressedFlags;
+        var released = cursor.MouseButtonReleasedFlags | filtered.MouseButtonReleasedFlags | raw.MouseButtonReleasedFlags;
+        string? hit = null;
+        if (!command && ((held | pressed) & Clicks) != 0 && (cursor.IsGameWindowFocused || raw.IsGameWindowFocused))
+        {
+            var stage = AtkStage.Instance();
+            var collision = stage == null ? null : stage->AtkCollisionManager;
+            if (collision != null && collision->IntersectingCollisionNode != null)
+            {
+                var unit = collision->IntersectingAddon;
+                if (unit != null && unit->IsReady && unit->Alpha != 0 && unit->UiFlagsHideCount == 0)
+                {
+                    var name = unit->NameString;
+                    if (DialogueWindow(name) && Find(name) == unit) hit = name;
+                }
+            }
+        }
+        return inputGate.Read(frame, command, true, held, pressed, released, hit);
+    }
+
+    // Ferry transfers retain their existing, broader manual-payment guard.
     internal static bool ManualInput()
     {
         var input = UIInputData.Instance();
@@ -105,7 +204,8 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
             input->IsInputIdDownIgnoreGamepadModifier(InputId.PAD_OK);
     }
 
-    private bool UnsafeScene(bool cinematic = false) => !cinematic && gui.GameUiHidden || Conditions is { } c &&
+    private bool UnsafeScene(bool cinematic = false, bool allowHidden = false) =>
+        (!cinematic && gui.GameUiHidden && !(allowHidden && VisibleDialogue)) || Conditions is { } c &&
         (c[ConditionFlag.BetweenAreas] || c[ConditionFlag.BetweenAreas51] || c[ConditionFlag.LoggingOut] ||
          !cinematic && (c[ConditionFlag.WatchingCutscene] || c[ConditionFlag.WatchingCutscene78] ||
          c[ConditionFlag.OccupiedInCutSceneEvent]) || c[ConditionFlag.InCombat]);
@@ -115,6 +215,16 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         var ui = gui.GetAddonByName(name);
         return ui.IsNull || !ui.IsVisible || ui.Name != name ? null : (AtkUnitBase*)ui.Address;
     }
+
+    private static bool ReadyDialogue(AtkUnitBase* unit) =>
+        unit != null && unit->IsReady && unit->UiFlagsHideCount == 0 && unit->Alpha != 0 &&
+        unit->RootNode != null && unit->RootNode->IsVisible();
+
+    // The HUD may be hidden while the game still displays a quest dialogue.
+    // This exception is never a grant to start an interaction or submit items.
+    internal bool VisibleDialogue => Active && InEvent && Find("JournalResult") == null &&
+        Find("CutSceneSelectString") == null && Blocker() == null &&
+        (ReadyDialogue(Find("Talk")) || ReadyDialogue(Find("SelectString")) || ReadyDialogue(Find("SelectIconString")));
 
     private string? Blocker()
     {
@@ -141,7 +251,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
     internal bool Begin(QuestEntry quest, Objective goal, long now)
     {
         if (active != null) return false;
-        if (ManualInput()) return Refuse("检测到手动确认或鼠标操作，未发起交互。");
+        if (ReadInput() != InputState.Clear) return Refuse("检测到操作输入，未发起交互。");
         if (UnsafeScene() || !Current(quest)) return Refuse("任务阶段或场景已变化，请重新核对。");
         if (Blocker() != null || Find("CutSceneSelectString") != null || Find("Talk") != null || Find("JournalResult") != null ||
             Find("SelectString") != null || Find("SelectIconString") != null)
@@ -475,9 +585,37 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         movie = new(now, matchedOffer && issuer.ObjectId != 0);
     }
 
+    private bool waitingForDialogue;
+
+    internal void SuspendDialogue() => waitingForDialogue = Active;
+
+    internal bool ResumeDialogue(long now)
+    {
+        if (!waitingForDialogue || !Active) return false;
+        waitingForDialogue = false;
+        ResumeAfterHidden(now);
+        return true;
+    }
+
+    internal void ResumeAfterHidden(long now)
+    {
+        if (!Active) return;
+        // Reverify the current window after a hidden interval. Keep committed
+        // page/menu fingerprints and the script branch, never renew a question.
+        questionRow = -1;
+        changedQuestioner = false;
+        candidate = null;
+        observedTalk = null;
+        daily.Reset();
+        observedAt = closed = unverified = 0;
+        started = changed = submitted = now;
+        Status = "界面已恢复，重新核实当前对白和任务进度。";
+    }
+
     internal void ResumeAfterScene(long now)
     {
         if (!Active) return;
+        waitingForDialogue = false;
         movie?.Exit();
         questionRow = -1;
         resumed = true;
@@ -500,11 +638,13 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         rapid ? stable >= 110 && cooldown >= 180 : stable >= 850 && cooldown >= 1000;
 
     internal DialogState Poll(long now, bool advance, bool handIn, bool skip, bool choose, int preference,
-        bool cinematic, bool trustedCinematic = false)
+        bool cinematic, bool trustedCinematic = false, bool allowHidden = false)
     {
         if (active is not { } quest || selected is not { } goal) return DialogState.Finished;
-        if (ManualInput()) return End("手动确认或鼠标操作优先，已交还对话。", true);
-        if (UnsafeScene(cinematic)) return End("进入剧情、转场或战斗，停止自动交互。", true);
+        var input = ReadInput();
+        if (input == InputState.Takeover) return End("手动操作对话优先，已交还操作。", true);
+        if (input == InputState.Wait) return DialogState.Waiting;
+        if (UnsafeScene(cinematic, allowHidden)) return End("进入剧情、转场或战斗，停止自动交互。", true);
         var trusted = cinematic && trustedCinematic;
         if (!trusted && !Current(quest)) return End("任务阶段已变化，重新核对任务日志。", cinematic);
         if (cinematic || !InEvent) questionRow = -1;
@@ -560,6 +700,8 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         var unit = results != null ? results : sceneList != null ? sceneList : icon != null ? icon : text != null ? text : talk;
         if (!unit->IsReady || unit->RootNode == null || unit->UiFlagsHideCount != 0 || unit->Alpha == 0)
             return DialogState.Waiting;
+        if (!cinematic && gui.GameUiHidden && (results != null || sceneList != null || !ReadyDialogue(unit)))
+            return End("界面隐藏时仅处理可见的任务对白和剧情选项。", true);
         if (Accepting && results != null) return End("接取后不处理任务交付。", true);
         if (!Enabled(results == null, menu, skip, advance, choose, handIn))
         {

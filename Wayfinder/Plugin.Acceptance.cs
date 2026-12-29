@@ -142,7 +142,17 @@ public sealed partial class Plugin
             if (dialog.Accepting) EndAcceptance();
             return;
         }
+        if (!WayNavigation.InputAvailable) return;
         if (!dialog.Accepting || WayNavigation.ManualMovement()) { EndAcceptance(); return; }
+        if (InMovie || gui.GameUiHidden)
+        {
+            if (!options.AutoHandleScenes) { EndAcceptance(); return; }
+            if (!InMovie && !cutscene.Active && !dialog.VisibleDialogue)
+            {
+                dialog.SuspendDialogue();
+                return;
+            }
+        }
         if (dialog.AcceptanceBlocker() is { } blocked)
         {
             if (blocked == "JournalAccept" && acceptance.ClosingOffer(now)) return;
@@ -155,7 +165,10 @@ public sealed partial class Plugin
             return;
         }
         // Allow the initial click to be released and settings to be changed.
-        if (QuestInteraction.ManualInput()) return;
+        var input = dialog.ReadInput();
+        if (input == QuestInteraction.InputState.Takeover && !acceptance.ClosingOffer(now))
+        { EndAcceptance(); return; }
+        if (input != QuestInteraction.InputState.Clear) return;
         var movie = cutscene.Poll(acceptance.Quest, now, options.Diagnostics, options.SkipCutscenes);
         if (movie == CutsceneResult.Waiting) return;
         if (movie == CutsceneResult.Blocked) { EndAcceptance(); return; }
@@ -165,6 +178,7 @@ public sealed partial class Plugin
             nextAcceptance = now + 250;
             return;
         }
+        if (movie == CutsceneResult.None) dialog.ResumeDialogue(now);
         var outcome = Talk(now, movie == CutsceneResult.Dialog);
         if (outcome is DialogState.Finished or DialogState.NeedsUser) EndAcceptance();
     }

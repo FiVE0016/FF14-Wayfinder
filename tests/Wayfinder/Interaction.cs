@@ -1,4 +1,6 @@
+using System.Reflection;
 using Dalamud.Game.ClientState.Objects.Enums;
+using FFXIVClientStructs.FFXIV.Client.System.Input;
 using static Wayfinder.QuestInteraction;
 
 namespace Wayfinder.OfflineTests;
@@ -127,6 +129,8 @@ internal static partial class Program
         Check(!ScriptLine(key, "你好。") && !ScriptLine("", line), "拒绝短通用台词和未知键名");
         Check(Normalize(" 这是用来测试的\r\n合成样例句。 ") == line, "规范化仅去换行和前后空白");
         DialogueSettings();
+        DialogueInput();
+        HiddenResume();
         ReplyMatching();
         AnswerWindows();
     }
@@ -158,6 +162,94 @@ internal static partial class Program
             Check(CanReply(false, proof) == (proof is Proof.Native or Proof.Handler or Proof.Cinematic),
                 $"剧情答复必须有当前事件或已核实过场，证据 {proof}");
         }
+    }
+
+    private static void DialogueInput()
+    {
+        const MouseButtonFlags left = MouseButtonFlags.LBUTTON, right = MouseButtonFlags.RBUTTON;
+        var gate = new InputGate();
+        uint frame = 0;
+        foreach (var name in new[] { "Talk", "SelectString", "SelectIconString", "CutSceneSelectString",
+            "JournalAccept", "JournalResult", "SelectYesno", "SelectYesNo", "SelectOk", "Request", "RequestItem" })
+        {
+            foreach (var key in new[] { left, right })
+            {
+                Check(gate.Read(++frame, false, true, key, key, 0, name) == InputState.Takeover &&
+                    !gate.CapturedClick, "真实游戏窗口按下优先 " + name);
+                Check(gate.Read(++frame, false, true, key, 0, 0, name) == InputState.Takeover,
+                    "真实游戏窗口持续按住优先 " + name);
+                Check(gate.Read(++frame, false, true, 0, 0, key, name) == InputState.Wait,
+                    "单独松开不误判为接管 " + name);
+            }
+        }
+        foreach (var name in new[] { null, "Inventory", "_ActionBar", "TalkOther", "ChatLog" })
+            Check(gate.Read(++frame, false, true, left, left, 0, name) == InputState.Wait &&
+                !gate.CapturedClick, "无关或无法确认的点击仅让出当前帧 " + name);
+        Check(gate.Read(++frame, false, true, left, 0, left, "Talk") == InputState.Wait,
+            "接取释放时旧帧按住状态不误认为新对话输入");
+        Check(gate.Read(++frame, false, true, 0, left, left, "Talk") == InputState.Takeover,
+            "极短点击在同帧按下和抬起仍然优先");
+        Check(gate.Read(++frame, false, true, 0, 0, 0, "Talk") == InputState.Clear, "仅悬浮不阻止正常交互");
+        Check(gate.Read(++frame, false, false, 0, 0, 0, null) == InputState.Wait, "输入接口暂不可用只等待");
+        gate.Capture(frame, true);
+        Check(gate.Read(++frame, false, true, left, left, 0, "Talk") == InputState.Wait && gate.CapturedClick,
+            "点击遮住原生对白的插件窗口不会停止");
+        gate.Capture(frame, false);
+        Check(gate.Read(frame, false, true, left, left, 0, "Talk") == InputState.Wait && gate.CapturedClick,
+            "同帧重复读取不因隐藏动作改变结论");
+        Check(gate.Read(++frame, false, true, left, 0, 0, "SelectString") == InputState.Wait && gate.CapturedClick,
+            "隐藏后持续按住仍属于插件");
+        Check(gate.Read(++frame, false, true, 0, 0, left, "SelectString") == InputState.Wait && !gate.CapturedClick,
+            "松开后交回鼠标，此帧不得同时代选");
+        Check(gate.Read(++frame, false, true, left, left, 0, "SelectString") == InputState.Takeover,
+            "下一次真实点击仍然接管");
+        gate.Capture(frame, true);
+        Check(gate.Read(frame, false, true, 0, 0, 0, null) == InputState.Takeover && !gate.CapturedClick,
+            "不能覆盖同帧已核实的用户输入");
+        Check(gate.Read(++frame, true, true, left, left, 0, "Talk") == InputState.Takeover &&
+            !gate.CapturedClick, "确认键及取消键优先于插件鼠标捕获");
+        Check(gate.Read(++frame, false, true, right, right, 0, "Talk") == InputState.Takeover,
+            "不延续过时的插件悬浮");
+        gate.Capture(++frame, true);
+        Check(gate.Read(frame, false, true, left, 0, 0, null) == InputState.Wait && gate.CapturedClick,
+            "同帧插件消耗的点击不传递给游戏");
+        Check(gate.Unavailable() == InputState.Wait && !gate.CapturedClick, "丢失框架时不延续插件捕获");
+        gate.Capture(uint.MaxValue, true);
+        Check(gate.Read(0, false, true, left, left, 0, "Talk") == InputState.Wait &&
+            gate.Read(2, false, true, left, 0, 0, "Talk") == InputState.Takeover,
+            "帧计数回绕仍处理上帧，跳帧后重新识别");
+    }
+
+    private static void HiddenResume()
+    {
+        var session = new QuestInteraction(null!, null!, null!);
+        session.ResumeAfterHidden(4000);
+        Check(!session.Active && session.LastSubmit == 0 && !session.VisibleDialogue, "待命时恢复不会创建交互");
+        session.BindAcceptance(new(0x10009, "测试任务", 1), new(1, 2, "人物", 42, default,
+            GoalKind.Talk, 100, ""), false, 4200);
+        Check(!session.VisibleDialogue, "仅有绑定但无事件占用不能接管隐藏界面");
+        const BindingFlags fields = BindingFlags.NonPublic | BindingFlags.Instance;
+        object? Read(string name) => typeof(QuestInteraction).GetField(name, fields)!.GetValue(session);
+        void Write(string name, object value) => typeof(QuestInteraction).GetField(name, fields)!.SetValue(session, value);
+        var script = new QuestDialogue();
+        script.Answered(new QuestAnswers.Reply(1, 4), -1, "");
+        Write("dialogue", script);
+        Write("last", ("SelectString", 123));
+        Write("candidate", ("Talk", 456));
+        Write("closed", 4300L);
+        Write("unverified", 4300L);
+        Write("questionRow", 5);
+        Write("changedQuestioner", true);
+        session.SuspendDialogue();
+        Check(session.ResumeDialogue(60500) && !session.ResumeDialogue(62000),
+            "对白比游戏界面先出现时只恢复一次，不逐帧延长时限");
+        Check(session.Accepting && session.AwaitingReply && Read("last") is ValueTuple<string, int> last &&
+            last == ("SelectString", 123), "恢复保留已提交指纹及答复关联");
+        Check(session.LastProgress == 60500 && Read("started") is 60500L && Read("changed") is 60500L &&
+            Read("closed") is 0L && Read("unverified") is 0L && Read("candidate") == null,
+            "恢复后重新计算窗口稳定、关闭和无反馈时间");
+        Check(Read("questionRow") is -1 && Read("changedQuestioner") is false,
+            "恢复不延长过期的选项授权");
     }
 
     private static void AnswerWindows()

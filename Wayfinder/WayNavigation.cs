@@ -156,6 +156,8 @@ internal sealed partial class WayNavigation : IDisposable
         Interlocked.Exchange(ref dirty, 1);
     }
 
+    internal static unsafe bool InputAvailable => UIInputData.Instance() != null;
+
     internal static bool ManualMovement(bool loading = false) => Movement(loading) != 0;
 
     // Only direction keys already down at Start may be released during

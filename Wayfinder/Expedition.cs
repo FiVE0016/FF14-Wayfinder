@@ -2,16 +2,41 @@ using System.Numerics;
 
 namespace Wayfinder;
 
-internal enum Journey { Idle, Planning, Travelling, Verifying, Paused, Complete, SceneLoad, AwaitProgress }
+internal enum Journey { Idle, Planning, Travelling, Verifying, Paused, Complete, SceneLoad, AwaitProgress, WaitingForUi }
 internal enum Intent { Wait, Travel, Use, Watch }
 internal enum RouteMode { Continuous, OneStep, Lead }
 internal readonly record struct Decision(Intent Intent, Objective? Goal, string Reason);
+
+// Wait for a stable UI before releasing a queued start or resuming a route.
+// Visibility alone never authorizes an interaction or changes journal progress.
+internal enum UiStep { Normal, Hold, Resume, Cancel }
+internal sealed class ScreenWait
+{
+    private long until, restored;
+    internal bool Active => until != 0;
+    internal void Reset() => until = restored = 0;
+    internal UiStep Check(long now, bool blocked, bool enabled, ulong owner, ulong current)
+    {
+        if (!blocked && !Active) return UiStep.Normal;
+        if (!enabled || owner == 0 || current != owner || Active && now >= until) return UiStep.Cancel;
+        if (blocked)
+        {
+            if (!Active) until = now + 180000;
+            restored = 0;
+            return UiStep.Hold;
+        }
+        if (restored == 0) restored = now;
+        if (now - restored < 550) return UiStep.Hold;
+        Reset();
+        return UiStep.Resume;
+    }
+}
 
 /// <summary>The planner never issues input. Only verified live journal state may advance a step.</summary>
 internal sealed class Expedition
 {
     internal Journey State { get; private set; }
-    internal bool Active => State is Journey.Planning or Journey.Travelling or Journey.Verifying or Journey.SceneLoad or Journey.AwaitProgress;
+    internal bool Active => State is Journey.Planning or Journey.Travelling or Journey.Verifying or Journey.SceneLoad or Journey.AwaitProgress or Journey.WaitingForUi;
     internal string Status { get; private set; } = "选择一项已接任务，查看当前步骤。";
     internal uint QuestId { get; private set; }
     internal int Steps { get; private set; }
@@ -64,7 +89,7 @@ internal sealed class Expedition
     private ushort observedZone;
     private ulong sceneOwner;
 
-    internal void Start(QuestEntry quest, ulong stamp, ushort territory, RouteMode mode, long now)
+    internal void Start(QuestEntry quest, ulong stamp, ushort territory, RouteMode mode, long now, bool waitForUi = false)
     {
         if (Active) return;
         QuestId = quest.Id;
@@ -78,6 +103,11 @@ internal sealed class Expedition
         }
         used.Clear();
         Plan(quest.Sequence, stamp, now);
+        if (waitForUi)
+        {
+            State = Journey.WaitingForUi;
+            Status = "等待过场或游戏界面恢复，随后重新核对所选任务。";
+        }
     }
 
     private void Plan(byte seq, ulong stamp, long now)
@@ -218,11 +248,11 @@ internal sealed class Expedition
 
     // A cutscene can transport the character without an active navigation route.
     // Wait without sending input. A new territory never counts as quest progress.
-    internal bool BeginSceneLoad(bool owned, ulong character, long now)
+    internal bool BeginSceneLoad(bool owned, ulong character, long now, bool waitForScreen = false)
     {
         if (!owned || character == 0 || Mode == RouteMode.Lead || Locked == null ||
             !(State == Journey.Verifying || Locked.Kind == GoalKind.Visit && State == Journey.Travelling)) return false;
-        sceneDeadline = now + 45_000;
+        sceneDeadline = now + (waitForScreen ? 180_000 : 45_000);
         sceneOwner = character;
         pendingSince = 0;
         State = Journey.SceneLoad;
@@ -302,6 +332,14 @@ internal sealed class Expedition
         return true;
     }
 
+    internal void ResumeUi(long now)
+    {
+        // Pause time is not proof of interaction. Recheck position and progress.
+        pendingSince = missingSince = 0;
+        atGoal = State == Journey.Verifying ? now : 0;
+        next = now + 200;
+    }
+
     internal void DialogProgress(long now)
     {
         // A verified advance keeps a long conversation alive, but cannot extend
@@ -317,7 +355,7 @@ internal sealed class Expedition
     internal Decision Tick(QuestEntry? quest, ulong stamp, bool completed, ushort territory,
         Vector3 player, Objective[] goals, long now, bool requireLanding = false, bool awaitingReply = false)
     {
-        if (!Active || State == Journey.SceneLoad) return new(Intent.Wait, null, Status);
+        if (!Active || State is Journey.SceneLoad or Journey.WaitingForUi) return new(Intent.Wait, null, Status);
         if (territory != zone || !Valid(player)) return Stop("已切换地图或角色位置不可用，需重新启动。");
         if (quest == null || stamp == 0)
         {

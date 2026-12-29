@@ -53,6 +53,10 @@ internal static unsafe class Program
                 Read(legacy, "Fare") is 1 && Read(legacy, "Teleport") is false && Read(legacy, "Flight") is false,
                 "旧版不自动开启跳过，原费用和飞行偏好不变");
             Check(Read(legacy, "AutoPayFares") is true, "旧版保留自动付费默认，费用策略不变");
+            Check(Read(legacy, "AutoHandleScenes") is true && Read(legacy, "KeepRunningWhenHidden") is true,
+                "旧版缺少新配置时默认处理剧情，关闭窗口继续执行");
+            Write(legacy, "AutoHandleScenes", false);
+            Write(legacy, "KeepRunningWhenHidden", false);
             Write(legacy, "SkipOnAccept", true);
             Write(legacy, "AutoPayFares", false);
             Write(legacy, "SelectOptions", !advance);
@@ -62,6 +66,8 @@ internal static unsafe class Program
             Upgrade(legacy);
             var updated = Copy(legacy);
             Upgrade(updated);
+            Check(Read(updated, "AutoHandleScenes") is false && Read(updated, "KeepRunningWhenHidden") is false,
+                "关闭自动处理或关窗继续后升级仍保留");
             Check(Read(updated, "SkipOnAccept") is true, "接取时跳过独立保存");
             Check(Read(updated, "SelectOptions").Equals(!advance) && Read(updated, "Advance").Equals(advance) &&
                 Read(updated, "SkipDialogue").Equals(!advance) && Read(updated, "SkipCutscenes").Equals(advance) &&
@@ -226,7 +232,8 @@ internal static unsafe class Program
                     Check(Get("page").ToString() == name && lastText.Contains(marker),
                         $"页签切换后实际画出指定内容 {name} {width}");
                     if (name == "Settings")
-                        Check(lastText.Contains("智能接取任务时跳过一切") && lastText.Contains("回复偏好") &&
+                        Check(lastText.Contains("过场或界面隐藏时自动处理") && lastText.Contains("关闭窗口后继续执行") &&
+                            lastText.Contains("智能接取任务时跳过一切") && lastText.Contains("回复偏好") &&
                             lastText.Contains("自动进行对话") && lastText.Contains("自动跳过所有动画 CG") &&
                             lastText.Contains("自动选择选项") && lastText.Contains("传送与换区") &&
                             lastText.Contains("坐骑与飞行"), $"设置页两组控件均可见 {width}");
@@ -256,6 +263,13 @@ internal static unsafe class Program
                 io.AddMousePosEvent(2400,900); Render(width); Render(width);
                 Check(gate.GetValue(null) is false, $"窗外正常交还鼠标 {width}");
             }
+            foreach (var alias in new[] { "hide", "隐藏" })
+            {
+                command("/wf", alias);
+                Check(Get("open") is false, "命令隐藏 " + alias);
+                command("/wf", "");
+                Check(Get("open") is true, "命令重新打开 " + alias);
+            }
             foreach (var alias in new[] { "settings", "config", "设置" })
             {
                 command("/wf", alias);
@@ -264,6 +278,26 @@ internal static unsafe class Program
                     Get("open") is true, "命令直达独立设置，不改变任务搜索 " + alias);
                 command("/wf", "");
                 Check(Get("page").ToString() == "Quests", "普通命令返回任务视图");
+            }
+            var activeQuest = Activator.CreateInstance(T("QuestEntry"), all, null, [42u, "测试", (byte)1], null)!;
+            T("Expedition").GetMethod("Start", all)!.Invoke(expedition,
+                [activeQuest, 1UL, (ushort)132, modes.GetValue(0), 1000L, true]);
+            Check(Labels(840).Contains("隐藏窗口") && Labels(350).Contains("/wf stop"), "执行时提供独立隐藏与停止");
+            foreach (var titleBar in new[] { false, true })
+            {
+                command("/wf", "");
+                Render(840);
+                var frame = Render(840);
+                var where = titleBar ? frame.Pos + new Vector2(frame.Size.X - 10, 9)
+                    : frame.Pos + frame.Size - new Vector2(42, 27);
+                io.AddMousePosEvent(where.X, where.Y); Render(840); Render(840);
+                io.AddMouseButtonEvent(0,true); Render(840);
+                io.AddMouseButtonEvent(0,false); Render(840);
+                Check(Get("open") is false && T("Expedition").GetProperty("Active",all)!.GetValue(expedition) is true,
+                    titleBar ? "标题栏关闭不停止" : "隐藏按钮不停止");
+                command("/wf", "");
+                Check(Get("open") is true && T("Expedition").GetProperty("Active",all)!.GetValue(expedition) is true,
+                    "再次打开行程仍在");
             }
             Console.WriteLine($"PASS WayfinderWindow · {checks} 项，ImGui {ImGui.GetVersion()}");
         }

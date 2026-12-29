@@ -125,6 +125,7 @@ internal sealed unsafe class QuestCutscene(IGameGui gui, ICondition flags, IPlug
     internal Func<string, bool>? DailyEnabled { get; set; }
     internal Func<uint, long, bool>? OwnsInteraction { get; init; }
     internal bool TrustedDialog { get; private set; }
+    internal bool Active => task != 0;
     private uint task;
     internal bool OwnsTransfer(uint quest) => task != 0 && task == quest &&
         reported is { Source: MovieSource.Native or MovieSource.Interaction };
@@ -162,6 +163,12 @@ internal sealed unsafe class QuestCutscene(IGameGui gui, ICondition flags, IPlug
         return CutsceneResult.Dialog;
     }
 
+    internal static bool CurrentQuest(uint id)
+    {
+        var fw = EventFramework.Instance();
+        return fw != null && CutsceneGate.Owns(id, fw->EventState1.EventId.Id, fw->EventState2.EventId.Id);
+    }
+
     private static uint MovieId()
     {
         var scheduler = ScheduleManagement.StaticAddressPointers.ppInstance != null ? ScheduleManagement.Instance() : null;
@@ -194,7 +201,7 @@ internal sealed unsafe class QuestCutscene(IGameGui gui, ICondition flags, IPlug
             ? index : -1;
     }
 
-    internal CutsceneResult Poll(uint quest, long now, bool diagnosticLog, bool skipEnabled = true)
+    internal CutsceneResult Poll(uint quest, long now, bool diagnosticLog, bool skipEnabled = true, bool nativeOnly = false)
     {
         diagnostics = diagnosticLog;
         if (!flags[ConditionFlag.WatchingCutscene] && !flags[ConditionFlag.WatchingCutscene78] &&
@@ -226,13 +233,16 @@ internal sealed unsafe class QuestCutscene(IGameGui gui, ICondition flags, IPlug
         var input = ui == null ? null : ui->GetUIInputModule();
         var entry = input == null ? null : input->CutsceneSkipCallback;
         var canRequest = agent != null && AgentCutscene.MemberFunctionPointers.OpenSkipDialog != null && entry != null;
-        if (diagnostics && reported != (source, canRequest))
+        var changed = reported != (source, canRequest);
+        reported = (source, canRequest);
+        if (diagnostics && changed)
         {
-            reported = (source, canRequest);
             log.Information("[WAYFINDER] 任务 {Quest} 过场归属 {Source}，事件 {First}/{Second}，场景 {Scene}，片段 {Movie}，原生跳过入口 {Entry}，自动跳过 {Enabled}。",
                 quest, source, first, second, fw == null ? -1 : fw->Scene, MovieId(), canRequest, skipEnabled);
         }
         if (source == MovieSource.Conflict) return Block("检测到其他任务事件，未操作当前过场。");
+        if (nativeOnly && source != MovieSource.Native)
+            return Report("等待游戏核实所选任务的过场，未接管其他事件。");
         if (Find("SelectYesno") != null || Find("SelectOk") != null || Find("SelectYesNo") != null)
             return Block("过场中出现其他确认窗口，已交还操作。");
         var modal = Find("Request") != null ? "Request" : Find("RequestItem") != null ? "RequestItem" :

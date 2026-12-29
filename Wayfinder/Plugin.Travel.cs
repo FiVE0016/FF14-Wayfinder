@@ -127,6 +127,8 @@ public sealed partial class Plugin
         { Stop("登录状态变化，行程结束。"); return; }
         var between = flags[ConditionFlag.BetweenAreas] || flags[ConditionFlag.BetweenAreas51] ||
             client.TerritoryType == 0 || client.TerritoryType > ushort.MaxValue;
+        if (!between && dialog.CapturedClick && !WayNavigation.ManualMovement() &&
+            !flags[ConditionFlag.InCombat] && !flags[ConditionFlag.Unconscious] && !client.IsPvP) return;
         if (trip.Mode == Transport.Realm && trip.CrossZone && !between && QuestInteraction.ManualInput()) lastDockInput = now;
         if (trip.Mode == Transport.Realm && trip.CrossZone && !trip.FerryUsed && !dockWatch.Vetoed && AllowFerry)
         {
@@ -166,6 +168,14 @@ public sealed partial class Plugin
         if (state == TravelState.Waiting || actor == null)
         {
             if (between || actor == null) Note(trip.Detail);
+            return;
+        }
+        // Preserve the existing transfer and its deadline. Never reissue it
+        // or touch a payment window while a scene is covering the journey.
+        if (options.AutoHandleScenes && !trip.FerryActive && !crystals.ConfirmPending &&
+            (InMovie || gui.GameUiHidden))
+        {
+            Note("正在换区，等待过场或游戏界面恢复后核对原行程。");
             return;
         }
         if (Unsafe(false, true) is { } blocked) { Stop(blocked); return; }
