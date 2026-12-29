@@ -91,6 +91,20 @@ for (var mask = 0; mask < 16; mask++)
     Check(Reserve(before) == 12345 && !ReferenceEquals(merged, before), "不能改变原配置");
 }
 Check(probe.Count == 48, "应恰好收到 48 次无副作用的路由参数");
+foreach (var fare in Enum.GetValues<FareMode>())
+foreach (var pay in new[] { true, false })
+foreach (var teleport in new[] { true, false })
+{
+    var soloTickets = pay && teleport && fare != FareMode.FreeOnly;
+    var request = TravelGraph.Options(fare, true, true, false, teleport, autoPayFares: pay, party: true);
+    object[] fields = [132u, new Vector3(24, 55, 62), 1.2f, true, request];
+    Check(invoke.Invoke(gate, [fields]) is Task { IsCompletedSuccessfully: true }, "组队路线 IPC");
+    var merged = apply.Invoke(before, [probe.Received])!;
+    Check(!Flag(merged, "UseAetherytes") && Flag(merged, "UseAethernet") &&
+        Flag(merged, "UseMount") && Flag(merged, "UseFlight") && !Flag(merged, "StayInZone") &&
+        Flag(merged, "UseWarps") == soloTickets && Flag(merged, "UseChocoboPorter") == soloTickets,
+        "组队禁大水晶，保留城内水晶、个人交通、步行换区和飞行");
+}
 foreach (var strategy in Enum.GetValues<FareMode>())
 foreach (var teleport in new[] { false, true })
 {

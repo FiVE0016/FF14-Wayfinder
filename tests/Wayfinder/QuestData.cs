@@ -35,6 +35,40 @@ internal static partial class Program
             { Accepted: true, Completed: true, CanOffer: false }, "重复任务仅占一条，已完成和再次接受可以并存");
         Check(Item(70709, p, [70480]) is { CanOffer: false } && Item(70709, p, [70480, 70690]) is { CanOffer: true },
             "全部前置必须同时满足");
+        CatalogQuest? Next(uint id, uint[] options, HashSet<uint>? done = null,
+            Dictionary<uint, byte>? taken = null, HashSet<uint>? skip = null, QuestCatalog.Profile? state = null)
+        {
+            done ??= [id];
+            var snapshot = done.Concat(options).Distinct().Select(key => Item(key, state ?? p, done, taken))
+                .OfType<CatalogQuest>().ToArray();
+            var log = taken?.Select(k => new QuestEntry(k.Key, entries[k.Key].Item.Name, k.Value)).ToArray() ?? [];
+            return QuestCatalog.FindSuccessor(entries, snapshot, id, log, default, p.Area, skip);
+        }
+        Check(Next(70500, [70501, 70825]) is { Id: 70501, Territory: 1224, Issuer: 1049792 } &&
+            Next(70501, [70825]) is { Id: 70825, Territory: 1186, Issuer: 1050471, IssuerName.Length: > 0 },
+            "阿卡狄亚按国服前置关系跨区接续，不猜测相邻编号或原交付人");
+        Check(Next(70500, [70501], [70500, 70501]) == null && Next(70500, [70501], []) == null &&
+            Next(70500, [70501], skip: [70501]) == null && Next(70500, [70501], taken: new() { [70500] = 255 }) == null,
+            "完成回执、任务日志和本轮暂放记录共同约束续接");
+        Check(Next(70500, [70501], taken: new() { [70501] = 1 }) is { Id: 70501, Accepted: true } &&
+            Next(70500, [70501], state: p with { Job = 8 }) == null &&
+            Next(70500, [70501], state: p with { Level = 90 }) == null,
+            "已接续篇继续执行，职业等级未满足时不跨职业接取");
+        Check(Next(70473, [70701, 70474])?.Id == 70474 && Next(70473, [70701]) == null &&
+            Next(70495, [70496, 70780])?.Id == 70780 && Next(70495, [70496]) == null,
+            "主线交付只续主线，不把同时开放的本地支线或编年史当续篇");
+        Check(Next(70690, [70709]) == null && Next(70690, [70709], [70480, 70690])?.Id == 70709 &&
+            Next(70480, [70709], [70480, 70690]) == null,
+            "支线跨地图合流需满足全部前置，单纯主线阶段放行不当作续篇");
+        Check(Next(69255, [69256, 69257]) == null &&
+            Next(69255, [69256, 69257], taken: new() { [69257] = 1 }) is { Id: 69257, Accepted: true },
+            "互斥分支只续已选定的路线");
+        uint[] parallel = [70407, 70408, 70409, 70410, 70411, 70412, 70413, 70414];
+        Check(Next(70406, parallel, [70400, 70406])?.Id == 70407 &&
+            Next(70406, parallel, [70400, 70406, 70407, 70408])?.Id == 70409 &&
+            Next(70406, parallel, [70400, 70406], skip: [70407]) == null &&
+            Next(70406, parallel, [70400, 70406, 70413])?.Id == 70414,
+            "并行主线沿合流条件找另一支最早可做的一步，暂放不重试，合流后继续");
         Check(QuestCatalog.Prerequisites(quests.GetRow(65564), [65659], []) &&
             !QuestCatalog.Prerequisites(quests.GetRow(65564), [], []), "任一前置按分支判断");
         Check(QuestCatalog.Prerequisites(quests.GetRow(67916), [], new() { [67915] = 2 }) &&

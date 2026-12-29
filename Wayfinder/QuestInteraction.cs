@@ -117,21 +117,23 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
     internal sealed class InputGate
     {
         private uint? frame, capture;
-        private MouseButtonFlags capturedButtons;
+        private MouseButtonFlags capturedButtons, pageButtons;
+        internal bool PageKey { get; private set; }
         internal bool CapturedClick { get; private set; }
         internal InputState State { get; private set; }
         internal bool Sampled(uint number) => frame == number;
         internal InputState Unavailable()
         {
             frame = capture = null;
-            capturedButtons = 0;
-            CapturedClick = false;
+            capturedButtons = pageButtons = 0;
+            CapturedClick = PageKey = false;
             return State = InputState.Wait;
         }
         internal void Capture(uint number, bool claimed) => capture = claimed ? number : null;
 
         internal InputState Read(uint number, bool command, bool available, MouseButtonFlags down,
-            MouseButtonFlags pressed, MouseButtonFlags released, string? hit)
+            MouseButtonFlags pressed, MouseButtonFlags released, string? hit, bool talking = false,
+            bool justClosed = false, bool jump = false, bool escape = false)
         {
             if (Sampled(number)) return State;
             if (frame is not { } previous || unchecked(number - previous) != 1) capturedButtons = 0;
@@ -143,14 +145,22 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
             // Preserve the origin of a press when its ImGui window disappears
             // underneath the mouse. A fresh press must establish its own origin.
             capturedButtons &= down & ~pressed;
-            if (command) return State = InputState.Takeover;
-            if (!available) return State = InputState.Wait;
+            // A page can disappear during the down event, revealing a choice
+            // or a reward underneath. Keep the press with its original window
+            // through release, even when the offer watcher samples less often.
+            pageButtons &= down & ~pressed;
+            if (hit == "Talk" || justClosed || talking && hit == null)
+                pageButtons |= down & ~capturedButtons;
+            PageKey = available && (command || jump) && (talking || justClosed || hit == "Talk" || PageKey);
+            if (escape || command && !PageKey) return State = InputState.Takeover;
+            if (!available || PageKey) return State = InputState.Wait;
             if (down == 0)
                 return State = (released & Clicks) != 0 ? InputState.Wait : InputState.Clear;
             // Framework updates and rendering may be a frame apart.
             if (capture is { } at && unchecked(number - at) <= 1) capturedButtons |= down;
             CapturedClick = (down & ~capturedButtons) == 0;
-            return State = !CapturedClick && DialogueWindow(hit) ? InputState.Takeover : InputState.Wait;
+            return State = (down & ~(capturedButtons | pageButtons)) != 0 && DialogueWindow(hit)
+                ? InputState.Takeover : InputState.Wait;
         }
     }
 
@@ -163,6 +173,18 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
 
     internal bool CapturedClick => ReadInput() == InputState.Wait && inputGate.CapturedClick;
 
+    private long talkClosedAt;
+    internal void TalkClosed(long now) => talkClosedAt = now;
+    internal static bool ClosingPage(long closed, long now) => closed > 0 && now - closed is >= 0 and <= 150;
+
+    internal uint Movement(bool loading = false)
+    {
+        var paging = ReadInput() == InputState.Wait && inputGate.PageKey;
+        return WayNavigation.Movement(loading, paging);
+    }
+
+    internal bool ManualMovement(bool loading = false) => Movement(loading) != 0;
+
     internal InputState ReadInput()
     {
         var game = ClientFramework.Instance();
@@ -174,8 +196,9 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         var command = input->IsInputIdDownIgnoreGamepadModifier(InputId.PAD_OK) ||
             input->IsInputIdDownIgnoreGamepadModifier(InputId.OK) ||
             input->IsInputIdDownIgnoreGamepadModifier(InputId.PAD_CANCEL) ||
-            input->IsInputIdDownIgnoreGamepadModifier(InputId.CANCEL) ||
-            input->IsInputIdDownIgnoreGamepadModifier(InputId.ESC);
+            input->IsInputIdDownIgnoreGamepadModifier(InputId.CANCEL);
+        var escape = input->IsInputIdDownIgnoreGamepadModifier(InputId.ESC);
+        var jump = input->IsInputIdDownIgnoreGamepadModifier(InputId.JUMP);
         var cursor = input->CursorInputs;
         var filtered = input->UIFilteredCursorInputs;
         var raw = game->CursorInputs;
@@ -197,7 +220,9 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
                 }
             }
         }
-        return inputGate.Read(frame, command, true, held, pressed, released, hit);
+        var talking = (command || jump || ((held | pressed) & Clicks) != 0) && Find("Talk") != null;
+        return inputGate.Read(frame, command, true, held, pressed, released, hit, talking,
+            ClosingPage(talkClosedAt, Environment.TickCount64), jump, escape);
     }
 
     // Ferry transfers retain their existing, broader manual-payment guard.
@@ -358,7 +383,8 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
             return step.Sent(OfferAction.Selected, key, now);
         }
         var box = Find("Talk");
-        if (!ReadyDialogue(box) || !advance && !rapid || step.Issuer.Name.Length == 0) return OfferAction.Waiting;
+        if (!ReadyDialogue(box) || !AutoPage(false, rapid, advance) || step.Issuer.Name.Length == 0)
+            return OfferAction.Waiting;
         var talk = (AddonTalk*)box;
         var speaker = NodeText(talk->AtkTextNode220);
         var body = NodeText(talk->AtkTextNode228);
@@ -836,8 +862,11 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
     internal static bool Stalled(bool accepting, int pages, long elapsed, long inactive) =>
         accepting ? pages >= 360 || elapsed > 180000 : inactive > 180000;
 
-    internal static bool Enabled(bool talk, bool menu, bool skip, bool advance, bool choose, bool handIn) =>
-        menu ? choose : talk ? skip || advance : handIn;
+    internal static bool AutoPage(bool cinematic, bool skip, bool advance) =>
+        !cinematic && (skip || advance);
+
+    internal static bool Enabled(bool talk, bool menu, bool skip, bool advance, bool choose, bool handIn,
+        bool cinematic = false) => menu ? choose : talk ? AutoPage(cinematic, skip, advance) : handIn;
 
     internal static (bool Advance, bool Rapid, bool SkipMovie, bool Reading) Playback(bool accepting,
         bool autoOffer, bool skipOffer, bool advance, bool rapid, bool skipMovie)
@@ -946,20 +975,24 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         if (!cinematic && gui.GameUiHidden && (results != null || sceneList != null || !ReadyDialogue(unit)))
             return End("界面隐藏时仅处理可见的任务对白和剧情选项。", true);
         if (Accepting && results != null) return End("接取后不处理任务交付。", true);
-        if (!Enabled(results == null, menu, skip, advance, choose, handIn))
+        if (!Enabled(results == null, menu, skip, advance, choose, handIn, cinematic))
         {
             // A manually advanced page may be followed by an enabled category.
             // Re-read the settings and verify the new page from scratch.
-            if (Accepting)
+            if (Accepting || !menu && results == null)
             {
                 candidate = null;
                 if (!plainQuestion) questionRow = -1;
                 observedTalk = null;
                 dialogue?.Break();
+                if (!menu)
+                {
+                    Status = cinematic ? "等待过场对白自然播放。" : "等待手动翻页，随后继续任务。";
+                    observedAt = now;
+                }
                 return DialogState.Waiting;
             }
-            return End(menu ? "自动选择选项已关闭，请手动选择。" :
-                results != null ? "请手动确认交付。" : "请手动进行对话。", true);
+            return End(menu ? "自动选择选项已关闭，请手动选择。" : "请手动确认交付。", true);
         }
         var changedExternally = false;
         if (menu || results != null)
@@ -1042,7 +1075,9 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
                 if (Diagnostics?.Invoke() != false)
                     log.Information("[WAYFINDER] 任务 {Quest} 让行时对白已切换，新页已核实，未重复提交旧页。", quest.Id);
             }
-            if (yielding && !menu && results == null)
+            // The player may advance before our timer expires, with or
+            // without a second dialogue plugin. Remember the verified line.
+            if (!menu && results == null)
             {
                 LoadText(quest);
                 var box = (AddonTalk*)talk;
@@ -1065,10 +1100,6 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
 
         if (results != null && PrepareReward((AddonJournalResult*)results, quest, goal, now) is { } reward)
             return reward;
-        last = current;
-        observedTalk = null;
-        submitted = now;
-        pages++;
         if (menu)
         {
             var anchor = questionRow;
@@ -1093,7 +1124,13 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
             var box = (AddonTalk*)talk;
             var first = NodeText(box->AtkTextNode220);
             var second = NodeText(box->AtkTextNode228);
-            if (!Advance(talk, fingerprint)) return End("对话变化或暂不可推进，已交还操作。", true);
+            if (!Advance(talk, fingerprint))
+            {
+                // A page that changed just before dispatch is not our click.
+                candidate = null;
+                Status = "对白已变化，等待下一页或任务进度。";
+                return DialogState.Waiting;
+            }
             if (Accepting) storyAt = now;
             LoadText(quest);
             dialogue?.Observed(first, second);
@@ -1107,6 +1144,10 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
             movie?.ObserveTalk(now);
             Status = skip ? "正在快速跳过当前任务对白。" : "已请求推进一页对话。";
         }
+        last = current;
+        observedTalk = null;
+        submitted = now;
+        pages++;
         if (Diagnostics?.Invoke() != false) log.Information("[WAYFINDER] 任务 {Quest} 界面 {Window} 第 {Page} 次提交，归属 {Proof}，等待反馈。", quest.Id, title, pages, proof);
         return DialogState.Progress;
     }
@@ -1303,13 +1344,13 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         }
 
         var talk = Find("Talk");
-        if (!advance || !ReadyDialogue(talk)) { Free.Pause(); return; }
+        if (!AutoPage(movie, false, advance) || !ReadyDialogue(talk)) { Free.Pause(); return; }
         var box = (AddonTalk*)talk;
         var page = PageHash(box);
         if (page == 0) { Free.Pause(); return; }
         var length = Math.Max(NodeText(box->AtkTextNode220).Length, NodeText(box->AtkTextNode228).Length);
         if (!Free.Ready("Talk", page, now, ReadingTime(length), DailyEnabled, null)) return;
-        if (!Advance(talk, page)) { Free.Stop(); return; }
+        if (!Advance(talk, page)) { Free.Pause(); return; }
         if (Diagnostics?.Invoke() == true) log.Information("[WAYFINDER] 日常对话已翻页。");
     }
 
@@ -1371,6 +1412,8 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
 
     private bool Advance(AtkUnitBase* box, int expected)
     {
+        if (Conditions is { } c && (c[ConditionFlag.WatchingCutscene] || c[ConditionFlag.WatchingCutscene78] ||
+            c[ConditionFlag.OccupiedInCutSceneEvent])) return false;
         var stage = AtkStage.Instance();
         if (stage == null || !SameTalk(box, expected)) return false;
         AtkEvent click = new()

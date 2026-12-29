@@ -3,6 +3,7 @@ using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.Game.UI;
+using FFXIVClientStructs.FFXIV.Client.UI.Info;
 using Lumina.Excel;
 using Lumina.Excel.Sheets;
 using MapMarker = Lumina.Excel.Sheets.MapMarker;
@@ -16,8 +17,26 @@ internal sealed record AetheryteQuote(uint Id, byte SubIndex, ushort Territory, 
     uint Cost, string Name, ushort Origin, uint Owner);
 
 internal sealed unsafe class AetheryteTravel(IDataManager data, IObjectTable objects,
-    IClientState client, ICondition flags, IGameGui gui)
+    IClientState client, ICondition flags, IGameGui gui, IPartyList party)
 {
+    // The ordinary party list excludes cross-world groups. Do not depend
+    // on loaded character objects, distance or who currently leads the party.
+    internal static bool Grouped(int members, bool alliance, int crossWorld) =>
+        alliance || members is < 0 or > 1 || crossWorld is < 0 or > 1;
+
+    internal bool InParty
+    {
+        get
+        {
+            if (party.GroupManagerAddress == 0) return true;
+            var crossWorld = InfoProxyCrossRealm.MemberFunctionPointers.IsCrossRealmParty != null &&
+                InfoProxyCrossRealm.IsCrossRealmParty();
+            var count = !crossWorld ? 0 : InfoProxyCrossRealm.MemberFunctionPointers.GetPartyMemberCount == null
+                ? -1 : InfoProxyCrossRealm.GetPartyMemberCount();
+            return Grouped(party.Length, party.IsAlliance, count);
+        }
+    }
+
     private Dictionary<uint, Site>? sites;
     internal sealed record Site(uint Id, ushort Territory, Vector3 Position, string Name);
 
@@ -210,6 +229,8 @@ internal sealed unsafe class AetheryteTravel(IDataManager data, IObjectTable obj
         if (!Verify(quote, Read(), maxCost)) return false;
         var travel = Telepo.Instance();
         if (travel == null || travel->ActiveTeleportRequest) return false;
+        reason = "组队时不使用可能向队友发送邀请的大水晶传送。";
+        if (InParty) return false;
         reason = "游戏未接受传送请求，未自动重试。";
         if (!travel->Teleport(quote.Id, quote.SubIndex)) return false;
         reason = $"已请求传送至{quote.Name}，报价 {quote.Cost} 金币，等待确认。";

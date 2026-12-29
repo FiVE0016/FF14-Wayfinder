@@ -76,12 +76,20 @@ public sealed partial class Plugin
 
     private void WatchAcceptance()
     {
+        // A manual click can dismiss Talk before the framework reads input.
+        lifecycle.RegisterListener(AddonEvent.PreHide, "Talk", OnTalkClosed);
+        lifecycle.RegisterListener(AddonEvent.PreFinalize, "Talk", OnTalkClosed);
         // Other plugins can close the offer before the next framework tick.
         lifecycle.RegisterListener(AddonEvent.PostSetup, "JournalAccept", OnAcceptWindow);
         lifecycle.RegisterListener(AddonEvent.PostShow, "JournalAccept", OnAcceptWindow);
         lifecycle.RegisterListener(AddonEvent.PostRequestedUpdate, "JournalAccept", OnAcceptWindow);
         lifecycle.RegisterListener(AddonEvent.PreHide, "JournalAccept", OnAcceptWindow);
         lifecycle.RegisterListener(AddonEvent.PreFinalize, "JournalAccept", OnAcceptWindow);
+    }
+
+    private void OnTalkClosed(AddonEvent evt, AddonArgs args)
+    {
+        if (!disposed) dialog.TalkClosed(Environment.TickCount64);
     }
 
     private void OnAcceptWindow(AddonEvent evt, AddonArgs args)
@@ -119,7 +127,7 @@ public sealed partial class Plugin
     private void ObserveIntroduction(ushort area, System.Numerics.Vector3 position, long now)
     {
         if (!acceptance.Watching || acceptance.Active || !offerWindow) return;
-        if (now - offerSeen > 10000 || WayNavigation.ManualMovement())
+        if (now - offerSeen > 10000 || dialog.ManualMovement())
         { ForgetOffer(); return; }
         if (!dialog.InEvent)
         {
@@ -173,7 +181,7 @@ public sealed partial class Plugin
     private bool StartAccepted(long now, ushort area)
     {
         if (acceptance.PendingStart == 0 || !WayNavigation.InputAvailable) return false;
-        if (WayNavigation.ManualMovement())
+        if (dialog.ManualMovement())
         {
             acceptance.CancelStart();
             EndAcceptance("玩家移动或停止。");
@@ -286,7 +294,7 @@ public sealed partial class Plugin
         if (!acceptance.Active) ObserveIntroduction(area, player.Position, now);
         if (!acceptance.Active) return;
         if (!WayNavigation.InputAvailable) return;
-        if (!dialog.Accepting || WayNavigation.ManualMovement()) { EndAcceptance("玩家移动或停止。"); return; }
+        if (!dialog.Accepting || dialog.ManualMovement()) { EndAcceptance("玩家移动或停止。"); return; }
         if (InMovie || gui.GameUiHidden)
         {
             if (!options.AutoHandleScenes) { EndAcceptance(); return; }

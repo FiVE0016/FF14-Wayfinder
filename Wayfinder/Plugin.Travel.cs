@@ -10,6 +10,32 @@ public sealed partial class Plugin
     private bool swimmingRoute, wasDiving;
     private long waterWait;
     private int cityAttempt = -1;
+    private bool PartyTravel => crystals.InParty;
+
+    // A route planned while solo might cast only after several legs. Revoke
+    // that lease as soon as the party changes. Already dispatched requests
+    // belong to the game, and a route with no teleport permission can stay.
+    private void CheckPartyTravel(long now)
+    {
+        if (!nav.MayTeleport && passage is not CrystalTrip { Submitted: false, ReplanForParty: false } &&
+            mapDirect is not { Submitted: false }) return;
+        if (!client.IsLoggedIn || !PartyTravel) return;
+        if (nav.MayTeleport) nav.StopForInteraction(now);
+        if (mapRoute || mapDirect != null)
+        {
+            mapRoute = triedTransport = false;
+            mapDirect = null;
+            ride.Reset();
+            mapStatus = "已组队，重新规划前往任务发放人的个人路线。";
+            Note(mapStatus);
+        }
+        else if (passage != null)
+        {
+            passage.ReplanForParty = true;
+            Note("已组队，取消尚未执行的大水晶传送，改用个人路线。");
+        }
+    }
+
     private static string FareName(FareMode fare) => fare switch
     {
         FareMode.Fastest => "最短耗时",
@@ -73,6 +99,7 @@ public sealed partial class Plugin
     private void SubmitCrystal(CrystalTrip leg, long now)
     {
         if (leg.Submitted) return;
+        if (PartyTravel) { CheckPartyTravel(now); return; }
         var quote = leg.Quote;
         if (!options.Teleport || !options.CrossZones || options.Strategy != leg.Fare ||
             zone != quote.Origin || quote.Territory != leg.Target.Territory || owner != quote.Owner ||
@@ -144,7 +171,9 @@ public sealed partial class Plugin
                 Note("沿用当前坐骑，按本区地面路线前往目标。");
                 return;
             }
-            var groundDirect = WayRoute.DirectOnGround(realm, remote, ground, options.Teleport && options.CrossZones,
+            var grouped = remote && PartyTravel;
+            var allowDirect = options.Teleport && options.CrossZones && !grouped;
+            var groundDirect = WayRoute.DirectOnGround(realm, remote, ground, allowDirect,
                 wet, ride.Flying, continuingRide, ride.Stable);
             if (!realm && (wet || continuingRide && !groundDirect))
             {
@@ -160,7 +189,7 @@ public sealed partial class Plugin
                 return;
             }
             waterWait = 0;
-            if (groundDirect || realm && !continuingRide && remote && options.Teleport && options.Strategy == FareMode.FreeOnly)
+            if (groundDirect || realm && !continuingRide && remote && allowDirect && options.Strategy == FareMode.FreeOnly)
             {
                 // With MTR, paid routes always go through its full route comparison.
                 // A zero-gil direct destination also works in strict free mode.
@@ -184,7 +213,7 @@ public sealed partial class Plugin
                 var fly = mount && options.Flight && (continuingRide && ride.Flying || remote || ride.MayFly);
                 swimmingRoute = layer == WaterLayer.Open;
                 if (!nav.Launch(goal, !remote, options.Strategy, mount, fly, options.Teleport, now,
-                        swim: swimmingRoute, cityNetwork: city))
+                        swim: swimmingRoute, cityNetwork: city, party: grouped))
                 { Stop("移动输入或接口状态发生变化，未提交 MTR 行程。"); return; }
                 passage = new(Transport.Realm, identity.ContentId, zone, goal, now)
                     { PreferredFlight = preferFlight && fly, SeenMount = continuingRide, CityNetwork = city };
@@ -206,12 +235,13 @@ public sealed partial class Plugin
                 }
                 if (wet) Note(layer == WaterLayer.Dome ? "水下目标位于干燥穹顶，按实际地面抵达。" : "正在从水中前往任务区域。");
                 Note($"MTR 已请求 {zone} → {goal.Territory}，目标 {goal.DataId}，{FareName(options.Strategy)}，" +
-                    $"跨区传送 {OnOff(remote && options.Teleport)}，骑乘 {OnOff(mount)}，飞行 {OnOff(fly)}。");
+                    $"大水晶传送 {(grouped ? "组队禁用" : OnOff(nav.MayTeleport))}，骑乘 {OnOff(mount)}，飞行 {OnOff(fly)}。");
                 return;
             }
             if (remote)
             {
-                var reason = options.Teleport ? "没有符合费用策略的直达水晶。" : "当前不允许传送。";
+                var reason = grouped ? "组队时不使用大水晶传送。" :
+                    options.Teleport ? "没有符合费用策略的直达水晶。" : "当前不允许传送。";
                 RouteFailure(now, reason + nav.PluginHint(now, NavigationNeed.Transfer, state), exhausted: true);
                 return;
             }
@@ -236,7 +266,7 @@ public sealed partial class Plugin
         { Stop("登录状态变化，行程结束。"); return; }
         var between = flags[ConditionFlag.BetweenAreas] || flags[ConditionFlag.BetweenAreas51] ||
             client.TerritoryType == 0 || client.TerritoryType > ushort.MaxValue;
-        if (!between && dialog.CapturedClick && !WayNavigation.ManualMovement() &&
+        if (!between && dialog.CapturedClick && !dialog.ManualMovement() &&
             !flags[ConditionFlag.InCombat] && !flags[ConditionFlag.Unconscious] && !client.IsPvP) return;
         if (trip.Mode == Transport.Realm && trip.CrossZone && !between && QuestInteraction.ManualInput()) lastDockInput = now;
         if (trip.Mode == Transport.Realm && trip.CrossZone && !trip.FerryUsed && !dockWatch.Vetoed && AllowFerry)
@@ -248,7 +278,7 @@ public sealed partial class Plugin
         { Stop("渡船授权、窗口或转场状态改变，未继续购票。"); return; }
         if (trip.FerryActive && !between && QuestInteraction.ManualInput())
         { Stop("收到手动输入，已交还渡船操作。已确认的船票仍可能生效。"); return; }
-        if (WayNavigation.ManualMovement(between))
+        if (dialog.ManualMovement(between))
         { Stop("手动移动或取消，结束本次行程。已交给游戏的传送可能仍会完成。"); return; }
         if (!between && flags[ConditionFlag.InCombat] && (trip.Mode == Transport.Ride || trip.PreferredFlight) &&
             !trip.CrossZone && run.Mode != RouteMode.Lead && !flags[ConditionFlag.Unconscious] &&
@@ -325,6 +355,18 @@ public sealed partial class Plugin
         position = actor.Position;
         owner = actor.EntityId;
         var destination = area == trip.Target.Territory;
+        if (trip.ReplanForParty)
+        {
+            if (!ReadyAfterStop(now) || taxi || actor.IsCasting || ride.Transition || crystals.ConfirmPending ||
+                ferry.Occupied || dialog.InEvent) return;
+            if (!run.Reroute(area, now)) { Stop("原任务行程已结束。"); return; }
+            ResetInputs(keepDive: true);
+            initialMount = ride.Stable ? ride.CurrentMount : 0;
+            goals = [];
+            next = 0;
+            Note("已撤销原路线，按当前位置重新核对任务。");
+            return;
+        }
         if (trip is CrystalTrip { Submitted: false } prepared)
         {
             var active = reader.ReadJournal().FirstOrDefault(q => q.Id == chosen);
@@ -338,9 +380,17 @@ public sealed partial class Plugin
             trip.AuditAt = now + 900;
             journal = reader.ReadJournal();
             selected = journal.FirstOrDefault(q => q.Id == chosen);
+            var complete = selected == null && reader.Completed(chosen);
+            if (options.ContinueChain && run.WaitingForCompletion(selected == null && !complete, now))
+            {
+                if (nav.Running) nav.StopForInteraction(now);
+                trip.AuditAt = now;
+                Note("等待游戏确认任务完成。");
+                return;
+            }
             if (selected == null)
             {
-                if (!reader.Completed(chosen)) Stop("行程中任务已离开日志，未继续。");
+                if (!complete) Stop("行程中任务已离开日志，未继续。");
                 else { ResetInputs(); run.Pause("游戏已确认任务完成。", true); Note(run.Status); }
                 return;
             }

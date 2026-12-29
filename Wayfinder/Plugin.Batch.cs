@@ -25,7 +25,7 @@ public sealed partial class Plugin
         return true;
     }
 
-    private bool BatchActive => batch != null;
+    private bool BatchActive => batch != null && following == null;
     private string BatchStatus => batch?.Status ?? "";
 
     private void StartBatch()
@@ -80,8 +80,18 @@ public sealed partial class Plugin
             ResetInputs();
             run.Pause(reason, completed);
         }
+        var completedId = queue.Current.Id;
+        var launched = queue.Launched;
+        checkedCompletion = run.Revision;
         queue.Finish(completed);
         Note($"{(completed ? "已完成" : "暂放")}「{title}」 · {reason}");
+        if (completed && launched && BeginFollow(queue.Owner, completedId, now)) return;
+        ContinueBatch(now);
+    }
+
+    private void ContinueBatch(long now)
+    {
+        if (batch is not { } queue) return;
         if (queue.Done)
         {
             batch = null;
@@ -124,7 +134,7 @@ public sealed partial class Plugin
         if (loading || current == 0 || client.TerritoryType is 0 or > ushort.MaxValue ||
             !WayNavigation.InputAvailable || objects.LocalPlayer is not { } actor) return true;
         var input = dialog.ReadInput();
-        if (WayNavigation.ManualMovement() || input == QuestInteraction.InputState.Takeover)
+        if (dialog.ManualMovement() || input == QuestInteraction.InputState.Takeover)
         { Stop("收到手动操作，停止列表执行。"); return true; }
         if (now < nextBatch || input != QuestInteraction.InputState.Clear) return true;
         nextBatch = now + 200;
@@ -176,7 +186,7 @@ public sealed partial class Plugin
     {
         if (exhausted && BatchActive && !ride.Transition && !ride.Flying && !dialog.InEvent &&
             !dialog.OpenDialogue && !crystals.ConfirmPending && !ferry.Occupied &&
-            dialog.AcceptanceBlocker() == null && !WayNavigation.ManualMovement() &&
+            dialog.AcceptanceBlocker() == null && !dialog.ManualMovement() &&
             dialog.ReadInput() != QuestInteraction.InputState.Takeover)
             FinishBatchItem(now, false, reason);
         else Stop(reason);

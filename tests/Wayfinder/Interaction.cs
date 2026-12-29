@@ -309,6 +309,11 @@ internal static partial class Program
         foreach (var choose in states)
         foreach (var turnIn in states)
         {
+            Check(!Enabled(true, false, skip, advance, choose, turnIn, true) &&
+                !AutoPage(true, skip, advance), "过场对白交给游戏播放，普通与快速翻页均不抢先");
+            Check(Enabled(true, true, skip, advance, choose, turnIn, true) == choose &&
+                Enabled(false, false, skip, advance, choose, turnIn, true) == turnIn,
+                "剧情选项和结算按各自开关处理");
             Check(Enabled(true, false, skip, advance, choose, turnIn) == (advance || skip),
                 "普通翻页与快速跳过任一开启即处理对白");
             Check(Enabled(true, true, skip, advance, choose, turnIn) == choose,
@@ -335,7 +340,39 @@ internal static partial class Program
         const MouseButtonFlags left = MouseButtonFlags.LBUTTON, right = MouseButtonFlags.RBUTTON;
         var gate = new InputGate();
         uint frame = 0;
-        foreach (var name in new[] { "Talk", "SelectString", "SelectIconString", "CutSceneSelectString",
+        Check(!ClosingPage(0, 1) && !ClosingPage(200, 199) && ClosingPage(200, 200) &&
+            ClosingPage(200, 350) && !ClosingPage(200, 351), "翻页和对话关闭之间的输入缓冲有明确边界");
+        foreach (var key in new[] { left, right })
+        {
+            Check(gate.Read(++frame, false, true, key, key, 0, "Talk") == InputState.Wait &&
+                !gate.CapturedClick, "手动翻页不停止任务");
+            Check(gate.Read(++frame, false, true, key, 0, 0, "JournalResult") == InputState.Wait,
+                "按住翻页键期间出现交付窗口不接管");
+            Check(gate.Read(++frame, false, true, 0, 0, key, "SelectString") == InputState.Wait &&
+                gate.Read(++frame, false, true, 0, 0, 0, null) == InputState.Clear, "翻页松开后继续执行");
+            Check(gate.Read(++frame, false, true, key, key, 0, "SelectString", justClosed: true) == InputState.Wait,
+                "对话刚关闭时点击落到后续选项不停止");
+            Check(gate.Read(++frame, false, true, key, key, 0, "SelectString") == InputState.Takeover,
+                "后续单独点击选项仍保留接管");
+        }
+        foreach (var closing in new[] { true, false })
+        foreach (var jump in new[] { true, false })
+        {
+            Check(gate.Read(++frame, !jump, true, 0, 0, 0, null, !closing, closing, jump) == InputState.Wait &&
+                gate.PageKey, "键盘、手柄及与跳跃共用的翻页键不停止");
+            Check(gate.Read(++frame, !jump, true, 0, 0, 0, null, jump: jump) == InputState.Wait &&
+                gate.PageKey, "翻页键持续按住跨越任务窗口");
+            Check(gate.Read(++frame, false, true, 0, 0, 0, null) == InputState.Clear && !gate.PageKey,
+                "松开后重新检查当前界面");
+        }
+        Check(gate.Read(++frame, true, true, 0, 0, 0, null) == InputState.Takeover,
+            "无对白时手动确认仍优先");
+        Check(gate.Read(++frame, true, true, 0, 0, 0, null, talking: true, escape: true) == InputState.Takeover,
+            "明确按下退出键仍停止任务");
+        Check(WayNavigation.PageBinding(InputId.JUMP) && WayNavigation.PageBinding(InputId.PAD_CANCEL) &&
+            !WayNavigation.PageBinding(InputId.ESC) && !WayNavigation.PageBinding(InputId.MOVE_FORE) &&
+            !WayNavigation.PageBinding(InputId.AUTORUN_KEY), "方向、自动奔跑和退出键不会当作翻页");
+        foreach (var name in new[] { "SelectString", "SelectIconString", "CutSceneSelectString",
             "JournalAccept", "JournalResult", "SelectYesno", "SelectYesNo", "SelectOk", "Request", "RequestItem" })
         {
             foreach (var key in new[] { left, right })
@@ -353,8 +390,8 @@ internal static partial class Program
                 !gate.CapturedClick, "无关或无法确认的点击仅让出当前帧 " + name);
         Check(gate.Read(++frame, false, true, left, 0, left, "Talk") == InputState.Wait,
             "接取释放时旧帧按住状态不误认为新对话输入");
-        Check(gate.Read(++frame, false, true, 0, left, left, "Talk") == InputState.Takeover,
-            "极短点击在同帧按下和抬起仍然优先");
+        Check(gate.Read(++frame, false, true, 0, left, left, "Talk") == InputState.Wait,
+            "极短翻页在同帧按下和抬起也不停止");
         Check(gate.Read(++frame, false, true, 0, 0, 0, "Talk") == InputState.Clear, "仅悬浮不阻止正常交互");
         Check(gate.Read(++frame, false, false, 0, 0, 0, null) == InputState.Wait, "输入接口暂不可用只等待");
         gate.Capture(frame, true);
@@ -372,17 +409,17 @@ internal static partial class Program
         gate.Capture(frame, true);
         Check(gate.Read(frame, false, true, 0, 0, 0, null) == InputState.Takeover && !gate.CapturedClick,
             "不能覆盖同帧已核实的用户输入");
-        Check(gate.Read(++frame, true, true, left, left, 0, "Talk") == InputState.Takeover &&
-            !gate.CapturedClick, "确认键及取消键优先于插件鼠标捕获");
-        Check(gate.Read(++frame, false, true, right, right, 0, "Talk") == InputState.Takeover,
+        Check(gate.Read(++frame, true, true, left, left, 0, "Talk") == InputState.Wait &&
+            !gate.CapturedClick, "确认键翻页与鼠标捕获重叠时等待");
+        Check(gate.Read(++frame, false, true, right, right, 0, "SelectString") == InputState.Takeover,
             "不延续过时的插件悬浮");
         gate.Capture(++frame, true);
         Check(gate.Read(frame, false, true, left, 0, 0, null) == InputState.Wait && gate.CapturedClick,
             "同帧插件消耗的点击不传递给游戏");
         Check(gate.Unavailable() == InputState.Wait && !gate.CapturedClick, "丢失框架时不延续插件捕获");
         gate.Capture(uint.MaxValue, true);
-        Check(gate.Read(0, false, true, left, left, 0, "Talk") == InputState.Wait &&
-            gate.Read(2, false, true, left, 0, 0, "Talk") == InputState.Takeover,
+        Check(gate.Read(0, false, true, left, left, 0, "SelectString") == InputState.Wait &&
+            gate.Read(2, false, true, left, 0, 0, "SelectString") == InputState.Takeover,
             "帧计数回绕仍处理上帧，跳帧后重新识别");
     }
 

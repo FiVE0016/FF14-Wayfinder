@@ -166,9 +166,11 @@ internal sealed partial class WayNavigation : IDisposable
 
     internal static bool ManualMovement(bool loading = false) => Movement(loading) != 0;
 
-    // Only direction keys already down at Start may be released during
-    // startup. Escape, jump, autorun and new movement always cancel.
-    internal static unsafe uint Movement(bool loading = false)
+    // Only these overlapping bindings can be consumed by a Talk page.
+    // Escape, autorun and real movement remain explicit interruptions.
+    internal static bool PageBinding(InputId key) => key is InputId.PAD_CANCEL or InputId.JUMP;
+
+    internal static unsafe uint Movement(bool loading = false, bool paging = false)
     {
         var input = UIInputData.Instance();
         if (input == null) return loading ? 0 : uint.MaxValue;
@@ -176,6 +178,7 @@ internal sealed partial class WayNavigation : IDisposable
         for (var i = 0; i < Keys.Length; i++)
         {
             var key = Keys[i];
+            if (paging && PageBinding(key)) continue;
             if (!input->IsInputIdDownIgnoreGamepadModifier(key)) continue;
             if (key is InputId.AUTORUN_KEY or InputId.AUTORUN_PAD or InputId.ESC or InputId.PAD_CANCEL or InputId.JUMP)
                 return uint.MaxValue;
@@ -566,6 +569,7 @@ internal sealed partial class WayNavigation : IDisposable
             route = null;
             issuedBy = null;
             selected = NavigationEngine.None;
+            MayTeleport = false;
             local = null;
         }
     }

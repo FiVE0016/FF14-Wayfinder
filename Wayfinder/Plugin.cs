@@ -24,6 +24,7 @@ public sealed class Settings : IPluginConfiguration
     public bool UseRoulette { get; set; }
     public bool AutoHandleScenes { get; set; } = true;
     public bool KeepRunningWhenHidden { get; set; } = true;
+    public bool ContinueChain { get; set; } = true;
     public bool StartOnAccept { get; set; } = true;
     public bool SkipOnAccept { get; set; }
     public bool AdvanceOnAccept { get; set; } = true;
@@ -96,7 +97,7 @@ public sealed partial class Plugin : IDisposable
 
     public Plugin(IDalamudPluginInterface pi, IFramework framework, ICommandManager commands,
         IClientState client, IObjectTable objects, ICondition flags, IDataManager data, IGameGui gui, IPluginLog log, ITextureProvider textures, IPlayerState identity,
-        IAddonLifecycle lifecycle)
+        IAddonLifecycle lifecycle, IPartyList party)
     {
         this.pi = pi;
         this.framework = framework;
@@ -114,7 +115,7 @@ public sealed partial class Plugin : IDisposable
         this.identity = identity;
         daily = new(pi, log);
         run.CrossZones = options.CrossZones;
-        crystals = new(data, objects, client, flags, gui);
+        crystals = new(data, objects, client, flags, gui, party);
         ride = new(flags, objects, client, data);
         ferry = new(data, objects, client, flags, gui, log) { DailyEnabled = daily.Enabled };
         reader = new(data, objects);
@@ -357,9 +358,11 @@ public sealed partial class Plugin : IDisposable
     {
         var playback = QuestInteraction.Playback(dialog.Accepting, options.AdvanceOnAccept, options.SkipOnAccept,
             options.Advance, options.SkipDialogue, options.SkipCutscenes);
-        return dialog.Poll(now, playback.Advance, !dialog.Accepting && options.HandIn, playback.Rapid,
+        var outcome = dialog.Poll(now, playback.Advance, !dialog.Accepting && options.HandIn, playback.Rapid,
             options.SelectOptions, options.AnswerStyle, cinematic, trustedCinematic: !cinematic || cutscene.TrustedDialog,
             allowHidden: options.AutoHandleScenes, crossZones: options.CrossZones, reading: playback.Reading);
+        if (outcome == DialogState.Waiting && dialog.LastProgress == now) run.ReadingPage(now);
+        return outcome;
     }
 
     private void Recheck(long now, string reason, bool retry = false)
@@ -495,7 +498,7 @@ public sealed partial class Plugin : IDisposable
         if (flags[ConditionFlag.LoggingOut] || !client.IsLoggedIn && !loading || client.IsPvP ||
             flags[ConditionFlag.InCombat] || flags[ConditionFlag.Unconscious] ||
             flags[ConditionFlag.BoundByDuty] || flags[ConditionFlag.BoundByDuty56] ||
-            flags[ConditionFlag.BoundByDuty95] || WayNavigation.ManualMovement(loading || !WayNavigation.InputAvailable))
+            flags[ConditionFlag.BoundByDuty95] || dialog.ManualMovement(loading || !WayNavigation.InputAvailable))
         {
             Stop("转场期间收到手动输入或角色状态改变，已停止。");
             return true;
@@ -610,7 +613,16 @@ public sealed partial class Plugin : IDisposable
         var now = Environment.TickCount64;
         try
         {
+            CheckPartyTravel(now);
             UpdateCatalog(now);
+            // All three completion paths (normal, travel and scene change)
+            // arrive here. Only a journey started in continuous mode owns a chain.
+            if (run.State == Journey.Complete && !Executing && run.Revision != checkedCompletion)
+            {
+                checkedCompletion = run.Revision;
+                if (run.Mode == RouteMode.Continuous && chosen == run.QuestId)
+                    BeginFollow(journeyOwner, chosen, now);
+            }
             if (!initialized || open || run.Active || BatchActive || MapActive || acceptance.Active)
                 daily.Poll(now, options.CoordinateDaily, options.Diagnostics);
             if (options.FreeEnabled && (Executing || acceptance.Active)) dialog.Free.Stop();
@@ -626,7 +638,7 @@ public sealed partial class Plugin : IDisposable
                 if (FollowSceneLoad(now)) return;
                 if (objects.LocalPlayer is not { } actor || actor.EntityId != owner || zone != client.TerritoryType)
                 { Stop("角色不可用或地图已经变化。"); return; }
-                var held = WayNavigation.InputAvailable ? WayNavigation.Movement() : 0;
+                var held = WayNavigation.InputAvailable ? dialog.Movement() : 0;
                 if (held != 0)
                 {
                     if (RidePolicy.AwaitRelease(heldOnStart, held, releaseBy - now) && Unsafe(false) == null)
@@ -741,12 +753,18 @@ public sealed partial class Plugin : IDisposable
                 if (open && page == View.Quests && run.State == Journey.Idle && context == "" &&
                     run.ForMode(RouteMode.Lead, goals, zone, position) is { } preview)
                     navigationHint = nav.PluginHint(now, NavigationGuide.Need(preview, zone, position,
-                        options.Teleport, ride.Stable, ride.Flying, ride.InWater));
+                        options.Teleport && !PartyTravel, ride.Stable, ride.Flying, ride.InWater));
                 return;
             }
             if (!ReadyAfterStop(now)) return;
             var completed = selected == null && reader.Completed(chosen);
             if (BatchJournalGap(now, stamp, completed)) return;
+            if (options.ContinueChain && run.WaitingForCompletion(selected == null && !completed, now))
+            {
+                if (nav.Running) nav.Stop();
+                Note("等待游戏确认任务完成。");
+                return;
+            }
             var revision = run.Revision;
             var step = run.Tick(selected, stamp,
                 completed, zone, position, goals, now,
@@ -848,6 +866,7 @@ public sealed partial class Plugin : IDisposable
         framework.Update -= Update;
         lifecycle.UnregisterListener(OnDockWindow);
         lifecycle.UnregisterListener(OnAcceptWindow);
+        lifecycle.UnregisterListener(OnTalkClosed);
         ResetAcceptance();
         pi.UiBuilder.Draw -= Draw;
         pi.UiBuilder.OpenMainUi -= Open;

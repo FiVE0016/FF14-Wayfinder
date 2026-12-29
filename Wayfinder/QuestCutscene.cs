@@ -357,7 +357,9 @@ internal sealed unsafe class QuestCutscene(IGameGui gui, ICondition flags, IPlug
                 "等待 Daily Routines 跳过当前过场，未推进时将复核游戏入口。" : "已发现游戏提供的跳过入口，等待过场稳定。");
         }
         else gate.LostEntry();
-        if (Find("Talk") != null) return Dialog(source);
+        // Cutscene subtitles share the ordinary Talk addon. Let the game
+        // time them, even when rapid dialogue is enabled outside the movie.
+        if (Find("Talk") != null) return Report("过场对白由游戏自动播放，等待剧情选项或过场结束。");
         if (source == MovieSource.Unknown) return Report("等待核实过场归属，保留任务对白和结算检查。");
         return Report(skipEnabled ? "等待可跳过片段或剧情自然结束。" : "已关闭自动跳过，等待剧情对白或过场结束。");
     }

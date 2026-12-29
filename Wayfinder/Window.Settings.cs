@@ -56,7 +56,7 @@ public sealed partial class Plugin
         }
         Section("日常对话（未执行任务时）");
         Toggle("自动对话翻页", options.FreeAdvance, static (s,v) => s.FreeAdvance = v,
-            "手动与 NPC 交谈时，按对白长度留出阅读时间后翻页。不会主动找人、接取任务或跳过动画。输入 /wf stop 可停止这一次对话。");
+            "手动与 NPC 交谈时按对白长度翻页，CG 中由游戏自行播放。不会主动找人、接取任务或跳过动画。输入 /wf stop 可停止这一次对话。");
         Toggle("自动选择对话选项", options.FreeChoices, static (s,v) => s.FreeChoices = v,
             "独立于翻页。仅自动回答剧情问题，沿用回复偏好。没有剧本时按屏幕顺序选择。不会操作商店、交通、付款和确认窗口。");
         Section("任务对话与剧情");
@@ -66,6 +66,8 @@ public sealed partial class Plugin
             "开启后点右上角 × 只隐藏 WAYFINDER。输入 /wf 可重新打开，/wf stop 随时停止。关闭本项后点 × 会停止当前行程。");
         Toggle("接取任务后立刻开始做接取的任务", options.StartOnAccept, static (s,v) => s.StartOnAccept = v,
             "默认开启。待命时确认新接到一项普通任务，接取剧情结束后自动选中它并连续执行，沿用当前传送和费用设置。手动接取也生效，输入 /wf stop 可停止。");
+        Toggle("完成后自动接取并继续后续任务", options.ContinueChain, static (s,v) => s.ContinueChain = v,
+            "默认开启。连续执行或批量执行时，交付后寻找同一任务线的可接后续，按需前往发放人。没有后续时继续原列表。仅带路和单步执行不接新任务。");
         Toggle("接取任务后自动跳过一切", options.SkipOnAccept, static (s,v) => s.SkipOnAccept = v,
             "开启时优先按下方的对话、跳过动画和选项设置处理接取剧情。关闭后可单独使用正常翻页。");
         Toggle("自动进行接取阶段的剧情", options.AdvanceOnAccept, static (s,v) => s.AdvanceOnAccept = v,
@@ -73,7 +75,7 @@ public sealed partial class Plugin
         Toggle("自动进行对话", options.Advance, static (s,v) => s.Advance = v,
             "执行任务时，按正常节奏推进已核实的对白。关闭后仍会与目标互动。想自己翻页，请同时关闭快速跳过。");
         Toggle("自动跳过所有对话", options.SkipDialogue, static (s,v) => s.SkipDialogue = v,
-            "快速翻过当前任务的所有可核实对白，包括过场中的文字。开启后优先于正常节奏，不代选选项、奖励或确认付款。");
+            "快速翻过当前任务的普通对白，CG 中的对白交给游戏播放。开启后优先于正常节奏，不代选选项、奖励或确认付款。");
         Toggle("自动跳过所有动画 CG", options.SkipCutscenes, static (s,v) => s.SkipCutscenes = v,
             "包含首次观看的剧情。只跳过当前任务中游戏允许跳过的片段，不可跳过时等待自然播放。不会处理已有的跳过窗口。");
         Toggle("自动选择选项", options.SelectOptions, static (s,v) => s.SelectOptions = v,

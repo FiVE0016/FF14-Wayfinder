@@ -91,7 +91,7 @@ public sealed partial class Plugin
             var pad = new Vector2(height * .045f);
             art.AddImage(emblem.Handle, p + pad, p + new Vector2(height) - pad, Vector2.Zero, Vector2.One, 0xFFFFFFFF);
         }
-        var state = passage != null ? (passage.CrossZone ? "跨区行程" : "本区行程") : MapActive && !BatchActive ? "地图任务" : BatchActive && !run.Active ? "批量执行" : Stage(run.State);
+        var state = passage != null ? (passage.CrossZone ? "跨区行程" : "本区行程") : MapActive && !BatchActive ? (following != null ? "后续任务" : "地图任务") : BatchActive && !run.Active ? "批量执行" : Stage(run.State);
         ImGui.SetCursorScreenPos(rose - new Vector2(0, (wide ? 1.16f : .5f) * em));
         ImGui.TextColored(Gold, "W A Y F I N D E R");
         ImGui.SetCursorScreenPos(wide ? rose + new Vector2(0, .23f * em)

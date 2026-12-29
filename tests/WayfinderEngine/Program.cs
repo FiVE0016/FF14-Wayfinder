@@ -40,11 +40,43 @@ var q = new QuestEntry(68309, "购物高手", 1);
     jobs.Finish(true);
     Check(jobs.Done && jobs.Completed == 1 && jobs.Deferred.Count == 1, "列表末尾不循环，不重复计数");
     Check(new AcceptedBatch(0, [q], false).Done && new AcceptedBatch(1, [], true).Done, "没有有效角色或空队列时不启动");
+    foreach (var local in new[] { true, false })
+    {
+        var follow = new AcceptedBatch(7, [q, extra, hidden], local) { Launched = true };
+        Check(!follow.Prioritize(hidden), "当前任务尚未结束不能切换后续");
+        follow.Finish(true);
+        Check(!follow.Prioritize(q) && !follow.Prioritize(q with { Id = 0 }) &&
+              !follow.Prioritize(hidden with { Sequence = 0 }), "已执行任务和无效登记不得回队");
+        Check(follow.Prioritize(hidden with { Sequence = 3 }) && follow.Current.Id == hidden.Id &&
+              follow.Current.Sequence == 3 && follow.Total == 3, "已接后续提前执行且保持唯一");
+        follow.Finish(false);
+        Check(!follow.Prioritize(hidden) && follow.Current == extra && follow.Completed == 1,
+            "副本暂放的后续不再插队，返回原来的下一项");
+        follow.Finish(true);
+        var newlyAccepted = new QuestEntry(68312, "下一阶段", 1);
+        Check(follow.Done && follow.Prioritize(newlyAccepted) && !follow.Done &&
+              follow.Current == newlyAccepted && follow.Total == 4, "列表末尾仍可追加刚接取的后续");
+        follow.Finish(true);
+        Check(follow.Done && follow.Completed == 3 && follow.Deferred.SequenceEqual([hidden.Id]),
+            "后续任务只计一次，保留原有暂放记录");
+    }
     var mapJobs = new AcceptedBatch(7, [q, extra], true);
     mapJobs.Finish(true);
     mapJobs.Finish(false);
     Check(mapJobs.Map && mapJobs.Done && mapJobs.Completed == 1 && mapJobs.Deferred.SequenceEqual([extra.Id]),
         "地图批次仅交还未完成的已接任务编号");
+}
+{
+    var engine = new Expedition();
+    engine.Start(q, 123, 132, RouteMode.Continuous, 1000);
+    Check(engine.WaitingForCompletion(true, 1500) && engine.WaitingForCompletion(true, 5499) &&
+          !engine.WaitingForCompletion(true, 5500), "日志先消失时最多给完成标记四秒到账");
+    Check(!engine.WaitingForCompletion(false, 5600) && engine.WaitingForCompletion(true, 5700),
+          "恢复日志清空先前间隔");
+    engine.Pause("已停止");
+    Check(!engine.WaitingForCompletion(true, 5800), "停止后不再等待后续");
+    engine.Start(q, 123, 132, RouteMode.OneStep, 5900);
+    Check(!engine.WaitingForCompletion(true, 6000), "单步不自动续接");
 }
 var npc = new Objective(1000001, 72, "目标", 132, new(60, 22, 80), GoalKind.Talk, 92, "测试");
 var remote = npc.Position + Vector3.UnitX * 10;
@@ -282,6 +314,9 @@ foreach (var mode in new[] { RouteMode.Lead, RouteMode.OneStep, RouteMode.Contin
     e = Start(mode);
     e.CrossZones = true;
     Step(e, 1500, goals: [abroad]);
+    Check(!e.Reroute(0, 2000) && e.Reroute(141, 2000) && e.Current(q, 1) && e.Steps == 0 &&
+        e.Tick(q, 1, false, 141, remote, [abroad], 2700).Intent == Intent.Travel,
+        "组队后从中途所在地图重算，保留执行模式和原进度");
     Check(e.Arrive(140, 9000), "跨区目标确认");
     Check(e.Tick(q2, 8, false, 140, npc.Position, [alternative], 9300).Intent == Intent.Wait, "抵达后不执行旧步骤");
     e.Tick(q2, 8, false, 140, npc.Position, [alternative], 9800);

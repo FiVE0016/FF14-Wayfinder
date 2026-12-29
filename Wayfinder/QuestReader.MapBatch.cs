@@ -13,6 +13,7 @@ internal sealed class MapSweep(ulong owner, ushort area)
     private readonly HashSet<uint> failed = [];
     internal int Completed => handled.Count - failed.Count;
     internal int Deferred => failed.Count;
+    internal IReadOnlySet<uint> Handled => handled;
     internal bool SameOwner(ulong current) => Owner != 0 && current == Owner;
 
     internal QuestEntry[] Accepted(CatalogQuest[] rows, QuestEntry[] journal)

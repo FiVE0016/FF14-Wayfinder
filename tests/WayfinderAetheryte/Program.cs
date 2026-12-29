@@ -99,6 +99,11 @@ foreach (var wrong in new[] {
 
 var free = Read(entry with { GilCost = 0 })!;
 Check(AetheryteTravel.Verify(free, [free], 0), "允许零报价");
+Check(!AetheryteTravel.Grouped(0, false, 0) && !AetheryteTravel.Grouped(1, false, 1),
+    "单人不限制大水晶传送");
+Check(AetheryteTravel.Grouped(2, false, 0) && AetheryteTravel.Grouped(1, false, 2) &&
+    AetheryteTravel.Grouped(0, true, 0) && AetheryteTravel.Grouped(0, false, -1),
+    "普通队伍、跨服队伍、团队和未确认的跨服成员数不允许大水晶传送");
 Check(!AetheryteTravel.Verify(quote, [quote], 0), "禁付费不可发起普通付费传送");
 Check(!AetheryteTravel.Verify(quote, [quote], 324), "超出预算");
 Check(AetheryteTravel.Verify(quote, [quote], 325), "允许价格等于预算上限");

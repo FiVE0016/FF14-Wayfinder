@@ -18,7 +18,7 @@ internal sealed record CatalogQuest(uint Id, string Name, ushort Territory, int 
 
 // Static data is shared across snapshots. Journal entries, completion flags and
 // map markers belong to one character and are only read on the framework thread.
-internal sealed unsafe class QuestCatalog
+internal sealed unsafe partial class QuestCatalog
 {
     internal readonly record struct Profile(uint Job, int Level, uint FirstClass, uint Town,
         uint Expansion, uint Company, uint Rank, ushort Area);

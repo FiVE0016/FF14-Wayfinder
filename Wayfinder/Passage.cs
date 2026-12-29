@@ -20,6 +20,7 @@ internal class Passage(Transport mode, ulong character, ushort origin, Objective
     internal bool FerryActive { get; set; }
     internal bool FerryPolling { get; set; }
     internal bool SeenMount { get; set; }
+    internal bool ReplanForParty { get; set; }
     internal long FerrySince { get; set; }
     internal long TicketShownAt { get; set; }
     internal nint TicketWindow { get; set; }

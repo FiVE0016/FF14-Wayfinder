@@ -103,6 +103,7 @@ internal sealed class Expedition
         QuestId = quest.Id;
         zone = territory;
         Mode = mode;
+        journalGap = null;
         Steps = 0;
         if (quest.Id == 0 || quest.Sequence == 0 || territory == 0 || stamp == 0)
         {
@@ -429,12 +430,28 @@ internal sealed class Expedition
         return true;
     }
 
+    // A party can form on any intermediate map. Keep the quest, mode,
+    // step count and journal stamp without claiming we reached the target.
+    internal bool Reroute(ushort territory, long now)
+    {
+        if (State != Journey.Travelling || territory == 0) return false;
+        zone = territory;
+        Plan(sequence, progress, now);
+        return true;
+    }
+
     internal void ResumeUi(long now)
     {
         // Pause time is not proof of interaction. Recheck position and progress.
         pendingSince = missingSince = 0;
         atGoal = State == Journey.Verifying ? now : 0;
         next = now + 200;
+    }
+
+    internal void ReadingPage(long now)
+    {
+        // Reading a page is not evidence that the journal or the goal changed.
+        if (State == Journey.Verifying && now > atGoal) atGoal = now;
     }
 
     internal void DialogProgress(long now)
@@ -444,6 +461,18 @@ internal sealed class Expedition
         if (State != Journey.Verifying || now <= atGoal) return;
         sawDialogue = true;
         atGoal = now;
+    }
+
+    private long? journalGap;
+    internal bool WaitingForCompletion(bool missing, long now)
+    {
+        if (!missing || !Active || Mode != RouteMode.Continuous)
+        {
+            journalGap = null;
+            return false;
+        }
+        journalGap ??= now;
+        return now - journalGap.Value < 4000;
     }
 
     internal static float Tolerance(Objective o) => o.Kind == GoalKind.Visit ? 1.4f : 2.85f;
@@ -580,18 +609,18 @@ internal sealed class Expedition
     }
 }
 
-// A batch is a frozen ordered set of journal IDs. Live progress and targets
+// The initial batch is frozen except for verified story successors. Progress and targets
 // are read again for each launch. No input or client object survives a switch.
 internal sealed class AcceptedBatch
 {
-    private readonly QuestEntry[] items;
+    private readonly List<QuestEntry> items;
     private int index;
     private int step;
     private long? missingSince, idleSince, sampled;
     internal ulong Owner { get; }
     internal bool Map { get; }
     internal bool Launched { get; set; }
-    internal int Total => items.Length;
+    internal int Total => items.Count;
     internal int Completed => index - Deferred.Count;
     internal List<uint> Deferred { get; } = [];
     internal bool Done => index >= Total;
@@ -603,7 +632,17 @@ internal sealed class AcceptedBatch
         Owner = owner;
         Map = map;
         items = owner == 0 ? [] : entries.Where(q => q.Id is > 0x10000 and <= 0x1ffff && q.Sequence != 0)
-            .DistinctBy(q => q.Id).ToArray();
+            .DistinctBy(q => q.Id).ToList();
+    }
+
+    internal bool Prioritize(QuestEntry item)
+    {
+        if (Owner == 0 || Launched || item.Sequence == 0 || item.Id is <= 0x10000 or > 0x1ffff) return false;
+        var old = items.FindIndex(q => q.Id == item.Id);
+        if (old >= 0 && old < index) return false;
+        if (old >= index) items.RemoveAt(old);
+        items.Insert(index, item);
+        return true;
     }
 
     internal void Present() => missingSince = null;
