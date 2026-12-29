@@ -92,8 +92,8 @@ public sealed partial class Plugin
         finally { ImGui.EndDisabled(); }
 
         Section("交付与记录");
-        Toggle("交付无可选奖励的任务", options.HandIn, static (s,v) => s.HandIn = v,
-            "只在当前任务的交付界面尝试一次。需要选择奖励、提交物品或额外确认时暂停。");
+        Toggle("自动交付任务并选择奖励", options.HandIn, static (s,v) => s.HandIn = v,
+            "确认属于当前任务后，优先当前职业可用的装备，其次为可兑换金币的奖励，最后选首个可领取项。物品交付遵守当前游戏窗口的要求。");
         Section("插件协作");
         Toggle("自动适配 Daily Routines", options.CoordinateDaily, static (s,v) => s.CoordinateDaily = v,
             "按运行中的模块分别处理交互、对话、过场、接交任务、物品、传送、船票和骑乘。先等待对方处理，超时再按本任务规则复核。不会开关 Daily 模块或替你确认其他消费。");

@@ -225,9 +225,30 @@ internal sealed class QuestAnswers
             return;
         }
         current = null;
-        if (code == 'Q' && StoryPrompt(text)) groups.Add((row, text, current = []));
+        // The Q/A structure belongs to the sheet for this quest. Its author
+        // can phrase a question freely. Match still requires the complete
+        // contiguous answer group and rejects duplicate groups.
+        if (code == 'Q' && ScriptPrompt(text)) groups.Add((row, text, current = []));
     }
 
+    // Quest sheets also contain non-dialogue Q/A groups, including purchases,
+    // one-time votes and gear upgrades. Check even when the popup omits the
+    // heading. Transport costs belong to the route handler, not the reply list.
+    private static readonly string[] Operations =
+    [
+        "投票", "只能进行一次", "买", "领取", "移动到", "战斗", "倒掉", "重新调整",
+        "改良", "强化", "要创造", "要制作", "接受邀请", "交给", "削除予定", "未使用",
+        "再考虑一下", "准备好了", "钱", "￥", "¥", "$",
+    ];
+
+    internal static bool Operation(string text) => Operations.Any(text.Contains) || text.StartsWith('给') && (text.Contains("几个") || text.Contains("多少"));
+
+    internal static bool ScriptPrompt(string text) => StoryPrompt(text) ||
+        !string.IsNullOrWhiteSpace(text) && text.Length <= 512 && !Sensitive(text) &&
+        !Operation(text) && (text.EndsWith('？') || text.EndsWith('?'));
+
+    // Without a matching sheet group, only an explicit story heading can
+    // identify an otherwise unknown list as dialogue.
     internal static bool StoryPrompt(string text) =>
         text is "如何作答？" or "要说什么？" or "要说些什么？" or "怎么回答？" ||
         text.StartsWith("要对", StringComparison.Ordinal) &&
@@ -287,6 +308,7 @@ internal sealed class QuestAnswers
             var labels = group.Labels;
             if (labels.Count != values.Length || question.Length > 0 && question != group.Question ||
                 !values.All(labels.Contains)) continue;
+            if (!StoryPrompt(group.Question) && labels.Any(Operation)) return -1;
             // An identical group elsewhere in this quest is still ambiguous.
             if (found >= 0 || questionRow.HasValue && questionRow.Value != group.Row) return -1;
             found = Array.IndexOf(values, preference == 2 ? labels[^1] : labels[0]);

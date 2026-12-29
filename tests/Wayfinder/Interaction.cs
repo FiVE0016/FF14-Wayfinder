@@ -22,6 +22,7 @@ internal static partial class Program
         Check(!watch.Active && !watch.Watching && watch.Quest == 0, "未启用时无任务");
         Check(!watch.Observe(7, 42, [old], 100) && watch.Watching, "首次仅记录已有任务");
         watch.Offer("测试任务", 120);
+        Check(watch.Matched("\uE0BE 测试任务", 120), "接取窗可省略任务名的等级同步图标");
         Check(watch.Matched("测试任务", 120) && !watch.Matched("测试", 120) &&
             !watch.Matched("测试任务", 119) && !watch.Matched("测试任务", 2121), "接取窗标题必须完全一致且新鲜");
         Check(!watch.Observe(7, 42, [old], 150) && !watch.Active, "出现接取窗但尚未确认不执行");
@@ -102,6 +103,11 @@ internal static partial class Program
         Check(UniqueChoice("任务甲", ["任务甲", "任务甲 "]) == -1, "不选择重名选项");
         Check(UniqueChoice("任务甲", ["任务甲前置"]) == -1, "拒绝部分匹配");
         Check(UniqueChoice("", [""]) == -1, "拒绝空标题");
+        Check(UniqueChoice("\uE0BE 恋情步步为营", ["恋情步步为营"]) == 0 &&
+            UniqueChoice("恋情步步为营", ["\uE0BE 恋情步步为营"]) == 0, "任务表和菜单可能只一方显示同步图标");
+        Check(UniqueChoice("\uE0BE 任务", ["\uE0BE 任务", "任务"]) == -1, "去图标后有同名项时不误选");
+        Check(UniqueChoice("\uE0BE", [""]) == -1 && !SameTitle("\uE0BF 任务", "任务") &&
+            !SameTitle("任\uE0BE务", "任务"), "仅忽略开头的等级同步图标，不允许空标题");
         Check(DifferentQuest(68551, 68552), "不同的任务事件必须拒绝");
         Check(!DifferentQuest(68551, 68551) && !DifferentQuest(68551, 0) &&
               !DifferentQuest(68551, 0x90001), "空事件和默认对话事件不当作其他任务");
@@ -369,6 +375,29 @@ internal static partial class Program
         const string first = "TEXT_EXAMPLE_00100_A2_000_011";
         const string last = "TEXT_EXAMPLE_00100_A1_000_012";
         var answers = new QuestAnswers();
+        var custom = new QuestAnswers();
+        custom.Read(question, "这趟旅途最难忘的景色是什么？");
+        custom.Read(first, "看海");
+        custom.Read(last, "看山");
+        Check(custom.Match(["看山", "看海"], "", 1) == 1 &&
+            custom.Match(["看海", "看山"], "这趟旅途最难忘的景色是什么？", 2) == 1 &&
+            custom.Match(["看海"], "", 0) < 0, "不依赖固定题头，匹配任务表完整答复");
+        var unrelated = new QuestAnswers();
+        unrelated.Read(question, "要支付多少金币？");
+        unrelated.Read(first, "左边");
+        unrelated.Read(last, "右边");
+        Check(unrelated.Match(["左边", "右边"], "", 1) < 0 &&
+            unrelated.VisibleReply(["甲", "乙"], "这样可以吗？", 1, out _) < 0, "敏感题头和无剧本未知菜单不可代选");
+        foreach (var command in new[] { "要买什么？", "要领取哪种服装？", "投票只能进行一次。要为他投票吗？",
+            "要移动到别处吗？", "要强化的武器吗？", "要调整装备吗？" })
+        {
+            var action = new QuestAnswers();
+            action.Read(question, command);
+            action.Read(first, "左边");
+            var second = command == "要调整装备吗？" ? "再考虑一下" : "右边";
+            action.Read(last, second);
+            Check(action.Match(["左边", second], "", 1) < 0, "不把一次性操作或交通当作普通剧情答复");
+        }
         answers.Read(first, "没有题头");
         Check(answers.Match(["没有题头"], "", 1) == -1, "不能把孤立台词当作选项");
         answers.Read(question, prompt);

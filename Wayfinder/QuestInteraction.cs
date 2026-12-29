@@ -40,6 +40,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
     private Proof verified;
     private HashSet<string>? script;
     private bool seen, completeSent, requestSent, gateSent;
+    private (uint Quest, uint Window, uint Job, long At)? rewardChoice;
     private readonly HashSet<int> menus = [];
     private QuestAnswers? answers;
     private int questionRow = -1;
@@ -68,6 +69,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         started = changed = submitted = closed = 0;
         candidate = last = null;
         seen = completeSent = requestSent = gateSent = false;
+        rewardChoice = null;
         menus.Clear();
         questionRow = -1;
         changedQuestioner = false;
@@ -859,6 +861,8 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
             reply is { } answer && answers?.Reserve(answer) != true)
             return now - submitted > 4500 ? End("界面未变化，已停止重复点击。", true) : DialogState.Waiting;
 
+        if (results != null && PrepareReward((AddonJournalResult*)results, quest, goal, now) is { } reward)
+            return reward;
         last = current;
         observedTalk = null;
         submitted = now;
@@ -887,7 +891,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         {
             completeSent = true;
             if (!Complete((AddonJournalResult*)results, quest, goal))
-                return End("可选奖励、交付对象或确认按钮需要手动核对。", true);
+                return End("交付对象或确认按钮已变化，未重复操作。", true);
             Status = "已请求提交任务，等待游戏确认。";
         }
         else
@@ -914,13 +918,20 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         return DialogState.Progress;
     }
 
+    // Level-sync icons are present in Quest.Name but can be omitted by an addon.
+    // Keep the original sheet title on the quest, including for reward validation.
+    private static string DisplayTitle(string text) => Normalize(text).TrimStart('\uE0BE').TrimStart();
+
+    internal static bool SameTitle(string a, string b) =>
+        DisplayTitle(a) is { Length: > 0 } title && title == DisplayTitle(b);
+
     internal static int UniqueChoice(string title, string[] labels)
     {
         if (string.IsNullOrWhiteSpace(title)) return -1;
         var match = -1;
         for (var i = 0; i < labels.Length; ++i)
         {
-            if (!string.Equals(labels[i].Trim(), title.Trim(), StringComparison.Ordinal)) continue;
+            if (!SameTitle(labels[i], title)) continue;
             if (match >= 0) return -1;
             match = i;
         }
@@ -947,8 +958,8 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         if (text != null && !Accepting)
         {
             var heading = NodeText(text->GetTextNodeById(2));
-            if (QuestAnswers.Sensitive(heading)) return -1;
-            if (QuestAnswers.StoryPrompt(heading)) question = heading;
+            if (QuestAnswers.Sensitive(heading) || QuestAnswers.Operation(heading)) return -1;
+            if (QuestAnswers.ScriptPrompt(heading)) question = heading;
         }
         var names = new string[count];
         var hash = new HashCode();
@@ -1027,11 +1038,43 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         var fw = EventFramework.Instance();
         if (fw != null && (fw->EventState1.EventId.Id == quest.Id || fw->EventState2.EventId.Id == quest.Id))
             return true;
-        var title = Normalize(quest.Name);
-        if (NodeText(result->AtkTextNode250) == title || NodeText(result->AtkTextNode258) == title) return true;
+        if (SameTitle(quest.Name, NodeText(result->AtkTextNode250)) ||
+            SameTitle(quest.Name, NodeText(result->AtkTextNode258))) return true;
         return goal.Kind == GoalKind.TurnIn && goal.DataId != 0 &&
             Data?.GetExcelSheet<QuestRow>().GetRowOrDefault(quest.Id) is { } row &&
             row.TargetEnd.RowId == goal.DataId && Scene(quest, goal, false, null, out _, false, 0) != Proof.None;
+    }
+
+    // Selection and completion are separate frames. Never reuse an addon
+    // pointer after the selection event or dispatch a second reward click.
+    private DialogState? PrepareReward(AddonJournalResult* result, QuestEntry quest, Objective goal, long now)
+    {
+        if (Data == null || !ResultEvidence(result, quest, goal) ||
+            Data.GetExcelSheet<QuestRow>().GetRowOrDefault(quest.Id) is not { } row ||
+            row.Name.ToString() != quest.Name) return End("无法核实当前交付任务。", true);
+        var optional = false;
+        foreach (var item in row.OptionalItemReward) optional |= item.RowId != 0;
+        if (!optional) return null;
+        var job = objects.LocalPlayer?.ClassJob.RowId ?? 0;
+        var window = ((AtkUnitBase*)result)->Id;
+        if (rewardChoice is { } selection)
+        {
+            if (selection.Quest != quest.Id || selection.Window != window || job != selection.Job)
+                return End("任务、职业或奖励窗口已变化，未提交。", true);
+            if (result->CompleteButton != null && result->CompleteButton->IsEnabled) return null;
+            return now - selection.At < 6000 ? DialogState.Waiting :
+                End("奖励选择未获确认，未重复领取。", true);
+        }
+        if (!QuestRewards.TrySelect(result, row, Data, job, out var reason))
+        {
+            Status = reason;
+            return now - changed < 6000 ? DialogState.Waiting : End(reason, true);
+        }
+        rewardChoice = (quest.Id, window, job, now);
+        changed = submitted = now;
+        Status = reason;
+        if (Diagnostics?.Invoke() != false) log.Information("[WAYFINDER] 任务 {Quest} {Reason}", quest.Id, reason);
+        return DialogState.Progress;
     }
 
     private bool Complete(AddonJournalResult* result, QuestEntry quest, Objective goal)
@@ -1040,9 +1083,9 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
             Data.GetExcelSheet<QuestRow>().GetRowOrDefault(quest.Id) is not { } row ||
             row.Name.ToString() != quest.Name) return false;
         foreach (var optional in row.OptionalItemReward)
-            if (optional.RowId != 0) return false;
+            if (optional.RowId != 0 && rewardChoice == null) return false;
         foreach (var quantity in row.OptionalItemCountReward)
-            if (quantity != 0) return false;
+            if (quantity != 0 && rewardChoice == null) return false;
         return PressButton((AtkUnitBase*)result, result->CompleteButton);
     }
 

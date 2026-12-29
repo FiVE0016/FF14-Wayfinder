@@ -17,6 +17,57 @@ internal static partial class Program
         ExcelSheet<RawRow> ReadScript(string name) => game.Excel.GetSheet<RawRow>(null, name);
         string? NpcName(uint id) => game.Excel.GetSheet<ENpcResident>().GetRowOrDefault(id)?.Singular.ToString();
         Examples(quests, levels);
+        Rewards(game);
+        QuestReader.Site[] Recipient(uint id, byte seq)
+        {
+            var q = quests.GetRow(id);
+            return QuestReader.WithDelivery(q, seq, QuestReader.Resolve(q, seq, levels, ReadScript, NpcName),
+                levels, ReadScript, NpcName);
+        }
+        Check(Recipient(65542, 2) is [{ BaseId: 1000239, Kind: GoalKind.Talk, Confidence: >= 80 }] &&
+            Recipient(65543, 255) is [{ BaseId: 1000292, Kind: GoalKind.TurnIn, Confidence: >= 80 }],
+            "交付目标含物品名宏时也能找到对应角色");
+        Check(Recipient(65546, 2) is [{ Kind: GoalKind.Talk, Confidence: >= 80 }],
+            "读取含全角空格的物品编号");
+        foreach (var (id, stage) in new (uint, byte)[] { (65546,1), (65737,255), (65825,1), (69586,1) })
+        {
+            var q = quests.GetRow(id);
+            var raw = QuestReader.Resolve(q, stage, levels, ReadScript, NpcName);
+            Check(QuestReader.WithDelivery(q, stage, raw, levels, ReadScript, NpcName) == raw,
+                "查看装备、穿戴等要求不可当成交物");
+        }
+        var areas = game.Excel.GetSheet<TerritoryType>();
+        QuestReader.Site[] Search(uint id, byte step, bool missing = false, bool wrong = false)
+        {
+            var row = quests.GetRow(id);
+            var raw = QuestReader.Resolve(row, step, levels, ReadScript, NpcName);
+            return QuestReader.WithSingleArea(row, step, raw, levels, areas,
+                path => missing ? null : game.GetFile<Lumina.Data.Files.LgbFile>(path),
+                ReadScript, actor => wrong ? "其他人" : NpcName(actor));
+        }
+        Check(Search(65748, 3).Single() is { Kind: GoalKind.Talk, BaseId: 1010607, Confidence: >= 80 },
+            "单人区域定位佩利姆·哈乌利姆");
+        Check(Search(65748, 4).Single() is { Kind: GoalKind.Talk, BaseId: 1010611, Confidence: >= 80 },
+            "区域限定词后核对农妇的完整名称");
+        Check(Search(65581, 4).Single() is { Kind: GoalKind.Interact, BaseId: 2004629, Confidence: >= 80 } tent &&
+            Math.Abs(System.Numerics.Vector3.Distance(tent.Position,
+                QuestReader.Resolve(quests.GetRow(65581), 4, levels).Single().Position) - 25.345f) < .05f,
+            "按场景布置定位帐篷，避免在搜索圈中心等待");
+        Check(Search(65776, 2).Single() is { Kind: GoalKind.Interact, BaseId: 2004847 },
+            "明确搜索指令末尾允许单个表格占位符");
+        Check(Search(65748, 3, missing: true).Single().Kind == GoalKind.Unknown &&
+            Search(65748, 3, wrong: true).Single().Kind == GoalKind.Unknown,
+            "缺失场景或人物姓名冲突不提升目标");
+        Check(Search(65771, 3).Single().Kind == GoalKind.Unknown &&
+            Search(69561, 3).Single().Kind == GoalKind.Unknown, "特殊动作和任务搜索器区域不提升");
+        Check(Search(69586, 1).All(s => !s.AllRequired && s.BaseId == 0), "不能单点推断多件任务物品");
+        Check(!QuestReader.SearchLayer("QST_JobNin3001_001", "QST_JobNin300") &&
+            QuestReader.SearchLayer("QST_JOBNIN300_001", "QST_JobNin300"), "完整任务图层名边界");
+        foreach (var invalid in new[] { "寻找并使用", "调查并战斗", "调查后交付", "寻找后等待", "调查解开谜题", "调查后提交" })
+            Check(!QuestReader.SearchInstruction(invalid, false, null, false), "拒绝特殊指令 " + invalid);
+        Check(!QuestReader.SearchInstruction("和佩利姆对话", true, "佩利姆", true) &&
+            !QuestReader.SearchInstruction("寻找可疑目标后讨伐", false, null, false),
+            "拒绝不完整姓名和复合任务");
         foreach (var hop in new (ushort From, ushort To, ushort Expected)[] {
             (814, 896, 895), (895, 896, 896), (896, 814, 895), (895, 814, 814) })
         {
@@ -292,6 +343,14 @@ internal static partial class Program
         }
 
         const string prompt = "如何作答？";
+        var dwarf = Load(69088, "尘族的女性怎么说？");
+        string[] report = ["她好像喜欢我", "与外表无关", "喜欢善良的人"];
+        Check(dwarf.Match(report, "尘族的女性怎么说？", 1) == 2 &&
+            dwarf.Match(report, "", 2) == 0 && dwarf.Match(report, "", 0) == -1,
+            "剧情转述按本任务完整答案组和偏好映射，不依赖固定问法");
+        Check(dwarf.Match(report[..2], "", 1) == -1 && dwarf.Match(report, "怎么回答？", 1) == -1 &&
+            dwarf.VisibleReply(report, "尘族的女性怎么说？", 1, out _) == -1,
+            "缺项、问题不同或缺失剧本均不能凭普通问号猜测");
         var beasts = Load(68551, "要离开醴泉神社吗？", "要前往醴泉神社吗？");
         string[] opening = ["真拿你们没办法", "愿意帮忙"];
         Check(beasts.Match(opening, prompt, 1) == 1 && beasts.Match(opening, "", 2) == 0,

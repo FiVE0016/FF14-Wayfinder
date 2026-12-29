@@ -41,7 +41,7 @@ internal sealed class AcceptanceWatch
     }
 
     internal bool Matched(string name, long now) => offer is { } recent &&
-        now - recent.Time is >= 0 and <= 2000 && recent.Title == QuestInteraction.Normalize(name);
+        now - recent.Time is >= 0 and <= 2000 && QuestInteraction.SameTitle(recent.Title, name);
 
     internal bool Observe(ulong owner, ushort area, ReadOnlySpan<Slot> slots, long now)
     {
