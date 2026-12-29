@@ -2,7 +2,7 @@ using System.Numerics;
 
 namespace Wayfinder;
 
-internal enum Journey { Idle, Planning, Travelling, Verifying, Paused, Complete, SceneLoad, AwaitProgress, WaitingForUi }
+internal enum Journey { Idle, Planning, Travelling, Verifying, Paused, Complete, SceneLoad, AwaitProgress, WaitingForUi, Recovering }
 internal enum Intent { Wait, Travel, Use, Watch }
 internal enum RouteMode { Continuous, OneStep, Lead }
 internal readonly record struct Decision(Intent Intent, Objective? Goal, string Reason, bool Adjust = false);
@@ -39,7 +39,7 @@ internal sealed class ScreenWait
 internal sealed class Expedition
 {
     internal Journey State { get; private set; }
-    internal bool Active => State is Journey.Planning or Journey.Travelling or Journey.Verifying or Journey.SceneLoad or Journey.AwaitProgress or Journey.WaitingForUi;
+    internal bool Active => State is Journey.Planning or Journey.Travelling or Journey.Verifying or Journey.SceneLoad or Journey.AwaitProgress or Journey.WaitingForUi or Journey.Recovering;
     internal string Status { get; private set; } = "选择一项已接任务，查看当前步骤。";
     internal uint QuestId { get; private set; }
     internal int Steps { get; private set; }
@@ -176,6 +176,60 @@ internal sealed class Expedition
         Plan(sequence, progress, now);
         next = now + (retryTalk ? retries * 2500 : 900);
         return Wait(reason + (retryTalk ? " 稍后重新核实并对话。" : " 正在重新查找。"));
+    }
+
+    // A held quest owns its ID, mode and last confirmed progress, never the
+    // old game object or movement route. A first launch may have no stamp yet.
+    private bool heldInteraction;
+    internal void Hold(uint quest, RouteMode mode, string reason)
+    {
+        if (quest == 0 || Active && quest != QuestId) return;
+        if (State != Journey.Recovering)
+        {
+            heldInteraction = State == Journey.Verifying;
+            if (QuestId != quest || State == Journey.Idle)
+            {
+                QuestId = quest;
+                sequence = 0;
+                progress = 0;
+                Steps = retries = 0;
+                used.Clear();
+                Locked = null;
+            }
+            Mode = mode;
+            Revision++;
+            State = Journey.Recovering;
+        }
+        Status = reason;
+    }
+
+    internal bool ResumeHeld(QuestEntry? item, ulong stamp, ushort area, long now, bool completed)
+    {
+        if (State != Journey.Recovering || area == 0) return false;
+        if (item == null)
+        {
+            if (completed) Pause("游戏已确认任务完成。", true);
+            return completed;
+        }
+        if (item.Id != QuestId || stamp == 0 || item.Sequence == 0) return false;
+        zone = area;
+        journalGap = null;
+        interruptedTravel = replanAfterLoad = false;
+        if (progress != 0 && !Current(item, stamp))
+        {
+            if (heldInteraction) State = Journey.Verifying;
+            Advance(item.Sequence, stamp, now);
+        }
+        else
+        {
+            // Only a fresh interaction may be planned. A verified multi-actor
+            // list and journal progress remain authoritative across retries.
+            if (Locked is { } prior) used.RemoveAll(g => Same(g, prior));
+            unconfirmed = null;
+            retries = 0;
+            Plan(item.Sequence, stamp, now);
+        }
+        return true;
     }
 
     internal void Pause(string reason, bool complete = false)
@@ -482,7 +536,7 @@ internal sealed class Expedition
         Vector3 player, Objective[] goals, long now, bool requireLanding = false, bool awaitingReply = false,
         Func<Objective, bool>? reachable = null)
     {
-        if (!Active || State is Journey.SceneLoad or Journey.WaitingForUi) return new(Intent.Wait, null, Status);
+        if (!Active || State is Journey.SceneLoad or Journey.WaitingForUi or Journey.Recovering) return new(Intent.Wait, null, Status);
         if (territory != zone || !Valid(player)) return Stop("已切换地图或角色位置不可用，需重新启动。");
         if (quest == null || stamp == 0)
         {
@@ -606,6 +660,79 @@ internal sealed class Expedition
     {
         Status = message;
         return new(Intent.Wait, Locked, message);
+    }
+}
+
+// Only uninterrupted, actionable time counts toward giving up a batch
+// item. Delays, missing journal samples and outstanding payments are separate.
+internal sealed class RecoveryPolicy
+{
+    internal readonly record struct Scope(ulong Actor, uint Quest, bool Issuer, int Step);
+    internal readonly record struct Snapshot(ushort Area, byte Sequence, ulong Stamp, bool Completed);
+    private Scope scope;
+    private int failures;
+    private Snapshot? last;
+    private long seen, readyAt, missing, previous, eligible;
+    internal bool Pending { get; private set; }
+    internal bool Defer => failures >= 3;
+    internal bool NoJournal => eligible >= 8000;
+    internal string Reason { get; private set; } = "";
+    private Scope? unpaid;
+
+    internal bool AvoidCharge(Scope key) => key.Actor != 0 && key == unpaid;
+    internal void Clear()
+    {
+        Pending = false;
+        Reason = "";
+        scope = default;
+        failures = 0;
+        unpaid = null;
+        Wait();
+    }
+
+    internal void Hold(Scope key, long now, string reason, bool uncertain, bool failure)
+    {
+        if (scope != key) { scope = key; failures = 0; }
+        if (uncertain) unpaid = key;
+        if (!Pending && failure) failures = Math.Min(5, failures + 1);
+        Pending = true;
+        Reason = reason;
+        readyAt = now + (uncertain ? 3500 : failure ? 750L << Math.Max(0, failures - 1) : 400);
+        Wait();
+    }
+
+    internal void Wait()
+    {
+        last = null;
+        previous = missing = eligible = 0;
+    }
+
+    internal bool Ready(Snapshot sample, long now, bool needsJournal)
+    {
+        if (!Pending || now < readyAt || sample.Area == 0) return false;
+        if (needsJournal && !sample.Completed && (sample.Sequence == 0 || sample.Stamp == 0))
+        {
+            last = null;
+            if (missing == 0 || now - previous > 1500) missing = now;
+            previous = now;
+            eligible = now - missing;
+            return false;
+        }
+        missing = eligible = 0;
+        if (last != sample || now - previous > 1500)
+        {
+            last = sample;
+            seen = now;
+        }
+        previous = now;
+        return now - seen >= 500;
+    }
+
+    internal void Released()
+    {
+        Pending = false;
+        Reason = "";
+        Wait();
     }
 }
 

@@ -16,6 +16,7 @@ internal class Passage(Transport mode, ulong character, ushort origin, Objective
     internal ushort LastArea { get; private set; } = origin;
     internal bool CrossZone => startArea != Target.Territory;
     internal int Changes { get; private set; }
+    internal bool MayCharge { get; set; }
     internal bool FerryUsed { get; set; }
     internal bool FerryActive { get; set; }
     internal bool FerryPolling { get; set; }
@@ -83,7 +84,7 @@ internal class Passage(Transport mode, ulong character, ushort origin, Objective
 
     internal TravelState Observe(ulong identity, ushort area, bool loading, Vector3 point, long tick)
     {
-        if (tick - started > 600_000) return Refuse("单段行程超过 10 分钟，已停止。");
+        if (tick - started > 600_000) return Refuse("单段行程超过 10 分钟，重新检查路线。");
         if (character == 0 || identity != 0 && character != identity) return Refuse("角色身份发生变化。");
         if (loading || area == 0 || identity == 0 || !Expedition.Valid(point))
         {
@@ -104,7 +105,7 @@ internal class Passage(Transport mode, ulong character, ushort origin, Objective
             if (!CrossZone || Mode != Transport.Realm && area != Target.Territory)
                 return Refuse("到达了行程之外的地图，未继续。");
             if (LastArea == Target.Territory || leftOrigin && area == startArea || ++Changes > 10)
-                return Refuse("换区路线出现回绕或经过地图过多，已停止。");
+                return Refuse("换区路线出现回绕或经过地图过多，重新核对位置。");
             leftOrigin = true;
             LastArea = area;
             changedStamp = 0;
@@ -115,9 +116,9 @@ internal class Passage(Transport mode, ulong character, ushort origin, Objective
             lastPosition = point;
             lastChange = tick;
         }
-        if (tick - lastChange > 90_000) return Refuse("行程连续 90 秒没有进展，已停止。");
+        if (tick - lastChange > 90_000) return Refuse("行程连续 90 秒没有进展，重新核对路线。");
         if (Mode == Transport.Direct && area != Target.Territory && tick - started > 30_000)
-            return Refuse("未确认传送成功，保留手动处理，不重复扣费。");
+            return Refuse("暂未确认传送成功，等待核对落点，不重复扣费。");
         if (tick - stableSince < 1100)
         {
             Detail = "等待区域状态稳定。";

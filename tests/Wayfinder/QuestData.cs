@@ -112,6 +112,15 @@ internal static partial class Program
             offer.Ready("offer", 8, 2600), "选择任务标题后允许接取但不重复选单");
         offer.Sent(OfferAction.Accepted, 8, 2600);
         Check(!offer.Ready("offer", 8, 4000) && !offer.Ready("offer", 8, 5000), "接取请求只提交一次");
+        offer.Yield();
+        Check(offer.Submitted && offer.Selected && !offer.Ready("offer", 8, 5400),
+            "接取中断保留已选标题和提交记录");
+        var conflict = new OfferSession(first, offer.Issuer, 100);
+        Check(!conflict.Ready("offer", 1, 150), "接取窗口先等待稳定");
+        conflict.Yield();
+        Check(conflict.Yielded && !conflict.Ready("offer", 1, 1200) &&
+            !conflict.Ready("menu", 2, 2400) && !conflict.Ready("menu", 2, 3700),
+            "出现其他窗口后仅核对日志，不重复选择标题或提交接取");
         var catalog = new QuestCatalog();
         catalog.SetOwner(7);
         var generation = catalog.Version;

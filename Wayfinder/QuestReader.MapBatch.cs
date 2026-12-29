@@ -58,6 +58,16 @@ internal sealed class OfferSession(CatalogQuest entry, Objective issuer, long no
     internal long LastAction { get; private set; } = now;
     internal bool Submitted { get; private set; }
     internal bool Selected { get; private set; }
+    internal bool Yielded { get; private set; }
+
+    // Preserve the request receipt if a different menu appears. From this
+    // point on, only the quest journal can authorize starting this quest.
+    internal void Yield()
+    {
+        Yielded = true;
+        candidate = default;
+    }
+
     private int lastPage;
     private (string Name, int Hash) candidate;
     private long since;
@@ -65,7 +75,7 @@ internal sealed class OfferSession(CatalogQuest entry, Objective issuer, long no
         (native == 0 || native == Quest.Id) && QuestInteraction.SameTitle(title, Quest.Name);
     internal bool Ready(string kind, int hash, long tick)
     {
-        if (Submitted || kind == "menu" && Selected || kind == "talk" && hash == lastPage) return false;
+        if (Yielded || Submitted || kind == "menu" && Selected || kind == "talk" && hash == lastPage) return false;
         if (candidate != (kind, hash)) { since = tick; candidate = (kind, hash); return false; }
         return tick - since >= 450 && tick - LastAction >= 600;
     }

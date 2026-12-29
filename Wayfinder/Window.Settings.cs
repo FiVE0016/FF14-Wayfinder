@@ -60,10 +60,11 @@ public sealed partial class Plugin
         Toggle("自动选择对话选项", options.FreeChoices, static (s,v) => s.FreeChoices = v,
             "独立于翻页。仅自动回答剧情问题，沿用回复偏好。没有剧本时按屏幕顺序选择。不会操作商店、交通、付款和确认窗口。");
         Section("任务对话与剧情");
+        ImGui.TextWrapped("手动处理剧情、交付或行程后，会自动核对任务再继续。批量执行遇到多次尝试仍做不了的任务，会暂放并做下一项。");
         Toggle("过场或界面隐藏时自动处理", options.AutoHandleScenes, static (s,v) => s.AutoHandleScenes = v,
             "主动执行时可从正在播放的过场开始。缺少事件编号也按下方选项处理。界面隐藏时接续可见对白，恢复后重新核对进度。");
         Toggle("仅从插件内停止", options.PluginStopOnly, static (s,v) => s.PluginStopOnly = v,
-            "默认关闭。默认只有按 WASD 移动会主动停止任务，打字时除外。开启后移动和关闭窗口也不会停止。点「停止执行」或输入 /wf stop 随时停止。");
+            "开启后关窗只隐藏。关闭时沿用下方的关窗设置。按 WASD 时暂让移动，松开后自动继续，打字不影响执行。点「停止执行」或输入 /wf stop 结束任务。");
         ImGui.BeginDisabled(options.PluginStopOnly);
         Toggle("关闭窗口后继续执行", options.KeepRunningWhenHidden || options.PluginStopOnly, static (s,v) => s.KeepRunningWhenHidden = v,
             "开启后点右上角 × 只隐藏 WAYFINDER。输入 /wf 可重新打开，/wf stop 随时停止。关闭本项后点 × 会停止当前行程。");

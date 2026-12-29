@@ -10,6 +10,9 @@ public sealed partial class Plugin
     private readonly AcceptanceWatch acceptance = new();
     private long nextAcceptance, offerSeen;
     private uint offerEvent;
+    // Retain only a confirmed journal addition, never a title or an open offer.
+    private (ulong Owner, uint Quest) registeredStart;
+    private long startMissing, startReady;
     private (ulong Owner, uint Quest) stoppedOffer;
     private bool offerWindow;
     private ICallGateProvider<int>? optionsApi;
@@ -119,8 +122,8 @@ public sealed partial class Plugin
     private void ObserveIntroduction(ushort area, System.Numerics.Vector3 position, long now)
     {
         if (!acceptance.Watching || acceptance.Active || !offerWindow) return;
-        if (now - offerSeen > 10000 || nav.ManualMovement)
-        { ForgetOffer(); return; }
+        if (nav.ManualMovement) return;
+        if (now - offerSeen > 10000) { ForgetOffer(); return; }
         if (!dialog.InEvent)
         {
             if (now - offerSeen > 1200) ForgetOffer();
@@ -138,6 +141,12 @@ public sealed partial class Plugin
         if (native == 0 && title.Length == 0 && speaker.Length == 0) return;
         var live = reader.Introduction(native, title, area, position, speaker);
         if (live is not {} intro) { nextAcceptance = now + 200; return; }
+        if (offerSession is { } session && session.Quest.Id != intro.Quest.Id)
+        {
+            session.Yield();
+            ForgetOffer();
+            return;
+        }
         if (!acceptance.Introduce(intro.Quest.Id, now)) { ForgetOffer(); return; }
         ForgetOffer();
         cutscene.Reset();
@@ -148,8 +157,19 @@ public sealed partial class Plugin
                 intro.Quest.Id, title.Length != 0, native != 0, intro.Issuer.ObjectId != 0);
     }
 
+    private void HoldAcceptance(long now)
+    {
+        // Temporary input, loading or a lost player pointer cannot authorize a
+        // click. Keep the registered task, but require fresh identity and UI.
+        startReady = startMissing = 0;
+        acceptance.TakeStart(now, false);
+        if (dialog.Accepting) dialog.SuspendDialogue();
+    }
+
     private void ResetAcceptance()
     {
+        registeredStart = default;
+        startReady = startMissing = 0;
         if (dialog.Accepting)
         {
             dialog.Reset();
@@ -172,31 +192,46 @@ public sealed partial class Plugin
 
     private bool StartAccepted(long now, ushort area)
     {
-        if (acceptance.PendingStart == 0 || !WayNavigation.InputAvailable) return false;
-        if (nav.ManualMovement)
+        if (registeredStart.Quest == 0) return false;
+        if (!options.StartOnAccept || BatchActive || MapActive || registeredStart.Owner != identity.ContentId)
         {
+            registeredStart = default;
             acceptance.CancelStart();
-            EndAcceptance("玩家移动或停止。");
-            return true;
+            return false;
         }
+        if (nav.ManualMovement || !WayNavigation.InputAvailable) { HoldAcceptance(now); return true; }
         // Never start the journey in the middle of a reply, even if the
         // quest was registered before its last page was displayed.
-        var free = !dialog.InEvent && !dialog.OpenDialogue && !gui.GameUiHidden && dialog.AcceptanceBlocker() == null &&
+        var free = !dialog.InEvent && !dialog.RecoveryWindow && !gui.GameUiHidden &&
             Unsafe(false) == null && dialog.ReadInput() == QuestInteraction.InputState.Clear &&
             nav.FreeForInteraction(now);
         if (!free || objects.LocalPlayer is not { } actor || actor.EntityId is 0 or 0xE0000000)
         {
+            startReady = startMissing = 0;
             acceptance.TakeStart(now, false);
             return false;
         }
         var snapshot = reader.ReadJournal();
-        if (snapshot.FirstOrDefault(q => q.Id == acceptance.PendingStart) is not { } quest ||
+        if (snapshot.FirstOrDefault(q => q.Id == registeredStart.Quest) is not { } quest ||
             reader.ReadProgress(quest) == 0)
         {
-            acceptance.Unavailable(now);
+            startReady = 0;
+            acceptance.TakeStart(now, false);
+            if (startMissing == 0) startMissing = now;
+            if (now - startMissing >= 4000 && reader.Completed(registeredStart.Quest))
+            {
+                var completed = registeredStart;
+                ResetAcceptance();
+                return BeginFollow(completed.Owner, completed.Quest, now);
+            }
             return false;
         }
-        var id = acceptance.TakeStart(now, true);
+        startMissing = 0;
+        if (startReady == 0) startReady = now;
+        // The watcher may have rebuilt its baseline during a loading screen.
+        // The same character still has to own this exact registered ID.
+        var id = acceptance.PendingStart == quest.Id ? acceptance.TakeStart(now, true) :
+            now - startReady >= 150 ? quest.Id : 0;
         if (id == 0) return false;
         journal = snapshot;
         owner = actor.EntityId;
@@ -205,29 +240,33 @@ public sealed partial class Plugin
         if (!Matches(quest)) filter = "";
         Select(id);
         StartChecked(RouteMode.Continuous);
+        registeredStart = default;
         return true;
     }
 
     private void ObserveAcceptance(long now)
     {
-        if (!options.WatchOffers || !client.IsLoggedIn || flags[ConditionFlag.LoggingOut] ||
-            flags[ConditionFlag.BetweenAreas] || flags[ConditionFlag.BetweenAreas51] ||
+        if (!options.WatchOffers || flags[ConditionFlag.LoggingOut] ||
+            !client.IsLoggedIn && !flags[ConditionFlag.BetweenAreas] && !flags[ConditionFlag.BetweenAreas51] ||
+            registeredStart.Owner != 0 && identity.ContentId != 0 && identity.ContentId != registeredStart.Owner)
+        {
+            ResetAcceptance();
+            return;
+        }
+        if (!options.StartOnAccept) registeredStart = default;
+        if (flags[ConditionFlag.BetweenAreas] || flags[ConditionFlag.BetweenAreas51] ||
             client.TerritoryType is 0 or > ushort.MaxValue)
         {
-            if (acceptance.Watching) ResetAcceptance();
+            HoldAcceptance(now);
             return;
         }
         if (now < nextAcceptance) return;
         nextAcceptance = now + 60;
         var area = (ushort)client.TerritoryType;
-        if (objects.LocalPlayer is not { } player || identity.ContentId == 0)
+        if (objects.LocalPlayer is not { } player || identity.ContentId == 0 || player.IsDead ||
+            player.IsCasting || Unsafe(true, allowMovie: true) != null)
         {
-            if (acceptance.Watching) acceptance.Unavailable(now);
-            return;
-        }
-        if (player.IsDead || player.IsCasting || Unsafe(true, allowMovie: true) != null)
-        {
-            if (acceptance.Watching) ResetAcceptance();
+            HoldAcceptance(now);
             return;
         }
 
@@ -236,12 +275,23 @@ public sealed partial class Plugin
         var visible = dialog.VisibleOffer();
         var fresh = QuestReader.ObserveAcceptance(acceptance, identity.ContentId, area, now,
             options.StartOnAccept && !MapActive && !BatchActive, visible.Length > 0 || offerWindow && now - offerSeen <= 10000);
+        if (fresh && offerSession is { } session && session.Quest.Id != acceptance.Quest)
+        {
+            session.Yield();
+            EndAcceptance();
+            return;
+        }
         if (fresh && stoppedOffer == (identity.ContentId, acceptance.Quest))
         {
             stoppedOffer = default;
             acceptance.CancelStart();
             EndAcceptance();
             return;
+        }
+        if (fresh)
+        {
+            startMissing = startReady = 0;
+            registeredStart = acceptance.PendingStart == 0 ? default : (identity.ContentId, acceptance.PendingStart);
         }
         if (fresh && options.Diagnostics)
             log.Information("[WAYFINDER] 新接任务 {Quest} 阶段 {Stage}，登记后自动执行 {Start}，接取剧情 {Mode}。",
@@ -270,6 +320,7 @@ public sealed partial class Plugin
                 log.Information("[WAYFINDER] 接取剧情 {Quest}，接取窗匹配 {Offer}，现场对象 {Issuer}。",
                     live.Quest.Id, matched, live.Issuer.ObjectId != 0);
         }
+        if (nav.ManualMovement) { HoldAcceptance(now); return; }
         if (!acceptance.Active && dialog.Accepting)
         {
             dialog.Reset();
@@ -286,7 +337,7 @@ public sealed partial class Plugin
         if (!acceptance.Active) ObserveIntroduction(area, player.Position, now);
         if (!acceptance.Active) return;
         if (!WayNavigation.InputAvailable) return;
-        if (!dialog.Accepting || nav.ManualMovement) { EndAcceptance("玩家移动或停止。"); return; }
+        if (!dialog.Accepting) { EndAcceptance(); return; }
         if (InMovie || gui.GameUiHidden)
         {
             if (!options.AutoHandleScenes) { EndAcceptance(); return; }

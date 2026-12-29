@@ -105,6 +105,29 @@ foreach (var teleport in new[] { true, false })
         Flag(merged, "UseWarps") == soloTickets && Flag(merged, "UseChocoboPorter") == soloTickets,
         "组队禁大水晶，保留城内水晶、个人交通、步行换区和飞行");
 }
+foreach (var mode in Enum.GetValues<FareMode>())
+foreach (var grouped in new[] { false, true })
+foreach (var enabled in new[] { false, true })
+foreach (var pay in new[] { false, true })
+{
+    var normal = new TravelFares(mode, enabled, pay, false);
+    Check(normal.Strategy == mode && normal.Teleport == enabled &&
+        normal.Tickets == (enabled && pay && mode != FareMode.FreeOnly) &&
+        normal.MayCharge(true, grouped) == (enabled && mode != FareMode.FreeOnly && (!grouped || pay)) &&
+        !normal.MayCharge(false, grouped), "按本次组队和付费许可判断跨区行程，城内无扣费风险");
+    var pending = normal with { Unsettled = true };
+    Check(!pending.Teleport && !pending.Tickets && !pending.MayCharge(true, grouped) &&
+        pending.Strategy == FareMode.FreeOnly, "原行程未确认时禁止再次请求传送或购票");
+    var request = TravelGraph.Options(pending.Strategy, true, true, false, pending.Teleport,
+        autoPayFares: pay, party: grouped);
+    object[] fields = [132u, new Vector3(24, 55, 62), 1.2f, true, request];
+    Check(invoke.Invoke(gate, [fields]) is Task { IsCompletedSuccessfully: true }, "未决交通的免费续程 IPC");
+    var merged = apply.Invoke(before, [probe.Received])!;
+    Check(Reserve(merged) == 999_999_999 && !Flag(merged, "UseAetherytes") && !Flag(merged, "UseWarps") &&
+        !Flag(merged, "UseChocoboPorter") && Flag(merged, "UseAethernet") &&
+        Flag(merged, "UseMount") && Flag(merged, "UseFlight") && Flag(probe.Received!, "LandAndDismount"),
+        "未决恢复保留免费城内水晶、地面与飞行，不允许任何收费边");
+}
 foreach (var strategy in Enum.GetValues<FareMode>())
 foreach (var teleport in new[] { false, true })
 {

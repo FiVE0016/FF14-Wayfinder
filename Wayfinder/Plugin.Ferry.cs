@@ -13,7 +13,7 @@ public sealed partial class Plugin
     private long lastDockInput;
     private readonly Queue<FerryLeg> connections = new();
     private FerryLeg? connecting;
-    private bool AllowFerry => options.AutoPayFares && options.FerryFallback && options.Teleport && options.Strategy != FareMode.FreeOnly;
+    private bool AllowFerry => options.FerryFallback && CurrentFares.Tickets;
 
     private void WatchDockWindows()
     {
@@ -109,7 +109,7 @@ public sealed partial class Plugin
             return false;
         }
         nav.StopForInteraction(now);
-        if (!nav.Stopping) { Stop("自有行程已改变，未接管船票。"); return true; }
+        if (!nav.Stopping) { Recover("自有行程已改变，未接管船票。"); return true; }
         ActivateFerry(trip, now);
         Note("已在船员旁停留至少 7.5 秒，等待 MTR 释放本次行程，尚未购票。");
         return true;
@@ -119,6 +119,9 @@ public sealed partial class Plugin
     {
         connections.Clear();
         connecting = null;
+        // A pending stop is not proof that MTR released the ticket.
+        // Keep the guard until the empty dock and balance are rechecked.
+        trip.MayCharge = dockWatch.Pending || ferry.Submitted;
         trip.FerryActive = trip.FerryUsed = true;
         trip.FerrySince = trip.AuditAt = now;
         ferry.Diagnostics = options.Diagnostics;
@@ -163,19 +166,19 @@ public sealed partial class Plugin
     private void FollowFerry(Passage trip, long now)
     {
         if (now - trip.FerrySince > 90_000 || zone != trip.LastArea)
-        { Stop("渡船等待超时或地图变化，停止接续。"); return; }
+        { Recover("渡船等待超时或地图变化，重新核对落点。"); return; }
         if (connecting is { } connection)
         {
             var state = nav.CheckRoute(now, out var reason);
             if (state == TravelState.Moving) return;
-            if (state != TravelState.Arrived) { Stop(reason); return; }
+            if (state != TravelState.Arrived) { Recover(reason); return; }
             nav.Stop();
             dockWatch.Reset();
             ferry.Reset();
             if (!AllowFerry || zone != connection.Territory || !nav.AvailableForTransfer(now) ||
                 selected == null || !run.Current(selected, reader.ReadProgress(selected)) ||
                 !ferry.Inspect(connection, true, out var connectionDock))
-            { Stop("未能核实续程船员、报价或任务，不再付费。"); return; }
+            { Recover("未能核实续程船员、报价或任务，不再付费。"); return; }
             connecting = null;
             trip.FerrySince = now;
             trip.FerryPolling = false;
@@ -188,7 +191,8 @@ public sealed partial class Plugin
             if (!ReadyAfterStop(now)) return;
             if (dockWatch.Leg is not { } leg || !nav.AvailableForTransfer(now) ||
                 !ferry.Inspect(leg, AllowFerry, out var dock) || !dockWatch.Accept(dock))
-            { Stop("停路后未能确认原船员、余额和交互状态，未购票。"); return; }
+            { Recover("停路后未能确认原船员、余额和交互状态，未购票。"); return; }
+            trip.MayCharge = false;
             ferry.Take(leg, dock, now);
             Note(ferry.Status);
             return;
@@ -200,22 +204,22 @@ public sealed partial class Plugin
             if (crystals.ConfirmPending || flags[ConditionFlag.Occupied] ||
                 flags[ConditionFlag.OccupiedInEvent] || flags[ConditionFlag.OccupiedInQuestEvent] ||
                 flags[ConditionFlag.UsingChocoboTaxi] || flags[ConditionFlag.Casting] || gui.GameUiHidden)
-            { Stop("已有其他交互或交通，未接管船票。"); return; }
+            { Recover("已有其他交互或交通，未接管船票。"); return; }
             var distance = Vector3.Distance(position, ferry.BoardingPoint);
-            if (!(distance <= 9f)) { Stop("已离开登船点，未追赶船员。"); return; }
+            if (!(distance <= 9f)) { Recover("已离开登船点，未追赶船员。"); return; }
             if (ride.Mounted || ride.Flying || ride.Transition || ride.Pending)
             {
                 if (!trip.SeenMount || ride.Flying || !nav.AvailableForTransfer(now))
-                { Stop("不满足安全下马条件，未操作坐骑。"); return; }
+                { Recover("不满足安全下马条件，未操作坐骑。"); return; }
                 var landing = ride.Dismount(now);
-                if (landing == TravelState.Blocked) { Stop(ride.Status); return; }
+                if (landing == TravelState.Blocked) { Recover(ride.Status); return; }
                 if (landing != TravelState.Arrived) { Note(ride.Status); return; }
             }
             trip.SeenMount = false;
             if (distance > 2.7f)
             {
                 var moved = nav.Move(position, ferry.BoardingPoint, 2.7f, now);
-                if (moved == TravelState.Blocked) Stop(nav.Status);
+                if (moved == TravelState.Blocked) Recover(nav.Status);
                 else Note("正在步行靠近已核实的船员。");
                 return;
             }
@@ -226,9 +230,13 @@ public sealed partial class Plugin
             trip.FerryPolling = true;
         }
         if (!ReadyAfterStop(now)) return;
-        if (!nav.AvailableForTransfer(now)) { Stop("导航占用或状态未明，已停止渡船交互。"); return; }
+        if (!nav.AvailableForTransfer(now)) { Recover("导航占用或状态未明，等待重新核对渡船。"); return; }
+        // Poll can reset its internal state on failure. Keep the submission
+        // evidence until the entire trip (including connections) is released.
+        trip.MayCharge |= ferry.Submitted;
         var result = ferry.Poll(now);
-        if (result == TravelState.Blocked) { Stop(ferry.Status); return; }
+        trip.MayCharge |= ferry.Submitted;
+        if (result == TravelState.Blocked) { Recover(ferry.Status, uncertain: trip.MayCharge); return; }
         Note(ferry.Status);
         if (result != TravelState.Arrived) return;
         if (zone == trip.Target.Territory && connections.Count == 0) { Resume(now); return; }
@@ -238,14 +246,14 @@ public sealed partial class Plugin
         if (selected == null || !run.Current(selected, reader.ReadProgress(selected)) || ride.Mounted || ride.Transition ||
             ride.Flying || crystals.ConfirmPending || flags[ConditionFlag.Occupied] ||
             flags[ConditionFlag.OccupiedInEvent] || flags[ConditionFlag.OccupiedInQuestEvent])
-        { Stop("已过河，任务或角色尚未就绪，未重新付费。"); return; }
+        { Recover("已过河，任务或角色尚未就绪，未重新付费。", uncertain: true); return; }
         if (connections.TryDequeue(out var connectionLeg))
         {
             var pier = new Objective(connectionLeg.Npc, 0, "续程船员", connectionLeg.Territory, connectionLeg.Source,
                 GoalKind.Talk, 100, "原航线逐段报价");
             if (!AllowFerry || !nav.Launch(pier, false, FareMode.FreeOnly, options.Mount, options.Flight, false, now,
                     afterFerry: true))
-            { Stop("未找到前往下一码头的免费路线。"); return; }
+            { Recover("未找到前往下一码头的免费路线。", uncertain: true); return; }
             trip.FerrySince = now;
             trip.FerryPolling = false;
             connecting = connectionLeg;
@@ -258,7 +266,7 @@ public sealed partial class Plugin
         trip.AuditAt = now;
         if (!nav.Launch(trip.Target, false, FareMode.FreeOnly, options.Mount, options.Flight, false, now,
                 afterFerry: true))
-        { Stop("已过河，但未找到可用的免费续程。"); return; }
+        { Recover("已过河，但未找到可用的免费续程。", uncertain: true); return; }
         Note($"渡船落点已核实，从 {zone} 继续前往 {trip.Target.Territory}，续程不再使用付费交通。");
     }
 }

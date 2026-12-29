@@ -21,7 +21,7 @@ public sealed partial class Plugin
     private static string Stage(Journey j) => j switch
     {
         Journey.Travelling => "寻路中", Journey.Verifying => "核对进度", Journey.Planning => "规划中",
-        Journey.WaitingForUi => "等待界面恢复", Journey.Complete => "已完成", Journey.Paused => "已暂停", _ => "仅分析",
+        Journey.Recovering => "自动恢复中", Journey.WaitingForUi => "等待界面恢复", Journey.Complete => "已完成", Journey.Paused => "已暂停", _ => "仅分析",
     };
 
     private string Region(ushort id)
@@ -89,8 +89,8 @@ public sealed partial class Plugin
         catch (Exception error)
         {
             open = false;
-            Stop("设置界面异常，已停止。");
-            log.Warning("[WAYFINDER] 窗口已关闭。{Type}", error.GetType().Name);
+            log.Warning("[WAYFINDER] 显示异常，已隐藏窗口并保留执行进度。{Type}", error.GetType().Name);
+            return;
         }
         finally { ImGui.PopStyleVar(4); ImGui.PopStyleColor(Palette.Length); }
         if (!open && Executing)
@@ -196,6 +196,7 @@ public sealed partial class Plugin
 
     private string Footer(bool wide)
     {
+        if (recovery.Pending) return recovery.Reason;
         if (hintUntil > Environment.TickCount64) return hint;
         if (selected == null)
         {
@@ -336,7 +337,7 @@ public sealed partial class Plugin
 
     private string StopHelp => options.PluginStopOnly
         ? "已开启仅从插件内停止。点击停止执行或输入 /wf stop 可停止。"
-        : "按 WASD 移动、点击停止执行或输入 /wf stop 可停止。打字时的 WASD 不计入移动。";
+        : "按 WASD 只暂时让出移动，打字不影响任务。点停止执行或输入 /wf stop 可停止。";
 
     private void Records()
     {

@@ -8,6 +8,17 @@ namespace Wayfinder;
 
 internal enum FareMode { Fastest, Cheapest, FreeOnly }
 
+// Derive a fresh policy for each request. An unresolved transfer also rules
+// out a nominally free crystal, which could repeat the same ticket prompt.
+internal readonly record struct TravelFares(FareMode Requested, bool Enabled, bool AutoPay, bool Unsettled)
+{
+    internal FareMode Strategy => Unsettled ? FareMode.FreeOnly : Requested;
+    internal bool Teleport => Enabled && !Unsettled;
+    internal bool Tickets => Teleport && AutoPay && Strategy != FareMode.FreeOnly;
+    internal bool MayCharge(bool remote, bool grouped) =>
+        remote && Teleport && Strategy != FareMode.FreeOnly && (!grouped || AutoPay);
+}
+
 // Let MTR search its own transport graph with the current character's unlocks,
 // fares, accessible exits and flight data. Only per-request overrides are sent.
 internal sealed class TravelGraph

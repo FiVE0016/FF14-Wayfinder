@@ -23,6 +23,7 @@ internal static unsafe class Program
         var options = Activator.CreateInstance(T("Settings"))!;
         T("Settings").GetProperty("Diagnostics", all)!.SetValue(options, false);
         var expedition = Activator.CreateInstance(T("Expedition"))!;
+        Set("recovery", Activator.CreateInstance(T("RecoveryPolicy"))!);
         Set("options", options); Set("run", expedition); Set("history", new Queue<string>());
         Set("filter", ""); Set("journal", Array.CreateInstance(T("QuestEntry"), 0));
         Set("goals", Array.CreateInstance(T("Objective"), 0)); Set("context", "");
@@ -61,7 +62,7 @@ internal static unsafe class Program
             Write(legacy, "FreeAdvance", !advance);
             Write(legacy, "FreeChoices", advance);
             Write(legacy, "AutoHandleScenes", false);
-            Check(Read(legacy, "PluginStopOnly") is false, "默认允许 WASD 移动停止");
+            Check(Read(legacy, "PluginStopOnly") is false, "默认沿用关窗设置，WASD 只暂让移动");
             Write(legacy, "PluginStopOnly", true);
             Write(legacy, "KeepRunningWhenHidden", false);
             Check(Read(legacy, "ContinueChain") is true, "连续执行默认接取后续");

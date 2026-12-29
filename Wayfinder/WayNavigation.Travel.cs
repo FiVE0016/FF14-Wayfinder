@@ -111,14 +111,14 @@ internal sealed partial class WayNavigation
 
     internal TravelState CheckRoute(long now, out string reason)
     {
-        reason = "跨区导航已失去所有权，未重试。";
+        reason = "跨区行程已交还，等待导航空闲。";
         if (selected != NavigationEngine.Realm || local == null || issuedBy == null) return TravelState.Blocked;
         if (local.IsCompleted)
         {
             if (local.IsCompletedSuccessfully) { reason = ""; return TravelState.Arrived; }
             var error = local.Exception?.GetBaseException();
             var code = error?.Data["MappingTheRealm.Code"] as string;
-            reason = local.IsCanceled ? "MTR 行程已取消，不会自动重开。" :
+            reason = local.IsCanceled ? "MTR 行程已取消，重新核对任务和位置。" :
                 $"MTR 未能完成行程（{code ?? error?.GetType().Name ?? "无可用路线"}），未重复发起传送。";
             return TravelState.Blocked;
         }
@@ -127,7 +127,7 @@ internal sealed partial class WayNavigation
             return local.IsCompletedSuccessfully ? TravelState.Arrived : TravelState.Blocked;
         if (navex.Read(nx).Yield || vnav.Read(vnm).Yield)
         {
-            reason = "检测到其他导航服务已占用移动，停止本次路线。";
+            reason = "等待其他导航服务释放移动。";
             return TravelState.Blocked;
         }
         return TravelState.Moving;

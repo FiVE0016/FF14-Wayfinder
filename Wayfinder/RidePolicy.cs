@@ -62,7 +62,7 @@ internal sealed class RidePolicy
         if (terminal) return RideDecision.Stop;
         if (s.Actor == 0 || s.Zone == 0) return Stop("角色或区域不可用。");
         if (s.Manual) return Stop("手动输入或已有动作排队，保留玩家操作。");
-        if (s.Restricted) return Stop("特殊载具、搭乘或借用坐骑，请手动操作。");
+        if (s.Restricted) return Stop("等待特殊载具、搭乘或借用坐骑状态结束。");
         if (requested.HasValue && (actor != s.Actor || zone != s.Zone)) return Stop("骑乘期间角色或区域变化。");
         if (requested.HasValue && requested != mount)
         {
@@ -76,9 +76,9 @@ internal sealed class RidePolicy
             zone = s.Zone;
             start = now;
         }
-        if (reached && s.Mounted != mount) return Stop("骑乘状态已改变，暂停并保留手动操作。");
+        if (reached && s.Mounted != mount) return Stop("骑乘状态已改变，等待核对当前坐骑。");
         if (!reached && (now < start || now - start >= 10000))
-            return Stop("骑乘或着陆未确认，请手动处理。未重复提交。");
+            return Stop("骑乘或着陆未确认，等待角色状态恢复。");
         if (s.Transition) return Wait("等待上下坐骑过渡结束。");
         if (s.Airborne) return Wait("尚未确认着陆，保留坐骑。");
         if (s.Busy || s.Moving || s.Locked) return Wait("等待角色停稳或动作结束。");

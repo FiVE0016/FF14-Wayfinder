@@ -29,6 +29,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
     [
         "SelectYesno", "SelectOk", "SelectYesNo", "Request", "RequestItem", "InputString", "InputNumeric",
         "JournalAccept", "Shop", "SelectString2", "SelectIconString2",
+        "ShopExchangeCurrency", "ShopExchangeItem", "InclusionShop", "CurrencyExchange",
         "ContentsFinderConfirm", "HousingSelectBlock", "RetainerList", "TripleTriad", "Trade",
     ];
 
@@ -102,6 +103,18 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
     {
         Refuse(reason);
         return blocked ? DialogState.NeedsUser : DialogState.Finished;
+    }
+
+    // Keep the binding and one-shot submission guards while the player or
+    // another plugin handles this window. A fresh window still needs proof.
+    private DialogState WaitForWindow(long now, string reason, bool preserveCandidate = false)
+    {
+        seen = responded = true;
+        closed = 0;
+        if (!preserveCandidate) candidate = null;
+        if (!Accepting) observedAt = now;
+        Status = reason;
+        return DialogState.Waiting;
     }
 
     internal enum InputState { Clear, Wait }
@@ -218,6 +231,20 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         (ReadyDialogue(Find("Talk")) || ReadyDialogue(Find("SelectString")) ||
          ReadyDialogue(Find("SelectIconString")) || ReadyDialogue(Find("CutSceneSelectString")) ||
          ReadyDialogue(Find("JournalResult")) || ReadyDialogue(Find("Request")));
+
+    // A visible addon can still own input while fading or between event
+    // flags. Recovery must not redispatch the underlying NPC interaction.
+    internal bool RecoveryWindow => Find("Talk") != null || NonTalkWindow;
+
+    // Talk is also used for movie subtitles and can outlive the menu above
+    // it. Only a ready ordinary page can be rebound by the journey owner.
+    internal bool ResumeTalk => ReadyDialogue(Find("Talk")) && !NonTalkWindow &&
+        Conditions is { } c && !c[ConditionFlag.WatchingCutscene] && !c[ConditionFlag.WatchingCutscene78] &&
+        !c[ConditionFlag.OccupiedInCutSceneEvent];
+
+    private bool NonTalkWindow => Blocker() != null ||
+        Find("SelectString") != null || Find("SelectIconString") != null ||
+        Find("CutSceneSelectString") != null || Find("JournalResult") != null;
 
     private string? Blocker(bool skipRequest = false)
     {
@@ -864,7 +891,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
                     return ConfirmGate(goal, now);
                 if (name == "Request" && !Accepting && !cinematic && handIn && !gui.GameUiHidden)
                     return HandOver(quest, now);
-                return End($"请手动处理当前窗口（{name}）。", true);
+                return WaitForWindow(now, $"等待当前窗口（{name}）处理完毕，随后继续任务。");
             }
             Status = $"等待 Daily Routines 处理 {name}，WAYFINDER 不代点此窗口。";
             return DialogState.Waiting;
@@ -918,7 +945,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         seen = true;
         if (icon != null && text != null || sceneList != null && (icon != null || text != null) ||
             results != null && (icon != null || text != null || sceneList != null || trusted))
-            return End("有多个任务窗口，暂停以避免误选。", true);
+            return WaitForWindow(now, "等待重叠的任务窗口关闭，随后重新核实。");
         var menu = icon != null || text != null || sceneList != null;
         // Talk can linger under SelectString during the transition. Only the
         // option list is considered and no click is ever sent to the old page.
@@ -935,20 +962,13 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         {
             // A manually advanced page may be followed by an enabled category.
             // Re-read the settings and verify the new page from scratch.
-            if (Accepting || !menu && results == null)
-            {
-                candidate = null;
-                if (!plainQuestion) questionRow = -1;
-                observedTalk = null;
-                dialogue?.Break();
-                if (!menu)
-                {
-                    Status = cinematic ? "等待过场对白自然播放。" : "等待手动翻页，随后继续任务。";
-                    observedAt = now;
-                }
-                return DialogState.Waiting;
-            }
-            return End(menu ? "自动选择选项已关闭，请手动选择。" : "请手动确认交付。", true);
+            if (!plainQuestion) questionRow = -1;
+            observedTalk = null;
+            dialogue?.Break();
+            if (menu) return WaitForWindow(now, "等待手动选择选项，随后继续任务。");
+            if (results != null) return WaitForWindow(now, "等待手动确认交付，随后核对任务进度。");
+            observedAt = now;
+            return WaitForWindow(now, cinematic ? "等待过场对白自然播放。" : "等待手动翻页，随后继续任务。");
         }
         var changedExternally = false;
         if (menu || results != null)
@@ -982,10 +1002,11 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
             candidate = null;
             if (unverified == 0) unverified = now;
             if (now - unverified < 3500) return DialogState.Waiting;
-            if (Diagnostics?.Invoke() != false)
+            const string waiting = "等待手动处理归属不明的窗口，随后重新核实任务。";
+            if (Status != waiting && Diagnostics?.Invoke() != false)
                 log.Information("[WAYFINDER] 任务 {Quest} 阶段 {Seq} 对话归属拒绝 {Window} · {Evidence}，接取 {Accepting}，近期对白 {Talk}，对白同屏 {Overlap}。",
                     quest.Id, quest.Sequence, unit->NameString, evidence, Accepting, storyAt != 0, talk != null);
-            return End("无法确认当前对话属于本次任务和对象，已交还操作。", true);
+            return Accepting ? End("无法确认当前对话属于本次接取。", true) : WaitForWindow(now, waiting);
         }
         unverified = 0;
         if (Stalled(Accepting, pages, reading ? now - LastProgress : now - started, now - LastProgress))
@@ -1001,7 +1022,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
             if (choice < 0)
             {
                 if (choice == -2 && now - submitted <= 4000) return DialogState.Waiting;
-                return End("选项无法唯一核实、涉及费用或需要决定剧情，请手动选择。", true);
+                return WaitForWindow(now, "选项无法唯一核实、涉及费用或需要决定剧情，等待手动选择。");
             }
         }
         else if (results == null)
@@ -1010,7 +1031,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
             fingerprint = PageHash(box);
             if (last != (title, fingerprint)) questionRow = -1;
             if (fingerprint == 0)
-                return now - submitted > 6500 ? End("未读取到有效对话文本，未尝试盲点。", true) : DialogState.Waiting;
+                return now - submitted > 6500 ? WaitForWindow(now, "等待有效对白或手动翻页。") : DialogState.Waiting;
         }
         else fingerprint = 1;
 
@@ -1052,7 +1073,9 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         }
         if (last == current || menu && menus.Contains(fingerprint) || results != null && completeSent ||
             reply is { } answer && answers?.Reserve(answer) != true)
-            return now - submitted > 4500 ? End("界面未变化，已停止重复点击。", true) : DialogState.Waiting;
+            return now - submitted > 4500
+                ? WaitForWindow(now, "等待已提交的窗口变化，未重复点击。", preserveCandidate: true)
+                : DialogState.Waiting;
 
         if (results != null && PrepareReward((AddonJournalResult*)results, quest, goal, now) is { } reward)
             return reward;
@@ -1062,7 +1085,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
             storyAt = 0;
             questionRow = -1;
             menus.Add(fingerprint);
-            if (!SubmitMenu(unit, sceneList, choice)) return End("剧情选项已变化，未提交。", true);
+            if (!SubmitMenu(unit, sceneList, choice)) return WaitForWindow(now, "剧情选项已变化，等待重新核实。");
             dialogue?.Answered(reply, anchor, goal.Name.Trim(), anchor >= 0 && changedQuestioner);
             Status = $"已提交核实过的第 {choice + 1} 项，等待游戏反馈。";
         }
@@ -1070,7 +1093,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         {
             completeSent = true;
             if (!Complete((AddonJournalResult*)results, quest, goal))
-                return End("交付对象或确认按钮已变化，未重复操作。", true);
+                return WaitForWindow(now, "交付对象或确认按钮已变化，等待手动处理。");
             Status = "已请求提交任务，等待游戏确认。";
         }
         else
@@ -1420,12 +1443,12 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
                 return End("任务、职业或奖励窗口已变化，未提交。", true);
             if (result->CompleteButton != null && result->CompleteButton->IsEnabled) return null;
             return now - selection.At < 6000 ? DialogState.Waiting :
-                End("奖励选择未获确认，未重复领取。", true);
+                WaitForWindow(now, "等待确认奖励选择，未重复领取。", preserveCandidate: true);
         }
         if (!QuestRewards.TrySelect(result, row, Data, job, out var reason))
         {
             Status = reason;
-            return now - changed < 6000 ? DialogState.Waiting : End(reason, true);
+            return now - changed < 6000 ? DialogState.Waiting : WaitForWindow(now, reason, preserveCandidate: true);
         }
         rewardChoice = (quest.Id, window, job, now);
         changed = submitted = now;
@@ -1452,23 +1475,22 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
 
     private DialogState ConfirmGate(Objective goal, long now)
     {
-        if (gateSent) return now - submitted <= 6000 ? DialogState.Waiting :
-            End("入口确认窗口未关闭，未重复提交。", true);
+        if (gateSent) return WaitForWindow(now, "等待入口确认窗口关闭，未重复提交。");
         var window = Find("SelectYesno");
         if (now - started > 12000 || !Nearby(goal, true, out _, out _) ||
             Protected.Any(name => name != "SelectYesno" && name != "SelectYesNo" && Find(name) != null) ||
             Find("JournalResult") != null || Find("SelectString") != null || Find("SelectIconString") != null)
-            return End("入口状态已变化，未确认传送。", true);
+            return WaitForWindow(now, "等待手动处理当前窗口，未确认传送。");
         if (!ReadyDialogue(window)) return DialogState.Waiting;
         var prompt = (AddonSelectYesno*)window;
         var text = NodeText(prompt->PromptText);
-        if (!AreaGate.Confirm(goal, text)) return End("确认框与本次区域入口不符，未操作。", true);
+        if (!AreaGate.Confirm(goal, text)) return WaitForWindow(now, "确认框与本次区域入口不符，等待手动处理。");
         var current = ("SelectYesno", HashCode.Combine(window->Id, text));
         if (candidate != current) { candidate = current; changed = now; return DialogState.Waiting; }
         if (!Stable(false, now - changed, now - submitted)) return DialogState.Waiting;
         gateSent = seen = true;
         submitted = now;
-        if (!PressButton(window, prompt->YesButton)) return End("区域入口确认按钮不可用。", true);
+        if (!PressButton(window, prompt->YesButton)) return WaitForWindow(now, "区域入口确认按钮不可用，等待手动处理。");
         Status = goal.Kind == GoalKind.Talk ? $"已确认剧情入口，等待进入区域 {goal.GateTo}。" :
             $"已请求{goal.Name}，等待换区。";
         return DialogState.Progress;
@@ -1483,19 +1505,19 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         if (fw == null || !Current(quest) || !InEvent || !ReadyDialogue(window) || Blocker(true) != null ||
             Find("JournalResult") != null || Find("SelectString") != null || Find("SelectIconString") != null ||
             Find("CutSceneSelectString") != null || Find("Talk") != null)
-            return End("物品窗口归属不明确，请手动交付。", true);
+            return WaitForWindow(now, "等待核实物品窗口或手动交付。");
         var request = (AddonRequest*)window;
         var button = request->HandOverButton;
-        if (requestSent) return now - submitted <= 4500 ? DialogState.Waiting : End("物品窗口未关闭，未重复提交。", true);
+        if (requestSent) return WaitForWindow(now, "等待物品窗口关闭，未重复提交。");
         if (!RequiredItems(quest.Id, fw->EventState1.EventId.Id, fw->EventState2.EventId.Id,
                 request->EntryCount, button != null && button->IsEnabled))
-            return End("物品未放齐或无法确认任务，请手动放入并核对。", true);
+            return WaitForWindow(now, "等待物品放齐并核实当前任务。");
         var current = ("Request", HashCode.Combine(window->Id, request->EntryCount));
         if (candidate != current) { candidate = current; changed = now; return DialogState.Waiting; }
         if (!Stable(false, now - changed, now - submitted)) return DialogState.Waiting;
         requestSent = seen = true;
         submitted = now;
-        if (!PressButton(window, button)) return End("物品交付按钮暂不可用。", true);
+        if (!PressButton(window, button)) return WaitForWindow(now, "物品交付按钮暂不可用，等待手动处理。");
         Status = "已提交本任务已放齐的物品，等待游戏反馈。";
         return DialogState.Progress;
     }

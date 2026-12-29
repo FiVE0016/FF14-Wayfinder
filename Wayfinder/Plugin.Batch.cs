@@ -7,6 +7,7 @@ public sealed partial class Plugin
 {
     private AcceptedBatch? batch;
     private long nextBatch;
+    private readonly HashSet<uint> deferredFollows = [];
     private (uint Id, byte Sequence) checkedDuty;
     private bool requiresDuty;
 
@@ -19,8 +20,8 @@ public sealed partial class Plugin
                     data.GetExcelSheet<TerritoryType>(), name => data.GetExcelSheet<Lumina.Excel.RawRow>(null, name));
             checkedDuty = (item.Id, item.Sequence);
         }
-        if (!requiresDuty || run.Active && (dialog.Active || dialog.InEvent || dialog.OpenDialogue ||
-            crystals.ConfirmPending || ferry.Occupied || dialog.AcceptanceBlocker() != null)) return false;
+        if (!requiresDuty || run.Active && (dialog.Active || dialog.InEvent || dialog.RecoveryWindow ||
+            crystals.ConfirmPending || ferry.Occupied)) return false;
         FinishBatchItem(now, false, $"阶段 {item.Sequence} 需要进入副本或对战区域，保留任务。");
         return true;
     }
@@ -64,6 +65,7 @@ public sealed partial class Plugin
         ResetAcceptance();
         run.Clear();
         hintUntil = 0;
+        deferredFollows.Clear();
         batch = queue;
         nextBatch = 0;
         Note($"开始连续执行列表内的 {queue.Total} 项已接任务。");
@@ -112,34 +114,41 @@ public sealed partial class Plugin
         if (batch is not { } queue) return false;
         var loading = flags[ConditionFlag.BetweenAreas] || flags[ConditionFlag.BetweenAreas51];
         var current = identity.ContentId;
-        if (flags[ConditionFlag.LoggingOut] || !loading && !client.IsLoggedIn ||
-            current != 0 && current != queue.Owner || queue.Map && !MapActive ||
-            client.IsPvP || flags[ConditionFlag.BoundByDuty] || flags[ConditionFlag.BoundByDuty56] ||
-            flags[ConditionFlag.BoundByDuty95] || flags[ConditionFlag.InDeepDungeon] || flags[ConditionFlag.Unconscious])
+        if (current != 0 && current != queue.Owner)
         {
-            Stop("角色、任务模式或活动状态已改变，停止列表执行。");
+            Stop("角色已更换，停止列表执行。");
             return true;
         }
-        if (!loading && current == 0) return true;
+        if (!loading && (current == 0 || !client.IsLoggedIn || flags[ConditionFlag.LoggingOut] ||
+            client.IsPvP || flags[ConditionFlag.BoundByDuty] || flags[ConditionFlag.BoundByDuty56] ||
+            flags[ConditionFlag.BoundByDuty95] || flags[ConditionFlag.InDeepDungeon] || flags[ConditionFlag.Unconscious]))
+            return true;
         if (queue.Launched)
         {
             if (run.QuestId != queue.Current.Id || chosen != queue.Current.Id)
-            { Stop("当前任务已改变，列表执行已停止。"); return true; }
+            {
+                // Never advance a different quest under the queue's ownership.
+                ResetInputs();
+                run.Clear();
+                queue.Launched = false;
+                nextBatch = now + 500;
+                Note("当前任务发生变化，重新核对列表中的任务。");
+                return true;
+            }
             if (run.Active) return false;
             if (run.State == Journey.Complete)
                 FinishBatchItem(now, true, "游戏已确认任务完成。");
-            else Stop(run.Status);
+            else Recover(run.Status);
             return true;
         }
         if (loading || current == 0 || client.TerritoryType is 0 or > ushort.MaxValue ||
             !WayNavigation.InputAvailable || objects.LocalPlayer is not { } actor) return true;
         var input = dialog.ReadInput();
-        if (nav.ManualMovement)
-        { Stop("收到 WASD 移动输入，停止列表执行。"); return true; }
+        if (nav.ManualMovement) { nextBatch = now + 500; return true; }
         if (now < nextBatch || input != QuestInteraction.InputState.Clear) return true;
         nextBatch = now + 200;
-        if (Unsafe(false) != null || actor.IsCasting || dialog.OpenDialogue || dialog.InEvent ||
-            dialog.AcceptanceBlocker() != null || crystals.ConfirmPending || ferry.Occupied ||
+        if (Unsafe(false) != null || actor.IsCasting || dialog.InEvent || dialog.RecoveryWindow ||
+            crystals.ConfirmPending || ferry.Occupied ||
             !nav.FreeForInteraction(now))
         {
             Note("等待当前操作结束，再继续任务列表。");
@@ -177,7 +186,7 @@ public sealed partial class Plugin
             return !completed && selected != null && run.Current(selected, stamp) && DeferDuty(now, selected);
         }
         if (nav.Running) nav.Stop();
-        if (batch.Missing(now) && !dialog.InEvent && !dialog.OpenDialogue && dialog.AcceptanceBlocker() == null)
+        if (batch.Missing(now) && !dialog.InEvent && !dialog.RecoveryWindow)
             FinishBatchItem(now, false, "未确认任务仍在已接列表中。");
         return true;
     }
@@ -185,10 +194,9 @@ public sealed partial class Plugin
     private void RouteFailure(long now, string reason, bool exhausted)
     {
         if (exhausted && BatchActive && !ride.Transition && !ride.Flying && !dialog.InEvent &&
-            !dialog.OpenDialogue && !crystals.ConfirmPending && !ferry.Occupied &&
-            dialog.AcceptanceBlocker() == null && !nav.ManualMovement)
+            !dialog.RecoveryWindow && !crystals.ConfirmPending && !ferry.Occupied && !nav.ManualMovement)
             FinishBatchItem(now, false, reason);
-        else Stop(reason);
+        else Recover(reason, uncertain: crystals.ConfirmPending || UnsettledTravel);
     }
 
     private bool DeferBatchStep(long now, Decision step, ulong stamp)

@@ -107,6 +107,33 @@ Check(CutsceneGate.SensitiveQuestion("消耗 500 金币？", "好的", "不用")
     !CutsceneGate.SensitiveQuestion("如何作答？", "我想试试", "还有别的办法吗？"),
     "普通消费确认、是非按钮与剧情回答分开");
 var key = new MovieKey(quest, 21, 512, 123);
+var manualGate = new CutsceneGate();
+var manualKey = new MovieKey(70828, -1, 0, 42);
+Check(manualGate.ManualPrompt(question, false) && manualGate.ManualPrompt(question, true) &&
+    !manualGate.ManualPrompt("该如何回答？", false), "玩家手动打开跳过提示时等待，正常剧情选项仍交给选项逻辑");
+Check(!manualGate.TryRequest(manualKey, false, 1000), "关闭自动跳过时不发起请求");
+manualGate.YieldPrompt(manualKey.Quest, manualKey.Scene, manualKey.Movie);
+manualGate.LostEntry();
+Check(!manualGate.Pending && !manualGate.TryAnswer(70828, -1, 42, 31, 31, 0, 1700) &&
+    !manualGate.TryRequest(manualKey, true, 2000) &&
+    !manualGate.TryRequest(manualKey with { Callback = 89 }, true, 3000),
+    "玩家主动打开跳过提示后，不代答，也不因回调重建而重开原提示");
+Check(!manualGate.TryRequest(key, true, 3100) && manualGate.TryRequest(key, true, 3500),
+    "其他片段重新核实后仍能跳过");
+manualGate.PromptClosed();
+Check(manualGate.Pending && !manualGate.TryAnswer(quest, 21, 123, 31, 31, 0, 3600),
+    "原生窗口未显示时允许等待，首次显示先核实");
+manualGate.PromptClosed();
+Check(!manualGate.Pending && !manualGate.TryAnswer(quest, 21, 123, 31, 31, 0, 4000) &&
+    !manualGate.TryRequest(key, true, 4600), "玩家已处理确认窗口后，不重复点击或重新请求");
+manualGate.Reset();
+Check(!manualGate.TryRequest(manualKey, true, 4800) && manualGate.TryRequest(manualKey, true, 5300),
+    "退出过场后清除用户上次处理的提示");
+Check(!manualGate.ManualPrompt(question, true) && manualGate.ManualPrompt(question, false) &&
+    manualGate.ManualPrompt(sheet.GetRow(5882).Text.ToString(), true), "仅自己的请求且仍允许跳过时才继续核实原生窗口");
+manualGate.YieldPrompt(70828, -1, 0);
+Check(!manualGate.Pending && !manualGate.TryAnswer(70828, -1, 42, 31, 31, 0, 6000),
+    "跳过等待期间关闭自动跳过，撤销代答资格");
 var gate = new CutsceneGate();
 Check(!gate.TryRequest(key, false, 1000) && !gate.TryRequest(key, false, 3000), "关闭自动跳过");
 Check(!gate.TryRequest(key with { Callback = 0 }, true, 3080), "禁止跳过的场景");

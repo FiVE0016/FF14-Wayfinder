@@ -244,7 +244,7 @@ internal sealed unsafe class FerryTransfer(IDataManager data, IObjectTable objec
     {
         if (leg is not { } info || ticket is not { } fare) return TravelState.Blocked;
         if (Unsafe() || now - start > 90_000)
-            return Pause("场景变化或候船超时，已停止，不再次购票。");
+            return Pause("场景变化或候船超时，核对原行程，不再次购票。");
         if (Loading() || objects.LocalPlayer is not { } me)
         {
             if (sent == 0) return Pause("交互前场景变化，未购票。");
@@ -289,7 +289,7 @@ internal sealed unsafe class FerryTransfer(IDataManager data, IObjectTable objec
             obj.BaseId != info.Npc || obj.GameObjectId != npc || obj.Address == 0 ||
             sent == 0 && !obj.IsTargetable || !(Vector3.DistanceSquared(obj.Position, BoardingPoint) <= 1) ||
             !(Vector3.Distance(me.Position, obj.Position) <= (handedOff != 0 ? 8f : 3.5f)))
-            return Pause("船员、距离或窗口状态不符，保留手动操作。");
+            return Pause("船员、距离或窗口状态不符，等待核对现场。");
         if (!Funds(info, out var current) || balance != current) return Pause("余额变化或低于保留额度，未重复购票。");
         if (sent == 0)
         {

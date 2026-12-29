@@ -638,4 +638,70 @@ for (ulong stamp = 2; stamp <= 65; stamp++)
     Step(e, t + 450, stamp, []);
 }
 Check(e.Active && e.Steps == 64, "连续执行不会因为累计确认 60 次而停止");
+// Manual intervention and an arbitrary map change are not a step.
+foreach (var mode in new[] { RouteMode.Continuous, RouteMode.OneStep, RouteMode.Lead })
+{
+    var pausedRun = new Expedition();
+    pausedRun.Start(q, 1, 132, mode, 1000);
+    pausedRun.Hold(q.Id, mode, "等待用户操作");
+    Check(pausedRun.Active && pausedRun.State == Journey.Recovering && Step(pausedRun, 600000).Intent == Intent.Wait,
+        "恢复期间不提交陈旧动作 " + mode);
+    Check(!pausedRun.ResumeHeld(null, 0, 140, 700000, false) &&
+        !pausedRun.ResumeHeld(q with { Id = 68310 }, 2, 140, 700100, false) &&
+        !pausedRun.ResumeHeld(q, 0, 140, 700200, false) && pausedRun.Active, "任务未确认不动 " + mode);
+    Check(pausedRun.ResumeHeld(q, 1, 140, 700300, false) && pausedRun.Active && pausedRun.Steps == 0 &&
+        pausedRun.Locked == null && pausedRun.Current(q, 1), "换地图按原任务重新规划 " + mode);
+    pausedRun.Hold(q.Id, mode, "等待手动操作");
+    Check(pausedRun.ResumeHeld(q2, 2, 140, 702000, false) && pausedRun.Steps == 1 &&
+        pausedRun.Active == (mode == RouteMode.Continuous), "手动做完一步保留原模式 " + mode);
+}
+{
+    var pausedRun = new Expedition();
+    pausedRun.Hold(q.Id, RouteMode.Continuous, "等待游戏恢复");
+    Check(pausedRun.ResumeHeld(q, 1, 132, 3000, false) && pausedRun.Steps == 0, "启动时读不到日志，恢复后首次确认不算推进");
+    pausedRun.Hold(q.Id, RouteMode.Continuous, "等待手动交付");
+    Check(pausedRun.ResumeHeld(null, 0, 132, 5000, true) && pausedRun.State == Journey.Complete && !pausedRun.Active,
+        "手动交付后按游戏完成标志接续");
+    pausedRun = Start();
+    pausedRun.Hold(q.Id, RouteMode.Continuous, "等待");
+    pausedRun.Pause("主动停止");
+    Check(!pausedRun.ResumeHeld(q2, 2, 132, 9000, false) && !pausedRun.Active, "主动停止清掉恢复资格");
+}
+{
+    var recovery = new RecoveryPolicy();
+    var key = new RecoveryPolicy.Scope(7, q.Id, false, 1);
+    var plain = new RecoveryPolicy.Snapshot(132, q.Sequence, 1, false);
+    recovery.Hold(key, 1000, "付款未确认", true, false);
+    Check(recovery.AvoidCharge(key) && !recovery.AvoidCharge(key with { Step = 2 }) &&
+        !recovery.AvoidCharge(key with { Actor = 8 }) && !recovery.AvoidCharge(key with { Issuer = true }),
+        "未确认费用不重扣，限定角色、任务和步骤");
+    Check(!recovery.Ready(plain, 4400, true) && !recovery.Ready(plain, 4500, true), "等待原行程结果");
+    recovery.Wait();
+    Check(!recovery.Ready(plain, 5200, true) && !recovery.Ready(plain with { Stamp = 2 }, 5800, true) &&
+        recovery.Ready(plain with { Stamp = 2 }, 6400, true), "手动交互和进度波动后要求稳定记录");
+    recovery.Released();
+    Check(recovery.AvoidCharge(key) && !recovery.Pending, "恢复后无重复付款");
+    for (int n = 0; n < 6; n++)
+    {
+        recovery.Hold(key, 8000, "让出手动操作", false, false);
+        Check(!recovery.Defer, "人工接管不算失败");
+        recovery.Released();
+    }
+    for (int n = 1; n <= 3; n++)
+    {
+        recovery.Hold(key, 10000, "重试", false, true);
+        Check(recovery.Defer == (n == 3), "批量重试计数 " + n);
+        recovery.Released();
+    }
+    recovery.Hold(key with { Step = 2 }, 12000, "任务阶段变化", false, true);
+    Check(!recovery.Defer, "下一阶段独立计数");
+    var missing = new RecoveryPolicy.Snapshot(132, 0, 0, false);
+    for (var t = 13000; t <= 21000; t += 500)
+        Check(!recovery.Ready(missing, t, true), "日志缺失不当成完成");
+    Check(recovery.NoJournal, "批量连续缺失可暂放");
+    recovery.Wait();
+    Check(!recovery.NoJournal && !recovery.Ready(missing, 30000, true), "等待玩家期间不累计失败");
+    recovery.Clear();
+    Check(!recovery.AvoidCharge(key) && !recovery.Ready(plain, 32000, true), "停止后清空排程");
+}
 Console.WriteLine($"PASS WayfinderEngine · {count} 项");
