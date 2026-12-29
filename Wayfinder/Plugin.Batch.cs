@@ -1,0 +1,185 @@
+using Dalamud.Game.ClientState.Conditions;
+using Lumina.Excel.Sheets;
+
+namespace Wayfinder;
+
+public sealed partial class Plugin
+{
+    private AcceptedBatch? batch;
+    private long nextBatch;
+
+    private bool BatchActive => batch != null;
+    private string BatchStatus => batch?.Status ?? "";
+
+    private void StartBatch()
+    {
+        if (run.Active || BatchActive || MapActive || disposed) return;
+        if (identity.ContentId == 0 || objects.LocalPlayer is not { } player ||
+            player.EntityId != owner || client.TerritoryType != zone)
+        {
+            hint = "等待当前角色和任务列表刷新。";
+            hintUntil = Environment.TickCount64 + 4000;
+            next = 0;
+            return;
+        }
+        BeginBatch(journal.Where(Matches), false);
+    }
+
+    private void StartMapBatch(QuestEntry[] items)
+    {
+        if (run.Active || BatchActive || !MapActive || disposed) return;
+        BeginBatch(items, true);
+    }
+
+    private void BeginBatch(IEnumerable<QuestEntry> items, bool map)
+    {
+        var queue = new AcceptedBatch(identity.ContentId, items, map);
+        if (queue.Total == 0)
+        {
+            if (map) MapBatchFinished([]);
+            else
+            {
+                hint = "当前筛选范围内没有已接任务。";
+                hintUntil = Environment.TickCount64 + 4000;
+            }
+            return;
+        }
+        ResetAcceptance();
+        run.Clear();
+        hintUntil = 0;
+        batch = queue;
+        nextBatch = 0;
+        Note($"开始连续执行列表内的 {queue.Total} 项已接任务。");
+    }
+
+    // Moving to another item never abandons a quest or resets its game progress.
+    // Only a positive game completion is counted. Keep blocked IDs for map mode.
+    private void FinishBatchItem(long now, bool completed, string reason)
+    {
+        if (batch is not { } queue) return;
+        var title = queue.Current.Name;
+        if (run.Active)
+        {
+            ResetInputs();
+            run.Pause(reason, completed);
+        }
+        queue.Finish(completed);
+        Note($"{(completed ? "已完成" : "暂放")}「{title}」 · {reason}");
+        if (queue.Done)
+        {
+            batch = null;
+            var summary = $"列表执行结束，已完成 {queue.Completed} 项，暂放 {queue.Deferred.Count} 项。";
+            Note(summary);
+            hint = summary;
+            hintUntil = now + 10000;
+            if (queue.Map && MapActive) MapBatchFinished([.. queue.Deferred]);
+            return;
+        }
+        nextBatch = now + 500;
+    }
+
+    // Between quests we still own the queue, but never the previous dialogue.
+    // Wait for its final UI and any navigation lease to be released.
+    private bool UpdateBatch(long now)
+    {
+        if (batch is not { } queue) return false;
+        var loading = flags[ConditionFlag.BetweenAreas] || flags[ConditionFlag.BetweenAreas51];
+        var current = identity.ContentId;
+        if (flags[ConditionFlag.LoggingOut] || !loading && !client.IsLoggedIn ||
+            current != 0 && current != queue.Owner || queue.Map && !MapActive ||
+            client.IsPvP || flags[ConditionFlag.BoundByDuty] || flags[ConditionFlag.BoundByDuty56] ||
+            flags[ConditionFlag.BoundByDuty95] || flags[ConditionFlag.InDeepDungeon] || flags[ConditionFlag.Unconscious])
+        {
+            Stop("角色、任务模式或活动状态已改变，停止列表执行。");
+            return true;
+        }
+        if (!loading && current == 0) return true;
+        if (queue.Launched)
+        {
+            if (run.QuestId != queue.Current.Id || chosen != queue.Current.Id)
+            { Stop("当前任务已改变，列表执行已停止。"); return true; }
+            if (run.Active) return false;
+            if (run.State == Journey.Complete)
+                FinishBatchItem(now, true, "游戏已确认任务完成。");
+            else Stop(run.Status);
+            return true;
+        }
+        if (loading || current == 0 || client.TerritoryType is 0 or > ushort.MaxValue ||
+            !WayNavigation.InputAvailable || objects.LocalPlayer is not { } actor) return true;
+        var input = dialog.ReadInput();
+        if (WayNavigation.ManualMovement() || input == QuestInteraction.InputState.Takeover)
+        { Stop("收到手动操作，停止列表执行。"); return true; }
+        if (now < nextBatch || input != QuestInteraction.InputState.Clear) return true;
+        nextBatch = now + 200;
+        if (Unsafe(false) != null || actor.IsCasting || dialog.OpenDialogue || dialog.InEvent ||
+            dialog.AcceptanceBlocker() != null || crystals.ConfirmPending || ferry.Occupied ||
+            !nav.FreeForInteraction(now))
+        {
+            Note("等待当前操作结束，再继续任务列表。");
+            return true;
+        }
+        var snapshot = reader.ReadJournal();
+        var item = snapshot.FirstOrDefault(q => q.Id == queue.Current.Id);
+        if (item == null || reader.ReadProgress(item) == 0)
+        {
+            if (!queue.Missing(now)) return true;
+            var done = item == null && reader.Completed(queue.Current.Id);
+            FinishBatchItem(now, done, done ? "游戏已确认任务完成。" : "已接列表中未找到可执行的任务。");
+            return true;
+        }
+        queue.Present();
+        owner = actor.EntityId;
+        zone = (ushort)client.TerritoryType;
+        position = actor.Position;
+        journal = snapshot;
+        Select(item.Id);
+        queue.Launched = true;
+        StartChecked(RouteMode.Continuous);
+        return true;
+    }
+
+    private bool BatchJournalGap(long now, ulong stamp, bool completed)
+    {
+        if (batch == null) return false;
+        if (stamp != 0 || completed)
+        {
+            batch.Present();
+            return false;
+        }
+        if (nav.Running) nav.Stop();
+        if (batch.Missing(now) && !dialog.InEvent && !dialog.OpenDialogue && dialog.AcceptanceBlocker() == null)
+            FinishBatchItem(now, false, "未确认任务仍在已接列表中。");
+        return true;
+    }
+
+    private void RouteFailure(long now, string reason, bool exhausted)
+    {
+        if (exhausted && BatchActive && !ride.Transition && !ride.Flying && !dialog.InEvent &&
+            !dialog.OpenDialogue && !crystals.ConfirmPending && !ferry.Occupied &&
+            dialog.AcceptanceBlocker() == null && !WayNavigation.ManualMovement() &&
+            dialog.ReadInput() != QuestInteraction.InputState.Takeover)
+            FinishBatchItem(now, false, reason);
+        else Stop(reason);
+    }
+
+    private bool DeferBatchStep(long now, Decision step, ulong stamp)
+    {
+        if (batch is not { } queue || !run.Active) return false;
+        if (step.Intent == Intent.Travel && step.Goal is { } target && target.Territory != zone &&
+            data.GetExcelSheet<TerritoryType>().GetRowOrDefault(target.Territory) is { } area &&
+            (area.ContentFinderCondition.RowId != 0 || area.IsPvpZone))
+        {
+            FinishBatchItem(now, false, "目标在副本或对战区域。");
+            return true;
+        }
+        var waiting = step.Intent == Intent.Wait && run.State is (Journey.AwaitProgress or Journey.Planning or Journey.Travelling) &&
+            selected != null && run.Current(selected, stamp) && !dialog.InEvent && !dialog.OpenDialogue &&
+            !nav.Running && !nav.Stopping && !dialog.Active && !ride.Transition &&
+            (run.State == Journey.Planning || !ride.Mounted && !ride.Flying) &&
+            dialog.AcceptanceBlocker() == null && !crystals.ConfirmPending && !ferry.Occupied;
+        if (!queue.Stalled(now, run.Steps, waiting)) return false;
+        FinishBatchItem(now, false, run.State == Journey.AwaitProgress ?
+            "到达标记后仍需其他任务条件。" : "暂未找到可以继续的任务目标。");
+        return true;
+    }
+}

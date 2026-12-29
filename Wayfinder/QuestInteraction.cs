@@ -284,6 +284,92 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         return true;
     }
 
+    internal static bool JournalHasRoom()
+    {
+        var manager = QuestManager.Instance();
+        if (manager == null) return false;
+        foreach (ref readonly var slot in manager->NormalQuests)
+            if (slot.QuestId == 0) return true;
+        return false;
+    }
+
+    // Used only after the player explicitly starts a whole-map batch.
+    // An ordinary acceptance watcher never requests a quest on its own.
+    internal bool RequestOffer(CatalogQuest entry, Objective issuer)
+    {
+        if (Active || InEvent || OpenDialogue || UnsafeScene() || Blocker() != null || OtherQuest(entry.Id) ||
+            ReadInput() != InputState.Clear || entry.Issuer != issuer.DataId || !JournalHasRoom() ||
+            !ResolveTarget(issuer, out var native, out _)) return false;
+        var target = TargetSystem.Instance();
+        if (target == null || TargetSystem.MemberFunctionPointers.InteractWithObject == null) return false;
+        target->InteractWithObject(native, false);
+        return true;
+    }
+
+    internal OfferAction OfferStep(OfferSession step, long now, bool advance, bool rapid)
+    {
+        if (UnsafeScene() || ReadInput() != InputState.Clear || step.Submitted) return OfferAction.Waiting;
+        var quest = step.Quest;
+        var native = OfferEvent();
+        if (native != 0 && native != quest.Id) return OfferAction.Conflict;
+        if (objects.LocalPlayer is not { } actor || Vector3.DistanceSquared(actor.Position, step.Issuer.Position) > 64 ||
+            objects.SearchById(step.Issuer.ObjectId) is { } obj && obj.BaseId != quest.Issuer) return OfferAction.Conflict;
+        if (Find("JournalResult") != null || Blocker() is { } block && block != "JournalAccept")
+            return OfferAction.Conflict;
+        var window = Find("JournalAccept");
+        if (ReadyDialogue(window))
+        {
+            var offer = (AddonJournalAccept*)window;
+            var title = NodeText(offer->QuestTitleText);
+            if (title.Length == 0) return OfferAction.Waiting;
+            if (!step.Matches(title, native)) return OfferAction.Conflict;
+            var key = HashCode.Combine(window->Id, title);
+            if (!JournalHasRoom() || !step.Ready("offer", key, now)) return OfferAction.Waiting;
+            return PressButton(window, offer->AcceptButton) ?
+                step.Sent(OfferAction.Accepted, key, now) : OfferAction.Waiting;
+        }
+        if (window != null || !InEvent) return OfferAction.Waiting;
+        var icon = Find("SelectIconString");
+        var text = Find("SelectString");
+        if (icon != null || text != null)
+        {
+            if (icon != null && text != null || Find("CutSceneSelectString") != null) return OfferAction.Conflict;
+            var menu = icon != null ? icon : text;
+            if (!ReadyDialogue(menu)) return OfferAction.Waiting;
+            var popup = icon != null ? &((AddonSelectIconString*)icon)->PopupMenu.PopupMenu :
+                &((AddonSelectString*)text)->PopupMenu.PopupMenu;
+            if (popup->List == null || popup->EntryNames == null || popup->EntryCount is < 1 or > 32 ||
+                popup->List->GetItemCount() != popup->EntryCount) return OfferAction.Waiting;
+            var names = new string[popup->EntryCount];
+            var fingerprint = new HashCode();
+            for (int i = 0; i < names.Length; ++i)
+            {
+                var label = popup->EntryNames[i];
+                if (label.Value == null) return OfferAction.Waiting;
+                names[i] = Normalize(MemoryHelper.ReadSeStringNullTerminated((nint)label.Value).TextValue);
+                fingerprint.Add(names[i]);
+            }
+            var index = UniqueChoice(quest.Name, names);
+            if (index < 0 || popup->List->GetItemDisabledState(index)) return OfferAction.Waiting;
+            var key = fingerprint.ToHashCode();
+            if (!step.Ready("menu", key, now)) return OfferAction.Waiting;
+            AtkValue value = new() { Type = AtkValueType.Int, Int = index };
+            menu->FireCallback(1, &value, true);
+            return step.Sent(OfferAction.Selected, key, now);
+        }
+        var box = Find("Talk");
+        if (!ReadyDialogue(box) || !advance && !rapid || step.Issuer.Name.Length == 0) return OfferAction.Waiting;
+        var talk = (AddonTalk*)box;
+        var speaker = NodeText(talk->AtkTextNode220);
+        var body = NodeText(talk->AtkTextNode228);
+        if (speaker != step.Issuer.Name && body != step.Issuer.Name) return OfferAction.Waiting;
+        var page = PageHash(talk);
+        if (page == 0 || !step.Ready("talk", page, now) ||
+            !rapid && now - step.LastAction < ReadingTime(Math.Max(speaker.Length, body.Length)))
+            return OfferAction.Waiting;
+        return Advance(box, page) ? step.Sent(OfferAction.Advanced, page, now) : OfferAction.Waiting;
+    }
+
     internal bool Begin(QuestEntry quest, Objective goal, long now)
     {
         if (active != null) return false;

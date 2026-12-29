@@ -52,7 +52,7 @@ public sealed partial class Plugin
         if (disposed) return;
         if (!open)
         {
-            if (run.Active || dialog?.Accepting == true) dialog?.CaptureMouse(ImGui.GetIO().WantCaptureMouse);
+            if (Executing || dialog?.Accepting == true) dialog?.CaptureMouse(ImGui.GetIO().WantCaptureMouse);
             return;
         }
         var em = ImGui.GetFontSize();
@@ -92,7 +92,7 @@ public sealed partial class Plugin
             log.Warning("[WAYFINDER] 窗口已关闭。{Type}", error.GetType().Name);
         }
         finally { ImGui.PopStyleVar(4); ImGui.PopStyleColor(Palette.Length); }
-        if (!open && run.Active)
+        if (!open && Executing)
         {
             if (options.KeepRunningWhenHidden) HideWindow();
             else Stop("已关闭窗口，本次操作停止。");
@@ -102,25 +102,32 @@ public sealed partial class Plugin
     private void HideWindow()
     {
         open = false;
-        if (run.Active) Note("已隐藏窗口，任务继续。输入 /wf 重新打开，/wf stop 停止。");
+        if (Executing) Note("已隐藏窗口，任务继续。输入 /wf 重新打开，/wf stop 停止。");
     }
 
     private void Contents(float em)
     {
         var wide = ImGui.GetContentRegionAvail().X > 36 * em;
         Masthead(em);
-        var reserve = run.Active ? 2.75f * em : page == View.Quests ? 4.35f * em : 0;
+        if (MapActive || BatchActive) QueueLine(em);
+        var reserve = Executing || page == View.Map ? 2.75f * em : page == View.Quests ? 6.8f * em : 0;
         var h = Math.Max(em * 6, ImGui.GetContentRegionAvail().Y - reserve);
         if (page != View.Quests)
         {
-            ImGui.BeginChild(page == View.Settings ? "##settings" : "##records", new Vector2(0,h), true);
+            ImGui.BeginChild(page switch
+            {
+                View.Settings => "##settings", View.All => "##allQuests",
+                View.Map => "##mapQuests", _ => "##records"
+            }, new Vector2(0,h), true);
             try
             {
                 if (page == View.Settings) SettingsPage(em);
+                else if (page is View.Map or View.All) CatalogPage(page == View.Map, em);
                 else Records();
             }
             finally { ImGui.EndChild(); }
-            if (run.Active) StopButton(em);
+            if (Executing) StopButton(em);
+            else if (page == View.Map) MapButton(em);
             return;
         }
         if (wide)
@@ -143,7 +150,7 @@ public sealed partial class Plugin
             Details();
         }
         finally { ImGui.EndChild(); }
-        if (run.Active) StopButton(em);
+        if (Executing) StopButton(em);
         else
         {
             var reason = Footer(wide);
@@ -166,6 +173,13 @@ public sealed partial class Plugin
             try { RunButton(RouteMode.Continuous, -1, em); }
             finally { ImGui.PopStyleColor(); }
 
+            ImGui.BeginDisabled(!journal.Any(Matches));
+            try
+            {
+                if (ImGui.Button("自动完成列表内所有任务", new Vector2(-1, 2.05f * em))) StartBatch();
+            }
+            finally { ImGui.EndDisabled(); }
+            if (ImGui.IsItemHovered()) ImGui.SetTooltip("按当前搜索结果依次连续执行，沿用传送、费用与交付设置。暂时做不了的保留在日志里。");
             ImGui.SetNextWindowSizeConstraints(new Vector2(15 * em, 5 * em), new Vector2(23 * em, 17 * em));
             if (ImGui.BeginPopup("##pickQuest"))
             {
@@ -232,7 +246,7 @@ public sealed partial class Plugin
         Help("只读取当前角色已接取的普通任务。选择任务只更新预览，不会启动角色。执行期间先停止再切换。");
         ImGui.SetNextItemWidth(-1);
         var count = 0;
-        ImGui.BeginDisabled(run.Active);
+        ImGui.BeginDisabled(Executing);
         try
         {
             var term = filter;
@@ -325,6 +339,7 @@ public sealed partial class Plugin
         if (history.Count == 0) ImGui.TextDisabled("尚未开始。");
         foreach (var item in history.Reverse()) ImGui.TextWrapped(item);
         Section("使用说明");
+        ImGui.TextWrapped("已接任务支持按搜索结果批量执行。「当前地图」按接取地统计，自动执行覆盖整张地图，不受浏览筛选影响。");
         ImGui.TextWrapped("选择一项已接任务，查看地点和判断依据。「仅带路」到达后停止，「单步执行」推进一次任务进度，「连续执行」仅继续已选任务。");
         ImGui.TextWrapped("查看任务或在目标旁交互无需寻路插件。地面寻路优先 Navex，其次 vnavmesh，最后 MappingTheRealm（MTR）。请在卫月插件安装器中搜索并启用可用的导航插件。");
         ImGui.TextWrapped("飞行、水域、骑着坐骑出发和完整跨区需要 MTR。没有 MTR 时，跨区需要有符合费用策略的直达水晶。");
@@ -400,7 +415,7 @@ public sealed partial class Plugin
 
     private void Save(Settings updated)
     {
-        if (run.Active) return;
+        if (Executing) return;
         updated.Upgrade();
         try
         {

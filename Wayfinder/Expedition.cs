@@ -579,3 +579,59 @@ internal sealed class Expedition
         return new(Intent.Wait, Locked, message);
     }
 }
+
+// A batch is a frozen ordered set of journal IDs. Live progress and targets
+// are read again for each launch. No input or client object survives a switch.
+internal sealed class AcceptedBatch
+{
+    private readonly QuestEntry[] items;
+    private int index;
+    private int step;
+    private long? missingSince, idleSince, sampled;
+    internal ulong Owner { get; }
+    internal bool Map { get; }
+    internal bool Launched { get; set; }
+    internal int Total => items.Length;
+    internal int Completed => index - Deferred.Count;
+    internal List<uint> Deferred { get; } = [];
+    internal bool Done => index >= Total;
+    internal QuestEntry Current => items[index];
+    internal string Status => $"列表 {Math.Min(index + 1, Total)}/{Total} · 完成 {Completed} · 暂放 {Deferred.Count}";
+
+    internal AcceptedBatch(ulong owner, IEnumerable<QuestEntry> entries, bool map)
+    {
+        Owner = owner;
+        Map = map;
+        items = owner == 0 ? [] : entries.Where(q => q.Id is > 0x10000 and <= 0x1ffff && q.Sequence != 0)
+            .DistinctBy(q => q.Id).ToArray();
+    }
+
+    internal void Present() => missingSince = null;
+    internal bool Missing(long now)
+    {
+        missingSince ??= now;
+        return now - missingSince >= 4000;
+    }
+
+    internal bool Stalled(long now, int steps, bool waiting)
+    {
+        // Time spent in combat, loading, an active conversation or a suspended
+        // client is not idle time. Require consecutive eligible observations.
+        if (!waiting || step != steps || sampled == null || now - sampled.Value > 1500)
+            idleSince = null;
+        step = steps;
+        sampled = now;
+        if (!waiting) return false;
+        idleSince ??= now;
+        return now - idleSince >= 15000;
+    }
+
+    internal void Finish(bool completed)
+    {
+        if (Done) return;
+        if (!completed) Deferred.Add(Current.Id);
+        index++;
+        Launched = false;
+        sampled = idleSince = missingSince = null;
+    }
+}

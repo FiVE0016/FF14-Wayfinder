@@ -154,7 +154,7 @@ public sealed partial class Plugin : IDisposable
             case "start": Start(RouteMode.Continuous); return;
             default:
                 Open();
-                if (arg.Length > 0 && !run.Active) Filter(arg.Length > 80 ? arg[..80] : arg);
+                if (arg.Length > 0 && !run.Active && !BatchActive && !MapActive) Filter(arg.Length > 80 ? arg[..80] : arg);
                 break;
         }
     }
@@ -211,7 +211,7 @@ public sealed partial class Plugin : IDisposable
     private void Start(RouteMode mode)
     {
         Open();
-        if (run.Active || disposed) return;
+        if (run.Active || BatchActive || MapActive || disposed) return;
         try { StartChecked(mode); }
         catch (Exception error)
         {
@@ -222,7 +222,7 @@ public sealed partial class Plugin : IDisposable
 
     private void StartChecked(RouteMode mode)
     {
-        if (selected == null || chosen == 0 || !Matches(selected)) { Stop("请先选择一项已接任务。"); return; }
+        if (selected == null || chosen == 0 || !BatchActive && !Matches(selected)) { Stop("请先选择一项已接任务。"); return; }
         var defer = options.AutoHandleScenes && (InMovie || gui.GameUiHidden) ||
             mode != RouteMode.Lead && dialog.OpenDialogue && !gui.GameUiHidden && !InMovie;
         if (Unsafe(defer, allowMovie: defer) is { } blocked) { Stop(blocked); return; }
@@ -294,6 +294,8 @@ public sealed partial class Plugin : IDisposable
 
     private void Stop(string reason)
     {
+        batch = null;
+        if (MapActive) StopMap();
         if (acceptance.Introducing) stoppedOffer = (identity.ContentId, acceptance.Quest);
         ResetAcceptance();
         ResetInputs();
@@ -580,8 +582,11 @@ public sealed partial class Plugin : IDisposable
         var now = Environment.TickCount64;
         try
         {
-            if (!initialized || open || run.Active || acceptance.Active)
+            UpdateCatalog(now);
+            if (!initialized || open || run.Active || BatchActive || MapActive || acceptance.Active)
                 daily.Poll(now, options.CoordinateDaily, options.Diagnostics);
+            if (MapActive && !BatchActive) { UpdateMap(now); return; }
+            if (BatchActive && UpdateBatch(now)) return;
             // Independent of the preview refresh and the visibility of /wf.
             if (!run.Active && (options.WatchOffers || acceptance.Watching))
                 ObserveAcceptance(now);
@@ -710,9 +715,11 @@ public sealed partial class Plugin : IDisposable
                 return;
             }
             if (!ReadyAfterStop(now)) return;
+            var completed = selected == null && reader.Completed(chosen);
+            if (BatchJournalGap(now, stamp, completed)) return;
             var revision = run.Revision;
             var step = run.Tick(selected, stamp,
-                selected == null && reader.Completed(chosen), zone, position, goals, now,
+                completed, zone, position, goals, now,
                 requireLanding: initialMount != 0 && !ride.InWater, awaitingReply: dialog.AwaitingReply,
                 reachable: dialog.CanReach);
             if (revision != run.Revision)
@@ -732,6 +739,7 @@ public sealed partial class Plugin : IDisposable
                 nav.StopForInteraction(now);
                 if (!ReadyAfterStop(now)) return;
             }
+            if (DeferBatchStep(now, step, stamp)) return;
             if (run.State == Journey.AwaitProgress && run.Mode != RouteMode.Lead && selected != null &&
                 step.Intent == Intent.Wait && step.Goal is { Kind: GoalKind.Special } actionTarget &&
                 run.Current(selected, stamp) && PerformEmote(selected, actionTarget, now)) return;
@@ -740,7 +748,8 @@ public sealed partial class Plugin : IDisposable
                 case Intent.Travel when step.Goal is { } goal:
                     if (step.Adjust && !ride.InWater && !ride.Mounted && !ride.Flying && !ride.Transition)
                     {
-                        if (nav.Move(position, goal, now, adjust: true) == TravelState.Blocked) Stop(nav.Status);
+                        if (nav.Move(position, goal, now, adjust: true) == TravelState.Blocked)
+                            RouteFailure(now, nav.Status, nav.Exhausted);
                         else Note(nav.Status);
                     }
                     else Travel(goal, now);
@@ -789,7 +798,7 @@ public sealed partial class Plugin : IDisposable
         }
         catch (Exception error)
         {
-            if (run.Active) Stop("数据读取异常，已停止本次操作。");
+            if (run.Active || BatchActive || MapActive) Stop("数据读取异常，已停止本次操作。");
             else { ResetAcceptance(); nextAcceptance = now + 5000; }
             context = "暂时无法核对游戏数据。";
             next = now + 5000;

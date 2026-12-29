@@ -17,9 +17,9 @@ internal sealed unsafe partial class QuestReader
 
     internal readonly record struct RequiredEmote(Site Target, uint EmoteId, string Name, uint UnlockLink);
 
-    // Match only the instruction in the current TODO. Never use dialogue, quest description,
-    // command strings or quest script constants (MOTION_ACTION is not an Emote row ID).
-    internal static string? EmoteInstruction(string? text, string? actor)
+    // Only the current TODO supplies an action. A SYSTEM hint can link an
+    // alias to an independently resolved target, never supply a new action.
+    internal static string? EmoteInstruction(string? text, string? actor, Func<string, bool>? confirmAlias = null)
     {
         if (text is not { Length: > 0 and <= 128 } || string.IsNullOrWhiteSpace(actor)) return null;
         var m = Regex.Match(text,
@@ -27,7 +27,25 @@ internal sealed unsafe partial class QuestReader
             RegexOptions.CultureInvariant);
         if (!m.Success) return null;
         var npc = m.Groups["npc"].Value;
-        return npc == actor || npc.EndsWith("的" + actor, StringComparison.Ordinal) ? m.Groups["e"].Value : null;
+        var name = m.Groups["e"].Value;
+        return npc == actor || npc.EndsWith("的" + actor, StringComparison.Ordinal) ||
+            confirmAlias?.Invoke(name) == true ? name : null;
+    }
+
+    internal static bool SystemEmote(string text, string actor, string action)
+    {
+        if (text.Length is 0 or > 1024 || string.IsNullOrWhiteSpace(actor) || string.IsNullOrWhiteSpace(action))
+            return false;
+        foreach (var sentence in text.Split(['。', '！', '？', '\r', '\n'], StringSplitOptions.TrimEntries))
+        {
+            if (sentence.Length < 2 || sentence[0] is not ('对' or '向')) continue;
+            var body = sentence.AsSpan(1);
+            if (!body.StartsWith(actor, StringComparison.Ordinal)) continue;
+            body = body[actor.Length..];
+            if (body.StartsWith($"使用情感动作“{action}”", StringComparison.Ordinal) ||
+                body.StartsWith($"做“{action}”的情感动作", StringComparison.Ordinal)) return true;
+        }
+        return false;
     }
 
     internal static RequiredEmote? FindEmote(Quest row, byte sequence, Site[] sites, ExcelSheet<Level> levels,
@@ -74,7 +92,20 @@ internal sealed unsafe partial class QuestReader
                     if (token.Type != ReadOnlySePayloadType.Text) return null;
                 text = value.ToString();
             }
-            if (EmoteInstruction(text, npcName(s.BaseId)) is not { } name) return null;
+            var actor = npcName(s.BaseId);
+            if (string.IsNullOrWhiteSpace(actor)) return null;
+            bool ConfirmAlias(string action)
+            {
+                var prefix = $"TEXT_{row.Id}_SYSTEM_";
+                foreach (var line in lines)
+                {
+                    if (!line.ReadStringColumn(0).ToString().StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (SystemEmote(line.ReadStringColumn(1).ToString(), actor, action)) return true;
+                }
+                return false;
+            }
+            if (EmoteInstruction(text, actor, ConfirmAlias) is not { } name) return null;
             RequiredEmote? result = null;
             foreach (var e in emotes)
             {

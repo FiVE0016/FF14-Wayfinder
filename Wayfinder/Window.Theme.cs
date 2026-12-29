@@ -5,7 +5,7 @@ namespace Wayfinder;
 
 public sealed partial class Plugin
 {
-    private enum View { Quests, Settings, Records }
+    private enum View { Quests, All, Map, Settings, Records }
     private View page;
 
     private static readonly (ImGuiCol Slot, Vector4 Value)[] Palette =
@@ -50,13 +50,13 @@ public sealed partial class Plugin
     {
         var p = ImGui.GetCursorScreenPos();
         var width = ImGui.GetContentRegionAvail().X;
-        var wide = width >= 34 * em;
+        var wide = width >= 45 * em;
         var height = (wide ? 3.65f : 2.35f) * em;
         var art = ImGui.GetWindowDrawList();
         var center = p + new Vector2(height * .5f);
         var gap = ImGui.GetStyle().ItemSpacing.X;
-        var tab = wide ? 4.9f * em : (width - 2 * gap) / 3;
-        var start = wide ? width - 3 * tab - 2 * gap : 0;
+        var tab = wide ? 5.4f * em : (width - 4 * gap) / 5;
+        var start = wide ? width - 5 * tab - 4 * gap : 0;
         var rose = center + new Vector2(height * .5f + .60f * em, 0);
         if (wide)
         {
@@ -91,14 +91,18 @@ public sealed partial class Plugin
             var pad = new Vector2(height * .045f);
             art.AddImage(emblem.Handle, p + pad, p + new Vector2(height) - pad, Vector2.Zero, Vector2.One, 0xFFFFFFFF);
         }
-        var state = passage != null ? (passage.CrossZone ? "跨区行程" : "本区行程") : Stage(run.State);
+        var state = passage != null ? (passage.CrossZone ? "跨区行程" : "本区行程") : MapActive && !BatchActive ? "地图任务" : BatchActive && !run.Active ? "批量执行" : Stage(run.State);
         ImGui.SetCursorScreenPos(rose - new Vector2(0, (wide ? 1.16f : .5f) * em));
         ImGui.TextColored(Gold, "W A Y F I N D E R");
         ImGui.SetCursorScreenPos(wide ? rose + new Vector2(0, .23f * em)
             : p + new Vector2(width - 5.2f * em, height * .5f - .5f * em));
         ImGui.TextColored(run.Active ? Teal : Violet, wide ? $"{state}   ·   {journal.Length} 项" : state);
         ImGui.SetCursorScreenPos(p + new Vector2(start, wide ? height * .5f - em : height));
-        PageTab("任务", View.Quests, tab, em);
+        PageTab("已接任务", View.Quests, tab, em);
+        ImGui.SameLine();
+        PageTab("全部任务", View.All, tab, em);
+        ImGui.SameLine();
+        PageTab("当前地图", View.Map, tab, em);
         ImGui.SameLine();
         PageTab("设置", View.Settings, tab, em);
         ImGui.SameLine();
@@ -112,6 +116,7 @@ public sealed partial class Plugin
     private void PageTab(string label, View target, float width, float em)
     {
         var active = page == target;
+        ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(0, ImGui.GetStyle().FramePadding.Y));
         ImGui.PushStyleColor(ImGuiCol.Button, active ? new Vector4(.19f,.14f,.30f,1) : Vector4.Zero);
         ImGui.PushStyleColor(ImGuiCol.Text, active ? Violet : Quiet);
         try
@@ -124,7 +129,7 @@ public sealed partial class Plugin
                 ImGui.GetWindowDrawList().AddLine(new(lo.X,hi.Y), hi, 0xFFEE9FAD, 2);
             }
         }
-        finally { ImGui.PopStyleColor(2); }
+        finally { ImGui.PopStyleColor(2); ImGui.PopStyleVar(); }
     }
 
     private static void Section(string text)

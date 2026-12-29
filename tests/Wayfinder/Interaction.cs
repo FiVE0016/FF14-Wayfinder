@@ -9,6 +9,7 @@ internal static partial class Program
 {
     private static void Acceptance()
     {
+        EmoteAliases();
         Check(MayRecheck(GoalKind.Talk, false, false, false, false), "普通空交互交还给行程重查");
         Check(!MayRecheck(GoalKind.Talk, false, false, true, false) &&
             !MayRecheck(GoalKind.Talk, false, false, false, true) &&
@@ -121,6 +122,21 @@ internal static partial class Program
         Check(dialog.Accepting && dialog.Active, "被动接续不依赖任何点击或主动交互");
         dialog.Reset();
         Check(!dialog.Accepting && !dialog.Active, "清理接取状态后主动执行不继承权限");
+    }
+
+    private static void EmoteAliases()
+    {
+        const string todo = "对粗俗的市民做“质疑”的情感动作";
+        const string actor = "粗俗的珲族";
+        const string hint = "目标在前方。\n对粗俗的珲族使用情感动作“质疑”赶走他们。";
+        string? Match(string task, string evidence) => QuestReader.EmoteInstruction(task, actor,
+            action => QuestReader.SystemEmote(evidence, actor, action));
+        Check(QuestReader.EmoteInstruction(todo, actor) == null && Match(todo, hint) == "质疑",
+            "别称只在同一系统提示明确要求对已知角色做同一动作时成立");
+        Check(Match(todo, "请勿对粗俗的珲族使用情感动作“质疑”。") == null &&
+            Match(todo, "对粗俗的珲族同伴使用情感动作“质疑”。") == null &&
+            Match(todo, "对粗俗的珲族使用情感动作“激励”。") == null &&
+            Match("和粗俗的市民对话", hint) == null, "排除否定句、相似名字、其他动作和普通对话");
     }
 
     private static void Interaction()

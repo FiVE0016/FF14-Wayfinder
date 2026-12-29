@@ -46,6 +46,9 @@ internal sealed partial class WayNavigation : IDisposable
     internal bool Running => selected != NavigationEngine.None;
     internal bool Stopping => arrivalStop.HasValue;
     internal bool GroundLeg => zone != 0;
+    // Valid for the Blocked result of the last Move. Cancellation, lost
+    // ownership and invalid inputs must never authorize automatic switching.
+    internal bool Exhausted { get; private set; }
 
     private INavigationDriver GroundDriver => selected == NavigationEngine.Navex ? navex : vnav;
     private string GroundName => selected == NavigationEngine.Navex ? "Navex" : "vnavmesh";
@@ -286,6 +289,7 @@ internal sealed partial class WayNavigation : IDisposable
     internal TravelState Move(Vector3 player, Vector3 destination, float tolerance, long now, bool approach = false,
         bool adjust = false)
     {
+        Exhausted = false;
         if (disposed || Stopping) return TravelState.Blocked;
         try
         {
@@ -482,7 +486,12 @@ internal sealed partial class WayNavigation : IDisposable
         }
         Release();
         standIndex = 0;
-        if (++retries > 2) return Halt(reason + "，已达到重算上限");
+        if (++retries > 2)
+        {
+            var result = Halt(reason + "，已达到重算上限");
+            Exhausted = true;
+            return result;
+        }
         waitStart = now;
         retryAt = now + 900;
         Status = $"{reason}，准备重算（{retries}/2）";
@@ -569,6 +578,7 @@ internal sealed partial class WayNavigation : IDisposable
 
     private void StopCore(long? arrival)
     {
+        Exhausted = false;
         if (Running) Release(arrival);
         crossing = settling = null;
         crossedAt = settledAt = 0;

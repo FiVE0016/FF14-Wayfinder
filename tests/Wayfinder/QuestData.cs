@@ -6,6 +6,90 @@ namespace Wayfinder.OfflineTests;
 
 internal static partial class Program
 {
+    private static void CatalogCoverage(GameData game, ExcelSheet<Quest> quests)
+    {
+        var npcs = game.Excel.GetSheet<ENpcResident>();
+        var objects = game.Excel.GetSheet<EObjName>();
+        var entries = quests.Select(q => QuestCatalog.Describe(q, npcs, objects))
+            .OfType<QuestCatalog.Entry>().ToDictionary(e => e.Item.Id);
+        Check(entries.Count > 5000 && entries.Values.All(e => e.Item.Id == e.Row.RowId &&
+            e.Item.Territory != 0 && e.Item.Name.Length != 0 && e.Item.Issuer != 0 && e.Item.IssuerLevel != 0),
+            "国服任务索引保留有名称、接取地和发放人的有效任务");
+        Check(!entries.ContainsKey(66023) && !entries.ContainsKey(66964) && !entries.ContainsKey(66965),
+            "下架但仍留有任务表的三条旧任务不进入完成率");
+        var p = new QuestCatalog.Profile(38, 100, 1, 3, 5, 1, 16, 1186);
+        CatalogQuest? Item(uint id, QuestCatalog.Profile state, HashSet<uint>? completed = null,
+            Dictionary<uint, byte>? accepted = null, uint icon = 0) =>
+            QuestCatalog.Evaluate(entries[id], state, entries, completed ?? [], accepted ?? [], [], icon);
+        var target = Item(70701, p, [70473]);
+        Check(target is { CanOffer: true, Territory: 1186, Issuer: 1051389, Level: 90 } &&
+            target.Position != default && target.Name == "映射人心的小巷", "同步等级不限制高等级角色，按接取地归属");
+        Check(Item(70701, p) is { CanOffer: false } && Item(70701, p with { Level = 85 }, [70473]) is { CanOffer: false } &&
+            Item(70701, p with { Job = 8 }, [70473]) is { CanOffer: false }, "前置、等级和职业影响当前可接，不从统计分母移除");
+        Check(Item(70701, p with { Expansion = 4 }, [70473]) == null &&
+            Item(70701, p, [70701]) is { Completed: true, Accepted: false, CanOffer: false } &&
+            Item(70701, p, [], new() { [70701] = 1 }) is { Completed: false, Accepted: true, CanOffer: false },
+            "资料片上限和实际完成、接取状态分别处理");
+        var repeat = entries.Values.First(e => e.Item.Repeatable).Item.Id;
+        Check(Item(repeat, p, [repeat], new() { [repeat] = 1 }) is
+            { Accepted: true, Completed: true, CanOffer: false }, "重复任务仅占一条，已完成和再次接受可以并存");
+        Check(Item(70709, p, [70480]) is { CanOffer: false } && Item(70709, p, [70480, 70690]) is { CanOffer: true },
+            "全部前置必须同时满足");
+        Check(QuestCatalog.Prerequisites(quests.GetRow(65564), [65659], []) &&
+            !QuestCatalog.Prerequisites(quests.GetRow(65564), [], []), "任一前置按分支判断");
+        Check(QuestCatalog.Prerequisites(quests.GetRow(67916), [], new() { [67915] = 2 }) &&
+            !QuestCatalog.Prerequisites(quests.GetRow(67916), [], new() { [67915] = 1 }),
+            "首项前置只要求中间阶段时不必先完成整个任务");
+        Check(Item(65575, p) == null && Item(66130, p) != null && Item(65713, p) == null &&
+            Item(65789, p) != null && Item(65821, p) == null && Item(65792, p) != null,
+            "起始城市与职业互斥分支递归过滤，合流任务仍保留");
+        Check(Item(66968, p, [66969]) == null && Item(66968, p, [], new() { [66970] = 1 }) == null,
+            "已经接取或完成的互斥任务排除其他分支");
+        Check(QuestCatalog.MarkerId(70701, 5165) == 70701 && QuestCatalog.MarkerId(0, 5165) == 70701 &&
+            QuestCatalog.MarkerId(70701, 70702) == 0 && QuestCatalog.MarkerId(0, 0) == 0,
+            "同一发放人多个任务时严格核对标记编号");
+        var first = entries[70701].Item with { CanOffer = true };
+        var second = first with { Id = 70702, Accepted = true, CanOffer = false };
+        var prior = first with { Id = 70703, Completed = true, Repeatable = true };
+        var locked = first with { Id = 70704, CanOffer = false };
+        var other = first with { Id = 70705, Territory = 399 };
+        CatalogQuest[] all = [first, second, prior, locked, other];
+        var sweep = new MapSweep(7, first.Territory);
+        QuestEntry[] journal = [new(70702, second.Name, 2), new(70705, other.Name, 1)];
+        Check(sweep.SameOwner(7) && !sweep.SameOwner(9) && sweep.Accepted(all, journal) is [{ Id: 70702 }],
+            "地图只提交原地图发放的未完成任务，切换角色不续接");
+        sweep.EndRound([70702], [70702]);
+        Check(sweep.Deferred == 1 && sweep.Completed == 0 && sweep.Accepted(all, journal).Length == 0,
+            "暂放项目保留在日志且本轮不循环");
+        Check(sweep.Next(all, journal, default, 399)?.Id == 70701 && sweep.TryOffer(70701) &&
+            !sweep.TryOffer(70701) && sweep.Next(all, journal, default, 399) == null,
+            "途中跨区仍用启动地图，过滤重复任务、已提交和暂不可接项");
+        sweep.EndRound([70701], []);
+        Check(sweep.Completed == 1 && sweep.Next([.. all, locked with { CanOffer = true }], journal, default, 399)?.Id == locked.Id,
+            "完成前置后检查新解锁的后续任务");
+        var offer = new OfferSession(first, new(first.Issuer, 10, first.IssuerName, first.Territory,
+            first.Position, GoalKind.Talk, 100, "地图接取"), 100);
+        Check(!offer.Matches("无关任务", 70701) && !offer.Matches(first.Name, 70702) &&
+            offer.Matches(first.Name, 0) && offer.Matches(first.Name, 70701), "标题与事件必须指向同一任务");
+        Check(!offer.Ready("menu", 6, 200) && !offer.Ready("menu", 7, 710) &&
+            offer.Ready("menu", 7, 1300), "接取菜单重排需重新确认");
+        offer.Sent(OfferAction.Selected, 7, 1300);
+        Check(!offer.Ready("menu", 7, 2000) && !offer.Ready("offer", 8, 2100) &&
+            offer.Ready("offer", 8, 2600), "选择任务标题后允许接取但不重复选单");
+        offer.Sent(OfferAction.Accepted, 8, 2600);
+        Check(!offer.Ready("offer", 8, 4000) && !offer.Ready("offer", 8, 5000), "接取请求只提交一次");
+        var catalog = new QuestCatalog();
+        catalog.SetOwner(7);
+        var generation = catalog.Version;
+        catalog.SetOwner(7);
+        Check(catalog.Version == generation && !catalog.Ready, "同一角色不反复丢弃快照");
+        catalog.SetOwner(8);
+        catalog.SetOwner(0);
+        Check(catalog.Version == generation + 2 && !catalog.Ready && catalog.Rows.Length == 0,
+            "切换角色与登出不保留完成记录");
+    }
+
+
     private static void CheckSheets(string path)
     {
         using var game = new GameData(path, new LuminaOptions
@@ -16,6 +100,7 @@ internal static partial class Program
         var quests = game.Excel.GetSheet<Quest>();
         ExcelSheet<RawRow> ReadScript(string name) => game.Excel.GetSheet<RawRow>(null, name);
         string? NpcName(uint id) => game.Excel.GetSheet<ENpcResident>().GetRowOrDefault(id)?.Singular.ToString();
+        CatalogCoverage(game, quests);
         Examples(quests, levels);
         Rewards(game);
         QuestReader.Site[] Recipient(uint id, byte seq)
@@ -482,6 +567,10 @@ internal static partial class Program
         ExcelSheet<RawRow> TaskSheet(string name) => game.Excel.GetSheet<RawRow>(null, name);
         var actionSites = QuestReader.Resolve(dwarfTask, 2, levelRows, TaskSheet, ActorName);
         var emotes = game.Excel.GetSheet<Emote>();
+        var alley = quests.GetRow(70701);
+        var residents = QuestReader.Resolve(alley, 3, levelRows, TaskSheet, ActorName);
+        Check(QuestReader.FindEmote(alley, 3, residents, levelRows, TaskSheet, ActorName, emotes) is
+            { EmoteId: 12, Target.BaseId: 1051391 }, "任务要求中的市民与实际角色称呼不同时用系统提示核实动作");
         Check(QuestReader.FindEmote(dwarfTask, 2, actionSites, levelRows, TaskSheet, ActorName, emotes) is
             { EmoteId: 6, Name: "加油", Target.BaseId: 1030817 }, "在正确阶段核对动作表和目标发放人");
         Check(QuestReader.FindEmote(dwarfTask, 1, actionSites, levelRows, TaskSheet, ActorName, emotes) == null &&

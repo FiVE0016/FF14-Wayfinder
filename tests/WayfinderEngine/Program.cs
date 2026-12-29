@@ -9,6 +9,43 @@ void Check(bool ok, string description)
 }
 
 var q = new QuestEntry(68309, "购物高手", 1);
+{
+    var extra = new QuestEntry(68310, "仍在列表", 4);
+    var hidden = new QuestEntry(68311, "未命中", 2);
+    var ledger = new List<QuestEntry> { q, extra, hidden, q with { Sequence = 4 }, q with { Id = 0 }, extra with { Sequence = 0 } };
+    var jobs = new AcceptedBatch(7, ledger.Where(item => item != hidden), false);
+    ledger.Clear();
+    ledger.Add(hidden);
+    Check(jobs.Owner == 7 && !jobs.Map && jobs.Total == 2 && jobs.Current == q && !jobs.Launched,
+        "只按点击时可见的已接顺序去重，过滤未登记和无效条目，不追加新接任务");
+    Check(!jobs.Missing(10) && !jobs.Missing(3800), "任务日志短暂中断并不消耗列表项");
+    jobs.Present();
+    Check(!jobs.Missing(5000) && jobs.Missing(9000), "任务持续不在日志才允许暂放");
+    jobs.Present();
+    jobs.Launched = true;
+    for (var t = 9000; t < 23000; t += 500)
+        Check(!jobs.Stalled(t, 1, true), "给任务标记保留出现时间");
+    Check(!jobs.Stalled(60000, 1, true) && !jobs.Stalled(60500, 1, false),
+        "读图、战斗、窗口或移动的时长均不计为无进度");
+    for (var t = 61000; t < 76000; t += 500)
+        Check(!jobs.Stalled(t, 1, true), "恢复后重新观察");
+    Check(!jobs.Stalled(76000, 2, true), "真实进度变化后重新计算等待时间");
+    for (var t = 77000; t < 91000; t += 1000)
+        Check(!jobs.Stalled(t, 2, true), "下一步保留自动恢复机会");
+    Check(jobs.Stalled(91000, 2, true), "持续无法定位可暂放，推进队列");
+    jobs.Finish(false);
+    Check(!jobs.Launched && !jobs.Done && jobs.Current == extra && jobs.Completed == 0 &&
+        jobs.Deferred.SequenceEqual([q.Id]) && !jobs.Stalled(91100, 2, true), "暂放不算完成，下一项不继承等待计时");
+    jobs.Finish(true);
+    jobs.Finish(true);
+    Check(jobs.Done && jobs.Completed == 1 && jobs.Deferred.Count == 1, "列表末尾不循环，不重复计数");
+    Check(new AcceptedBatch(0, [q], false).Done && new AcceptedBatch(1, [], true).Done, "没有有效角色或空队列时不启动");
+    var mapJobs = new AcceptedBatch(7, [q, extra], true);
+    mapJobs.Finish(true);
+    mapJobs.Finish(false);
+    Check(mapJobs.Map && mapJobs.Done && mapJobs.Completed == 1 && mapJobs.Deferred.SequenceEqual([extra.Id]),
+        "地图批次仅交还未完成的已接任务编号");
+}
 var npc = new Objective(1000001, 72, "目标", 132, new(60, 22, 80), GoalKind.Talk, 92, "测试");
 var remote = npc.Position + Vector3.UnitX * 10;
 {

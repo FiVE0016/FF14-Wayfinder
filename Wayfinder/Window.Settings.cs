@@ -13,9 +13,9 @@ public sealed partial class Plugin
 
     private void SettingsPage(float em)
     {
-        if (run.Active) ImGui.TextColored(Warning, "任务执行中，停止后可调整设置。");
+        if (Executing) ImGui.TextColored(Warning, "任务执行中，停止后可调整设置。");
         if (saveIssue.Length != 0) ImGui.TextColored(Warning, saveIssue);
-        ImGui.BeginDisabled(run.Active);
+        ImGui.BeginDisabled(Executing);
         try
         {
             var columns = ImGui.GetContentRegionAvail().X >= 39 * em;

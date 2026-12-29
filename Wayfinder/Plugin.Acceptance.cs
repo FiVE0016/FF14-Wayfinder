@@ -43,7 +43,7 @@ public sealed partial class Plugin
         catch (Exception error) { log.Warning("[WAYFINDER] 注销设置读取接口失败 {Type}。", error.GetType().Name); }
     }
 
-    private bool OptionsBusy => disposed || framework.IsFrameworkUnloading || run.Active || acceptance.Active;
+    private bool OptionsBusy => disposed || framework.IsFrameworkUnloading || run.Active || BatchActive || MapActive || acceptance.Active;
 
     private int ReadOptions()
     {
@@ -235,7 +235,7 @@ public sealed partial class Plugin
             acceptance.Reading(InMovie && dialog.InEvent ? now : dialog.LastProgress);
         var visible = dialog.VisibleOffer();
         var fresh = QuestReader.ObserveAcceptance(acceptance, identity.ContentId, area, now,
-            options.StartOnAccept, visible.Length > 0 || offerWindow && now - offerSeen <= 10000);
+            options.StartOnAccept && !MapActive && !BatchActive, visible.Length > 0 || offerWindow && now - offerSeen <= 10000);
         if (fresh && stoppedOffer == (identity.ContentId, acceptance.Quest))
         {
             stoppedOffer = default;

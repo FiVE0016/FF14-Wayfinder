@@ -32,7 +32,7 @@ internal static unsafe class Program
         void Check(bool value, string message) { if (!value) throw new Exception(message); checks++; }
         object Get(string name) => T("Plugin").GetField(name, all)!.GetValue(plugin)!;
         object Read(object setting, string name) => T("Settings").GetProperty(name, all)!.GetValue(setting)!;
-        void Write(object setting, string name, object value) => T("Settings").GetProperty(name, all)!.SetValue(setting, value);
+        void Write(object setting, string name, object value) => setting.GetType().GetProperty(name, all)!.SetValue(setting, value);
         void Upgrade(object setting) => T("Settings").GetMethod("Upgrade", all)!.Invoke(setting, null);
         object Copy(object setting) => T("Settings").GetMethod("Copy", all)!.Invoke(setting, null)!;
         foreach (var advance in new[] { false, true })
@@ -164,6 +164,24 @@ internal static unsafe class Program
             // visible page, rather than merely modifying a private enum.
             Set("saveIssue", ""); Set("mountFilter", ""); Set("hint", ""); Set("lastEvent", "");
             Set("places", new Dictionary<ushort,string>());
+            // Use populated catalogues too. Loading text alone does not
+            // exercise filters, summaries or the scrollable result rows.
+            var book = Activator.CreateInstance(T("QuestCatalog"))!;
+            var sample = Array.CreateInstance(T("CatalogQuest"), 2);
+            for (int i = 0; i < 2; i++)
+                sample.SetValue(Activator.CreateInstance(T("CatalogQuest"), all, null,
+                    [(uint)(66101 + i), i == 0 ? "本地样例" : "跨区样例", (ushort)(41 + i), 15, 1000000u,
+                    "发放人", Vector3.One, i == 1, false, false, i == 0, "", "支线任务"], null), i);
+            Write(book, "Rows", sample);
+            Write(book, "Ready", true);
+            Write(book, "Version", 1);
+            Set("catalog", book);
+            Set("catalogOwner", 5UL);
+            Set("catalogArea", (ushort)41);
+            var filters = T("Plugin").GetNestedType("CatalogFilter", BindingFlags.NonPublic)!;
+            Set("allView", Activator.CreateInstance(filters)!);
+            Set("mapView", Activator.CreateInstance(filters)!);
+            Set("places", new Dictionary<ushort,string> { [41] = "本地地图", [42] = "异地地图" });
             var draw = T("Plugin").GetMethod("Draw", all)!.CreateDelegate<Action>(plugin);
             var command = T("Plugin").GetMethod("Command", all)!.CreateDelegate<Action<string,string>>(plugin);
             var context = ImGui.GetCurrentContext();
@@ -221,11 +239,12 @@ internal static unsafe class Program
                 var start = root.DC.CursorStartPos;
                 var area = root.ContentRegionRect.Max.X - start.X;
                 var spacing = .52f * em;
-                var tab = wide ? 4.9f * em : (area - spacing * 2) / 3;
-                var first = new Vector2(start.X + (wide ? area - 3 * tab - 2 * spacing : 0) + .5f * tab,
+                var tab = wide ? 5.4f * em : (area - spacing * 4) / 5;
+                var first = new Vector2(start.X + (wide ? area - 5 * tab - 4 * spacing : 0) + .5f * tab,
                     start.Y + (wide ? 1.825f : 3.35f) * em);
                 foreach (var (index, name, marker) in new[]
-                    { (1,"Settings","自动跳过所有对话"), (2,"Records","使用说明"), (0,"Quests","下一步") })
+                    { (1,"All","任务完成情况"), (2,"Map","自动完成当前地图所有任务"),
+                        (3,"Settings","自动跳过所有对话"), (4,"Records","使用说明"), (0,"Quests","下一步") })
                 {
                     var point = first + new Vector2(index * (tab + spacing), 0);
                     io.AddMousePosEvent(point.X, point.Y); Render(width); Render(width);
@@ -236,6 +255,9 @@ internal static unsafe class Program
                     var lastText = Labels(width);
                     Check(Get("page").ToString() == name && lastText.Contains(marker),
                         $"页签切换后实际画出指定内容 {name} {width}");
+                    if (name == "All" || name == "Map")
+                        Check(lastText.Contains("本地样例") && lastText.Contains("跨区样例") == (name == "All") &&
+                            lastText.Contains(name == "Map" ? "0 / 1" : "1 / 2"), $"完成率和地图范围 {name} {width}");
                     if (name == "Settings")
                         Check(lastText.Contains("过场或界面隐藏时自动处理") && lastText.Contains("关闭窗口后继续执行") &&
                             lastText.Contains("接取任务后立刻开始做接取的任务") &&
@@ -248,6 +270,7 @@ internal static unsafe class Program
                             lastText.Contains("vnavmesh") && lastText.Contains("直达水晶"), $"记录页提供寻路插件指引 {width}");
                     if (name == "Quests")
                     {
+                        Check(lastText.Contains("自动完成列表内所有任务"), $"列表批量执行入口 {width}");
                         Set("selected", Activator.CreateInstance(T("QuestEntry"), all, null, [10u, "目标", (byte)1], null)!);
                         Set("navigationHint", "缺少导航插件模拟提示");
                         Check(Labels(width).Contains("缺少导航插件模拟提示"), $"任务页显示本次目标的缺失提示 {width}");

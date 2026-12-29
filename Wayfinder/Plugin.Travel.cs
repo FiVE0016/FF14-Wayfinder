@@ -173,7 +173,7 @@ public sealed partial class Plugin
             if (remote)
             {
                 var reason = options.Teleport ? "没有符合费用策略的直达水晶。" : "当前不允许传送。";
-                Stop(reason + nav.PluginHint(now, NavigationNeed.Transfer, state));
+                RouteFailure(now, reason + nav.PluginHint(now, NavigationNeed.Transfer, state), exhausted: true);
                 return;
             }
             if (distance >= LongLeg && ground && options.Mount && ride.MayMount)
@@ -185,7 +185,7 @@ public sealed partial class Plugin
         }
 
         var result = nav.Move(position, goal, now);
-        if (result == TravelState.Blocked) Stop(nav.Status);
+        if (result == TravelState.Blocked) RouteFailure(now, nav.Status, nav.Exhausted);
         else Note(nav.Status);
     }
 
@@ -388,7 +388,7 @@ public sealed partial class Plugin
                             return;
                         }
                     }
-                    if (!BeginFerry(trip, now)) Stop(reason);
+                    if (!BeginFerry(trip, now)) RouteFailure(now, reason, nav.FailedRoute && !trip.FerryUsed);
                     return;
                 }
                 if (result == TravelState.Moving)
@@ -523,7 +523,7 @@ public sealed partial class Plugin
             return ReadyAfterStop(now);
         }
         var travel = nav.Move(position, trip.Target, now);
-        if (travel == TravelState.Blocked) { Stop(nav.Status); return false; }
+        if (travel == TravelState.Blocked) { RouteFailure(now, nav.Status, nav.Exhausted); return false; }
         if (travel == TravelState.Arrived) return true;
         Note(nav.Status);
         return false;
