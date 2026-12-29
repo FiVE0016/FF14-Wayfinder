@@ -228,6 +228,16 @@ public sealed partial class Plugin
             var city = realm && cityCandidate;
             if (realm && (city || WayRoute.NeedsGraph(remote, wet, continuingRide, ground, preferFlight)))
             {
+                if (remote && !BeginRemote(goal, fares, grouped, now))
+                {
+                    if (BatchActive) RouteFailure(now, "相同条件下暂无跨区路线。", true);
+                    else
+                    {
+                        next = now + 750;
+                        Note("当前路线不可达，等待位置或交通条件变化，同时定期重新检查。");
+                    }
+                    return;
+                }
                 nav.AutoPayFares = fares.Tickets;
                 var mount = options.Mount && (continuingRide || remote || ride.MayMount);
                 var fly = mount && options.Flight && (continuingRide && ride.Flying || remote || ride.MayFly);
@@ -239,7 +249,7 @@ public sealed partial class Plugin
                     MayCharge = fares.MayCharge(remote, grouped)
                 };
                 if (!nav.Launch(goal, !remote, fares.Strategy, mount, fly, fares.Teleport, now,
-                        swim: swimmingRoute, cityNetwork: city, party: grouped))
+                        swim: swimmingRoute, cityNetwork: city, party: grouped, allowFreeWarps: fares.AllowFreeWarps))
                 {
                     passage.MayCharge = false; // Launch declined before submission.
                     Recover("移动输入或接口状态发生变化，未提交 MTR 行程。");
@@ -263,7 +273,7 @@ public sealed partial class Plugin
                 }
                 if (wet) Note(layer == WaterLayer.Dome ? "水下目标位于干燥穹顶，按实际地面抵达。" : "正在从水中前往任务区域。");
                 Note($"MTR 已请求 {zone} → {goal.Territory}，目标 {goal.DataId}，{FareName(fares.Strategy)}，" +
-                    $"大水晶传送 {(grouped ? "组队禁用" : OnOff(nav.MayTeleport))}，骑乘 {OnOff(mount)}，飞行 {OnOff(fly)}。");
+                    $"大水晶传送 {(grouped ? "组队禁用" : OnOff(nav.MayTeleport))}，免费 NPC 换区 {OnOff(fares.AllowFreeWarps || fares.Tickets)}，骑乘 {OnOff(mount)}，飞行 {OnOff(fly)}。");
                 return;
             }
             if (remote)
@@ -515,7 +525,12 @@ public sealed partial class Plugin
                             return;
                         }
                     }
-                    if (!BeginFerry(trip, now))
+                    if (trip.CrossZone && !trip.FerryUsed && nav.NoRoute)
+                    {
+                        recovery.NoRoute(now);
+                        Recover(reason, interruptedRoute: true);
+                    }
+                    else if (!BeginFerry(trip, now))
                     {
                         if (UnsettledTravel) Recover(reason, uncertain: true);
                         else RouteFailure(now, reason, nav.FailedRoute && !trip.FerryUsed);

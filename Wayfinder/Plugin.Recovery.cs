@@ -13,9 +13,37 @@ public sealed partial class Plugin
         : new(ExecutionOwner, chosen, false, run.Steps);
     private bool AvoidRebill => recovery.AvoidCharge(RecoveryKey);
 
+    private static unsafe uint? TravelGil()
+    {
+        var bag = FFXIVClientStructs.FFXIV.Client.Game.InventoryManager.Instance();
+        return bag != null && FFXIVClientStructs.FFXIV.Client.Game.InventoryManager.MemberFunctionPointers.GetGil != null
+            ? bag->GetGil() : null;
+    }
+
+    private bool BeginRemote(Objective target, TravelFares fares, bool grouped, long now)
+    {
+        var policy = HashCode.Combine(fares, grouped, options.Mount, options.Flight, options.MountId, options.UseRoulette);
+        var route = new RecoveryPolicy.Route(RecoveryKey, zone, target.Territory, target.DataId,
+            target.Position, policy, TravelGil());
+        return recovery.BeginRoute(route, position, fares.MayCharge(true, grouped), now);
+    }
+
+    // The balance alone cannot prove that a transfer was not submitted. If
+    // any cast, confirmation, event or transfer was seen, retain protection.
+    private void ObserveTransfer(long now)
+    {
+        if (!recovery.Watching || !(recovery.Pending || mapRoute || passage is { Mode: Transport.Realm })) return;
+        var busy = !client.IsLoggedIn || identity.ContentId != ExecutionOwner ||
+            objects.LocalPlayer is not { IsCasting: false, IsDead: false } || flags[ConditionFlag.Casting] ||
+            flags[ConditionFlag.Casting87] || flags[ConditionFlag.BetweenAreas] || flags[ConditionFlag.BetweenAreas51] ||
+            flags[ConditionFlag.UsingChocoboTaxi] || dialog.InEvent || crystals.ConfirmPending || ferry.Submitted ||
+            passage is { FerryUsed: true } or { TicketWindow: not 0 };
+        recovery.ObserveRoute(RecoveryKey, client.TerritoryType, busy ? null : TravelGil(), busy, now);
+    }
+
     // End the old route, never the user's queue. A transport transaction may
     // already belong to the game, even if its acknowledgement has not arrived.
-    private void Recover(string reason, bool uncertain = false, bool failure = true)
+    private void Recover(string reason, bool uncertain = false, bool failure = true, bool interruptedRoute = false)
     {
         if (recovery.Pending) return;
         var now = Environment.TickCount64;
@@ -28,8 +56,11 @@ public sealed partial class Plugin
             return;
         }
         uncertain |= UnsettledTravel || UnsettledMapTravel;
-        var message = reason + (uncertain ? " 等待结果，当前步骤不重复付费。" : " 将自动复核并继续。");
-        recovery.Hold(RecoveryKey, now, message, uncertain, failure);
+        interruptedRoute &= !ferry.Submitted && !crystals.ConfirmPending &&
+            (passage is { Mode: Transport.Realm, CrossZone: true, FerryUsed: false, TicketWindow: 0 } ||
+             mapRoute && remoteTransfer && mapDirect == null);
+        var message = reason + (uncertain ? " 等待核实原行程，暂不重复付费。" : " 将自动复核并继续。");
+        recovery.Hold(RecoveryKey, now, message, uncertain, failure, interruptedRoute);
         if (recoveryMap) mapStatus = message;
         else run.Hold(chosen, run.Mode, message);
         ResetInputs();
@@ -77,7 +108,7 @@ public sealed partial class Plugin
             var why = manual ? "手动移动中，松开后自动继续。" : "等待角色恢复行动或离开副本、对战区域。";
             if (!recovery.Pending && (nav.Running || passage != null || mapDirect != null || mapRoute ||
                 unavailable && run.Active))
-                Recover(manual ? "已停止原路线，等待重新规划。" : why, failure: false);
+                Recover(manual ? "已停止原路线，等待重新规划。" : why, failure: false, interruptedRoute: manual && !unavailable);
             if (manual || resumed || !recovery.Pending) Note(why);
             // Keep an in-flight offer's journal baseline current even if the
             // player holds a direction for several seconds. Never send input.
@@ -145,6 +176,8 @@ public sealed partial class Plugin
             }
             return true;
         }
+        if (recovery.ReleaseUnusedCharge(RecoveryKey, now))
+            Note("原路线已释放，未观察到读条、转场、确认或金币变化，恢复当前费用策略。");
         owner = actor.EntityId;
         position = actor.Position;
         zone = area;

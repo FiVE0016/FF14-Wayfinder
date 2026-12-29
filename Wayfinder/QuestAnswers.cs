@@ -211,8 +211,9 @@ internal sealed class QuestAnswers
     private readonly List<(int Row, string Question, List<string> Labels)> groups = [];
     private int rows;
     private List<string>? current;
+    private readonly HashSet<int> nonLiteral = [];
 
-    internal void Read(string key, string text)
+    internal void Read(string key, string text, bool literal = true)
     {
         var parts = key.Split('_');
         var row = rows++;
@@ -228,7 +229,56 @@ internal sealed class QuestAnswers
         // The Q/A structure belongs to the sheet for this quest. Its author
         // can phrase a question freely. Match still requires the complete
         // contiguous answer group and rejects duplicate groups.
-        if (code == 'Q' && ScriptPrompt(text)) groups.Add((row, text, current = []));
+        if (code == 'Q' && (ScriptPrompt(text) || Narrative(text)))
+        {
+            groups.Add((row, text, current = []));
+            if (!literal) nonLiteral.Add(row);
+        }
+    }
+
+    // A standalone Q row has no answer list. This is a request to continue
+    // the scene, not a choice between two authored replies. A matching title
+    // alone is never authorization for an arbitrary game confirmation.
+    internal static bool ConfirmationAllowed(bool choose, bool occupied, bool conflict, bool isolated) =>
+        choose && occupied && !conflict && isolated;
+
+    private static readonly string[] Consequences =
+    [
+        "舍弃", "废弃", "损失", "失去", "丢失", "扣除", "不可", "不能", "无法", "覆盖", "重置",
+        "终止", "中止", "解散", "解除", "竞拍", "分解", "捐赠", "支持", "赞同", "更改", "调整",
+        "更换", "使用", "缴纳", "上交", "献出", "跳过", "投票", "转让", "修改", "弃置", "失效",
+        "清空", "交还", "替换", "变更", "站队", "付费", "扣费", "同伴关系", "选择", "代价",
+    ];
+
+    // Match the whole verb phrase of a positive story action. An unknown
+    // question, including a vote phrased as "advance the story", stays open.
+    private static readonly System.Text.RegularExpressions.Regex StoryAction = new(
+        @"\A(?:确定)?要(?:" +
+        @"(?:以(?:现在|当前)的(?:装备|服装|装扮))?(?:播放(?:过场动画)?|(?:出席|带领)[一-鿿]{1,16}|" +
+        @"开始[一-鿿]{0,16}(?:会|仪式|典礼|剧情|过场|过场动画|推理))|" +
+        @"(?:继续)?(?:进行|推进|观看|播放)(?:主线|支线|任务)?(?:剧情|过场动画)|" +
+        @"(?:继续|在这里|在这个地点)?(?:等待|等)[一-鿿]{0,20}|(?:开始)?观察[一-鿿]{1,16}周边|" +
+        @"阅读«[^«»\r\n]{1,32}»|休息一会|听听[一-鿿·]{1,20}的推理)吗[？?]\z",
+        System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    internal static bool Narrative(string text)
+    {
+        if (text.Length is < 5 or > 64 || text.Any(char.IsDigit) || !StoryAction.IsMatch(text)) return false;
+        var body = text.StartsWith("确定要", StringComparison.Ordinal) ? text[2..] : text;
+        return !Sensitive(body) && !Operation(body) && !Consequences.Any(body.Contains);
+    }
+
+    internal int StoryConfirmation(string text, int adjacent, bool bound)
+    {
+        if ((!bound && adjacent < 0) || !Narrative(text)) return -1;
+        var found = -1;
+        foreach (var group in groups)
+        {
+            if (group.Question != text || adjacent >= 0 && group.Row != adjacent) continue;
+            if (found >= 0 || group.Labels.Count != 0 || nonLiteral.Contains(group.Row)) return -1;
+            found = group.Row;
+        }
+        return found;
     }
 
     // Quest sheets also contain non-dialogue Q/A groups, including purchases,

@@ -242,7 +242,8 @@ public sealed partial class Plugin : IDisposable
         handIns.Ignore(identity.ContentId, chosen);
         run.Clear();
         var defer = options.AutoHandleScenes && (InMovie || gui.GameUiHidden) ||
-            mode != RouteMode.Lead && dialog.OpenDialogue && !gui.GameUiHidden && !InMovie;
+            mode != RouteMode.Lead && (dialog.OpenDialogue || options.SelectOptions && dialog.OpenConfirmation(chosen)) &&
+            !gui.GameUiHidden && !InMovie;
         if (Unsafe(defer, allowMovie: defer) is { } blocked) { QueueLaunch(mode, blocked); return; }
         if (objects.LocalPlayer is not { } player || player.EntityId != owner || zone != client.TerritoryType)
         { QueueLaunch(mode, "等待角色或地图稳定。"); return; }
@@ -682,6 +683,7 @@ public sealed partial class Plugin : IDisposable
         {
             if (now < readBackoff) return;
             nav.SampleMovement(now < typingUntil, pluginStopOnly: false, cinematic: InMovie);
+            ObserveTransfer(now);
             if (YieldControl(now)) return;
             CheckPartyTravel(now);
             if (recovery.Pending) return;
@@ -718,7 +720,8 @@ public sealed partial class Plugin : IDisposable
                 { Recover("正在核对角色和新地图。", failure: false); return; }
                 if (initialMount != 0 && !ride.Mounted && !ride.Flying && !ride.Transition) initialMount = 0;
                 var interaction = run.State == Journey.Verifying && dialog.Active;
-                var openStory = !interaction && run.Mode != RouteMode.Lead && dialog.OpenDialogue;
+                var openStory = !interaction && run.Mode != RouteMode.Lead &&
+                    (dialog.OpenDialogue || options.SelectOptions && dialog.OpenConfirmation(chosen));
                 if (WayNavigation.InputAvailable && (interaction || openStory || nav.Stopping || pendingInteraction != 0 ||
                     screen.Active || InMovie || gui.GameUiHidden))
                 {

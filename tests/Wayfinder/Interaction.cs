@@ -287,6 +287,7 @@ internal static partial class Program
         HiddenResume();
         ReplyMatching();
         AnswerWindows();
+        StoryConfirmations();
         JourneyFallback();
     }
 
@@ -606,6 +607,61 @@ internal static partial class Program
             "恢复后重新计算窗口稳定、关闭和无反馈时间");
         Check(Read("questionRow") is -1 && Read("changedQuestioner") is false,
             "恢复不延长过期的选项授权");
+    }
+
+    private static void StoryConfirmations()
+    {
+        foreach (var bits in Enumerable.Range(0, 16))
+        {
+            var enabled = (bits & 1) != 0;
+            var occupied = (bits & 2) != 0;
+            var conflict = (bits & 4) != 0;
+            var isolated = (bits & 8) != 0;
+            Check(QuestAnswers.ConfirmationAllowed(enabled, occupied, conflict, isolated) == (bits == 11),
+                $"自动选择需开启、事件占用、归属无冲突且无重叠窗口 {bits}");
+        }
+
+        const string question = "TEXT_TRIAL_00100_Q3_000_000";
+        const string line = "TEXT_TRIAL_00100_ACTOR_000_100";
+        const string prompt = "要以现在的装备出席庆典吗？";
+        var script = new QuestAnswers();
+        script.Read(line, "仪式开始之前可以整理一下衣着。");
+        script.Read(question, prompt);
+        script.Read("TEXT_TRIAL_00100_ACTOR_000_200", "庆典正式开始了！");
+        Check(script.StoryConfirmation(prompt, 1, false) == 1 &&
+            script.StoryConfirmation(prompt, -1, true) == 1, "紧邻的已核实对白或原生归属可绑定无答案组的剧情确认");
+        Check(script.StoryConfirmation(prompt, -1, false) == -1 &&
+            script.StoryConfirmation(prompt, 2, false) == -1 &&
+            script.StoryConfirmation("要以现在的装备出席庆典？", 1, true) == -1 &&
+            script.StoryConfirmation("", 1, true) == -1, "缺失归属、错行、近似文字和空白均不可确认");
+        Check(script.Reserve(new(1, 2)) && !script.Reserve(new(1, 2)),
+            "确认窗口重绘不能重复提交");
+        script.Read("TEXT_TRIAL_00100_Q4_000_000", prompt);
+        Check(script.StoryConfirmation(prompt, -1, true) == -1 &&
+            script.StoryConfirmation(prompt, 2, true) == -1 &&
+            script.StoryConfirmation(prompt, 3, false) == 3 && script.Reserve(new(3, 4)),
+            "重复的剧情问题需相邻行定位，另一处同文问题能单独提交");
+
+        var first = new QuestAnswers();
+        first.Read(question, prompt);
+        Check(first.StoryConfirmation(prompt, -1, true) == 0, "第零行也是有效的剧情确认");
+        first.Read("TEXT_TRIAL_00100_A1_000_001", "身穿礼服");
+        Check(first.StoryConfirmation(prompt, 0, true) == -1, "紧邻答案行的题组不可当作是非确认");
+        var dynamicPrompt = new QuestAnswers();
+        dynamicPrompt.Read(question, prompt, literal: false);
+        Check(dynamicPrompt.StoryConfirmation(prompt, 0, true) == -1, "拒绝包含动态替换的确认提示");
+        var ordinary = new QuestAnswers();
+        ordinary.Read(line, prompt);
+        Check(ordinary.StoryConfirmation(prompt, 0, true) == -1, "对白中的同文问句不授权确认");
+        foreach (var text in new[] { "要支付金币观看典礼吗？", "要消耗物品继续吗？", "要放弃当前任务吗？",
+            "要解除同行吗？", "要为候选者投票吗？", "要乘坐渡船吗？", "要丢弃物品吗？" })
+        {
+            var restricted = new QuestAnswers();
+            restricted.Read(line, "这是一次有实际影响的操作。");
+            restricted.Read(question, text);
+            Check(restricted.StoryConfirmation(text, 1, true) == -1,
+                $"即使原生归属和相邻对白都匹配，也不能授权「{text}」");
+        }
     }
 
     private static void AnswerWindows()

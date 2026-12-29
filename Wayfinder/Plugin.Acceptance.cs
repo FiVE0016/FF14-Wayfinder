@@ -355,7 +355,8 @@ public sealed partial class Plugin
                 return;
             }
         }
-        if (dialog.AcceptanceBlocker() is { } blocked)
+        if (dialog.AcceptanceBlocker() is { } blocked &&
+            !(blocked == "SelectYesno" && options.SelectOptions && !InMovie && dialog.Accepting))
         {
             if (blocked == "JournalAccept" && (acceptance.Introducing || acceptance.ClosingOffer(now))) return;
             EndAcceptance(blocked);

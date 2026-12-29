@@ -678,6 +678,60 @@ internal sealed class RecoveryPolicy
     internal bool NoJournal => eligible >= 8000;
     internal string Reason { get; private set; } = "";
     private Scope? unpaid;
+    // A capable MTR route may still be at the planning stage when interrupted.
+    // Track only that route. An explicit ticket or direct teleport never uses
+    // this provisional path. Missing observations count against a new charge.
+    internal readonly record struct Route(Scope Owner, uint From, uint To, uint Target,
+        Vector3 Destination, int Options, uint? Gil);
+    private Route? attempted, failed;
+    private Vector3 origin, failedAt;
+    private long observed, probeAt;
+    private int misses;
+    private bool quiet, tentative;
+    internal bool Watching => quiet && (!Pending || tentative);
+
+    private bool SameFailure(Route key, Vector3 start) =>
+        failed == key && Vector3.DistanceSquared(start, failedAt) <= 16;
+
+    internal bool BeginRoute(Route key, Vector3 start, bool payable, long now)
+    {
+        if (!SameFailure(key, start)) { failed = null; misses = 0; }
+        else if (now < probeAt) return false;
+        attempted = key;
+        origin = start;
+        observed = now;
+        quiet = payable && key.Owner.Actor != 0 && key.Gil.HasValue && !AvoidCharge(key.Owner);
+        tentative = false;
+        return true;
+    }
+
+    internal void ObserveRoute(Scope key, uint area, uint? gil, bool busy, long now)
+    {
+        if (quiet && (busy || attempted is not { } r || key != r.Owner || r.From != area ||
+            gil != r.Gil || now - observed is < 0 or > 1500)) quiet = false;
+        observed = now;
+    }
+
+    internal void NoRoute(long now)
+    {
+        if (attempted is not { } key) return;
+        failed = key;
+        failedAt = origin;
+        // One transient retry. Then let position, destination, party, money or
+        // settings invalidate the failure immediately. Probe for graph updates
+        // more slowly, since an external navigation mesh can finish later.
+        probeAt = now + (++misses switch { 1 => 5000, 2 => 30000, _ => 120000 });
+    }
+
+    internal bool ReleaseUnusedCharge(Scope key, long now)
+    {
+        if (!Pending || !tentative || !quiet || !AvoidCharge(key) || scope != key ||
+            now < readyAt || last == null || now - seen < 500 || now - observed is < 0 or > 250)
+            return false;
+        unpaid = null;
+        tentative = false;
+        return true;
+    }
 
     internal bool AvoidCharge(Scope key) => key.Actor != 0 && key == unpaid;
     internal void Clear()
@@ -687,12 +741,16 @@ internal sealed class RecoveryPolicy
         scope = default;
         failures = 0;
         unpaid = null;
+        attempted = failed = null;
+        quiet = tentative = false;
+        misses = 0;
         Wait();
     }
 
-    internal void Hold(Scope key, long now, string reason, bool uncertain, bool failure)
+    internal void Hold(Scope key, long now, string reason, bool uncertain, bool failure, bool interruptedRoute = false)
     {
         if (scope != key) { scope = key; failures = 0; }
+        tentative = uncertain && interruptedRoute && quiet && attempted?.Owner == key && !AvoidCharge(key);
         if (uncertain) unpaid = key;
         if (!Pending && failure) failures = Math.Min(5, failures + 1);
         Pending = true;
@@ -730,6 +788,8 @@ internal sealed class RecoveryPolicy
 
     internal void Released()
     {
+        quiet = tentative = false;
+        attempted = null;
         Pending = false;
         Reason = "";
         Wait();

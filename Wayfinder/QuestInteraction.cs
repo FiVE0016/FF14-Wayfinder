@@ -57,7 +57,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
     private bool introduction;
     private readonly DailyDialogGate daily = new();
     private (int Hash, string First, string Second)? observedTalk;
-    private long observedAt, storyAt;
+    private long observedAt, storyAt, storyPageAt;
     internal Func<string, bool>? DailyEnabled { get; set; }
     private (string Name, int Hash)? candidate, last;
     internal Func<bool>? Diagnostics { get; init; }
@@ -93,7 +93,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         resumed = Accepting = introduction = false;
         daily.Reset();
         observedTalk = null;
-        observedAt = storyAt = 0;
+        observedAt = storyAt = storyPageAt = 0;
         pages = 0;
         verified = Proof.None;
         unverified = 0;
@@ -233,8 +233,18 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
     // The HUD may be hidden while the game still displays a quest dialogue.
     // This exception is never a grant to start an interaction or submit items.
     internal bool VisibleDialogue => Active && InEvent && Find("JournalResult") == null &&
-        Find("CutSceneSelectString") == null && Blocker() == null &&
-        (ReadyDialogue(Find("Talk")) || ReadyDialogue(Find("SelectString")) || ReadyDialogue(Find("SelectIconString")));
+        Find("CutSceneSelectString") == null && (StoryWindow || Blocker() == null &&
+        (ReadyDialogue(Find("Talk")) || ReadyDialogue(Find("SelectString")) || ReadyDialogue(Find("SelectIconString"))));
+
+    private bool StoryWindow => ReadyDialogue(Find("SelectYesno")) &&
+        Find("JournalResult") == null && Find("SelectString") == null && Find("SelectIconString") == null &&
+        Find("CutSceneSelectString") == null && Find("Talk") == null &&
+        !Protected.Any(name => name != "SelectYesno" && Find(name) != null);
+
+    // Reattach only when the game names the same quest. The active dialogue
+    // path below can additionally follow verified lines when both IDs are zero.
+    internal bool OpenConfirmation(uint quest) => InEvent && quest is > 0x10000 and <= 0x1FFFF &&
+        StoryWindow && (active?.Id == quest || OfferEvent() == quest);
 
     internal bool OpenDialogue => InEvent && Blocker(skipRequest: true) == null &&
         (ReadyDialogue(Find("Talk")) || ReadyDialogue(Find("SelectString")) ||
@@ -520,8 +530,12 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         foreach (var line in lines)
         {
             var key = line.ReadStringColumn(0).ToString();
-            var body = ScriptBody(line.ReadStringColumn(1).AsSpan(), player);
-            answers.Read(key, body);
+            var raw = line.ReadStringColumn(1).AsSpan();
+            var body = ScriptBody(raw, player);
+            var literal = true;
+            foreach (var token in raw)
+                if (token.Type != ReadOnlySePayloadType.Text) { literal = false; break; }
+            answers.Read(key, body, literal);
             dialogue?.Read(key, body);
             if (script != null && ScriptLine(key, body)) script.Add(body);
         }
@@ -943,12 +957,18 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         var currentQuest = CurrentDialogue(quest);
         if (!trusted && !currentQuest) return End("任务阶段已变化，重新核对任务日志。", cinematic);
         if (cinematic || !InEvent) questionRow = -1;
-        if (!InEvent) storyAt = 0;
+        if (!InEvent) storyAt = storyPageAt = 0;
         responded |= InEvent;
         if (Blocker() is { } name)
         {
+            // Preserve the verified speaker/row until the confirmation is
+            // resolved. The dedicated gate and hand-in handlers stay separate.
+            if (name == "SelectYesno" && goal.GateTo == 0 && !cinematic && choose &&
+                (!gui.GameUiHidden || allowHidden))
+                return ConfirmStory(quest, goal, now, choose);
             responded = true;
-            storyAt = 0;
+            storyAt = storyPageAt = 0;
+            observedTalk = null;
             questionRow = -1;
             if (dialogue is { AfterReply: true } or { InBranch: true }) dialogue.Break();
             if (!daily.Wait(name, 0, now, DailyEnabled))
@@ -1182,6 +1202,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
                 return DialogState.Waiting;
             }
             if (Accepting) storyAt = now;
+            storyPageAt = now;
             LoadText(quest);
             dialogue?.Observed(first, second);
             // A verified adjacent page can pass the question to another
@@ -1546,6 +1567,80 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
     internal static bool RequiredItems(uint quest, uint first, uint second, int count, bool ready) =>
         ready && quest is > 0x10000 and <= 0x1FFFF && count is >= 1 and <= 5 &&
         (first == quest || second == quest) && !DifferentQuest(quest, first) && !DifferentQuest(quest, second);
+
+    private DialogState ConfirmStory(QuestEntry quest, Objective goal, long now, bool choose)
+    {
+        const string waiting = "等待当前确认窗口处理完毕，随后核对任务进度。";
+        var window = Find("SelectYesno");
+        var fw = EventFramework.Instance();
+        if (fw == null || window == null || !QuestAnswers.ConfirmationAllowed(choose, InEvent,
+                OtherQuest(quest.Id), StoryWindow)) return WaitForWindow(now, waiting);
+        var a = fw->EventState1;
+        var b = fw->EventState2;
+        var target = goal.ObjectId;
+        var native = a.EventId.Id == quest.Id || b.EventId.Id == quest.Id;
+        if (target != 0 && (OtherActor(fw->SceneGameObjectId.Id, target) ||
+            OtherActor(a.ObjectId.Id, target) || OtherActor(b.ObjectId.Id, target)))
+            return WaitForWindow(now, waiting);
+        var prompt = (AddonSelectYesno*)window;
+        var text = NodeText(prompt->PromptText);
+        if (!QuestAnswers.Narrative(text)) return WaitForWindow(now, waiting);
+        LoadText(quest);
+        if (answers == null || dialogue == null) return WaitForWindow(now, waiting);
+        // The player or another plugin can advance the verified page first.
+        if (observedTalk is { } prior && verified != Proof.None)
+        {
+            dialogue.Observed(prior.First, prior.Second);
+            observedTalk = null;
+            observedAt = storyPageAt = now;
+        }
+        var close = Nearby(goal, true, out var address, out var replaced);
+        if (replaced) return WaitForWindow(now, waiting);
+        var next = storyPageAt == 0 ? -1 : dialogue.NextQuestionRow;
+        var bound = native || close && Handler(fw, quest.Id, address,
+            target != 0 && (fw->SceneGameObjectId.Id == target || a.ObjectId.Id == target || b.ObjectId.Id == target));
+        var adjacent = AdjacentQuestion(next, now - storyPageAt, InEvent, close, false,
+            a.EventId.Id, b.EventId.Id) ? next : -1;
+        // A native event may disambiguate the owner, never two identical
+        // questions. An adjacent row with exact text can resolve a duplicate.
+        if (bound && close && next >= 0 && now - storyPageAt is >= 0 and <= 4500 &&
+            answers.StoryConfirmation(text, next, true) == next) adjacent = next;
+        var row = answers.StoryConfirmation(text, adjacent, bound);
+        if (row < 0) return WaitForWindow(now, waiting);
+        var fingerprint = HashCode.Combine(window->Id, (nint)window, text, row);
+        var current = ("SelectYesno", fingerprint);
+        if (last == current || menus.Contains(fingerprint))
+            return WaitForWindow(now, "已确认剧情，等待窗口关闭，未重复提交。");
+        if (candidate != current)
+        {
+            candidate = current;
+            changed = now;
+            Status = "已核实本任务剧情确认，等待窗口稳定。";
+            return DialogState.Waiting;
+        }
+        if (!Stable(false, now - changed, now - submitted)) return DialogState.Waiting;
+        if (ReadInput() != InputState.Clear || Find("SelectYesno") != window || !StoryWindow ||
+            !InEvent || OtherQuest(quest.Id) || !CurrentDialogue(quest) || NodeText(prompt->PromptText) != text ||
+            prompt->YesButton == null || !prompt->YesButton->IsEnabled || prompt->YesButton->OwnerNode == null ||
+            !prompt->YesButton->OwnerNode->AtkResNode.IsVisible()) return WaitForWindow(now, waiting);
+        var reply = new QuestAnswers.Reply(row, row + 1);
+        if (!answers.Reserve(reply)) return WaitForWindow(now, "已处理过这条剧情确认，等待游戏反馈。");
+        if (!PressButton(window, prompt->YesButton))
+            return WaitForWindow(now, "剧情确认按钮暂不可用，等待窗口更新。");
+        last = current;
+        menus.Add(fingerprint);
+        dialogue.Answered(reply, row, goal.Name.Trim(), false);
+        seen = responded = true;
+        questionRow = -1;
+        storyAt = closed = 0;
+        submitted = now;
+        pages++;
+        Status = "已确认继续本任务剧情，等待游戏反馈。";
+        if (Diagnostics?.Invoke() != false)
+            log.Information("[WAYFINDER] 任务 {Quest} 阶段 {Stage} 已确认剧情，文本行 {Row}，归属 {Source}。",
+                quest.Id, quest.Sequence, row, adjacent >= 0 ? "相邻对白" : "任务事件");
+        return DialogState.Progress;
+    }
 
     private DialogState ConfirmGate(Objective goal, long now)
     {

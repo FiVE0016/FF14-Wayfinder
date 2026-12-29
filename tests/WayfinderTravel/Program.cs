@@ -96,13 +96,16 @@ foreach (var pay in new[] { true, false })
 foreach (var teleport in new[] { true, false })
 {
     var soloTickets = pay && teleport && fare != FareMode.FreeOnly;
-    var request = TravelGraph.Options(fare, true, true, false, teleport, autoPayFares: pay, party: true);
+    var fares = new TravelFares(fare, teleport, pay, false);
+    var request = TravelGraph.Options(fares.Strategy, true, true, false, fares.Teleport,
+        autoPayFares: fares.Tickets, party: true, allowFreeWarps: fares.AllowFreeWarps);
     object[] fields = [132u, new Vector3(24, 55, 62), 1.2f, true, request];
     Check(invoke.Invoke(gate, [fields]) is Task { IsCompletedSuccessfully: true }, "组队路线 IPC");
     var merged = apply.Invoke(before, [probe.Received])!;
     Check(!Flag(merged, "UseAetherytes") && Flag(merged, "UseAethernet") &&
         Flag(merged, "UseMount") && Flag(merged, "UseFlight") && !Flag(merged, "StayInZone") &&
-        Flag(merged, "UseWarps") == soloTickets && Flag(merged, "UseChocoboPorter") == soloTickets,
+        Flag(merged, "UseWarps") == (teleport && pay) && Flag(merged, "UseChocoboPorter") == soloTickets &&
+        Reserve(merged) == (teleport && fare != FareMode.FreeOnly ? 12345 : 999_999_999),
         "组队禁大水晶，保留城内水晶、个人交通、步行换区和飞行");
 }
 foreach (var mode in Enum.GetValues<FareMode>())
@@ -113,17 +116,20 @@ foreach (var pay in new[] { false, true })
     var normal = new TravelFares(mode, enabled, pay, false);
     Check(normal.Strategy == mode && normal.Teleport == enabled &&
         normal.Tickets == (enabled && pay && mode != FareMode.FreeOnly) &&
+        normal.AllowFreeWarps == (enabled && pay && mode == FareMode.FreeOnly) &&
         normal.MayCharge(true, grouped) == (enabled && mode != FareMode.FreeOnly && (!grouped || pay)) &&
         !normal.MayCharge(false, grouped), "按本次组队和付费许可判断跨区行程，城内无扣费风险");
     var pending = normal with { Unsettled = true };
     Check(!pending.Teleport && !pending.Tickets && !pending.MayCharge(true, grouped) &&
-        pending.Strategy == FareMode.FreeOnly, "原行程未确认时禁止再次请求传送或购票");
+        pending.Strategy == FareMode.FreeOnly && pending.AllowFreeWarps == (enabled && pay),
+        "原行程未确认时禁止再次请求大水晶或购票，保留玩家允许的免费入口");
     var request = TravelGraph.Options(pending.Strategy, true, true, false, pending.Teleport,
-        autoPayFares: pay, party: grouped);
+        autoPayFares: pending.Tickets, party: grouped, allowFreeWarps: pending.AllowFreeWarps);
     object[] fields = [132u, new Vector3(24, 55, 62), 1.2f, true, request];
     Check(invoke.Invoke(gate, [fields]) is Task { IsCompletedSuccessfully: true }, "未决交通的免费续程 IPC");
     var merged = apply.Invoke(before, [probe.Received])!;
-    Check(Reserve(merged) == 999_999_999 && !Flag(merged, "UseAetherytes") && !Flag(merged, "UseWarps") &&
+    Check(Flag(merged, "UseWarps") == (enabled && pay), "未决恢复尊重两个交通开关");
+    Check(Reserve(merged) == 999_999_999 && !Flag(merged, "UseAetherytes") &&
         !Flag(merged, "UseChocoboPorter") && Flag(merged, "UseAethernet") &&
         Flag(merged, "UseMount") && Flag(merged, "UseFlight") && Flag(probe.Received!, "LandAndDismount"),
         "未决恢复保留免费城内水晶、地面与飞行，不允许任何收费边");
@@ -131,7 +137,7 @@ foreach (var pay in new[] { false, true })
 foreach (var strategy in Enum.GetValues<FareMode>())
 foreach (var teleport in new[] { false, true })
 {
-    var local = TravelGraph.Options(strategy, false, false, true, teleport, cityNetwork: true);
+    var local = TravelGraph.Options(strategy, false, false, true, teleport, cityNetwork: true, allowFreeWarps: true);
     object[] p = [132u, new Vector3(24, 55, 62), 1.2f, true, local];
     Check(invoke.Invoke(gate, [p]) is Task { IsCompletedSuccessfully: true }, "城内水晶 IPC");
     var merged = apply.Invoke(before, [probe.Received])!;
@@ -161,14 +167,21 @@ foreach (var (mount, id, roulette, ferry) in new[] {
 foreach (var fare in Enum.GetValues<FareMode>())
 foreach (var pay in new[] { false, true })
 {
-    var transport = TravelGraph.Options(fare, true, true, false, true, autoPayFares: pay);
+    var fares = new TravelFares(fare, true, pay, false);
+    var transport = TravelGraph.Options(fares.Strategy, true, true, false, fares.Teleport,
+        autoPayFares: fares.Tickets, allowFreeWarps: fares.AllowFreeWarps);
     object[] p = [132u, new Vector3(24, 55, 62), 1.2f, true, transport];
     Check(invoke.Invoke(gate, [p]) is Task { IsCompletedSuccessfully: true }, "船费与驿站费 IPC");
     var merged = apply.Invoke(before, [probe.Received])!;
     var paid = fare != FareMode.FreeOnly;
-    Check(Flag(merged, "UseWarps") == (paid && pay) && Flag(merged, "UseChocoboPorter") == (paid && pay) &&
+    Check(Reserve(merged) == (paid ? 12345 : 999_999_999), "禁止付费时 NPC 入口的预算为零");
+    Check(Flag(merged, "UseWarps") == pay && Flag(merged, "UseChocoboPorter") == (paid && pay) &&
         Flag(merged, "UseAetherytes") == paid, "关闭船费保留传送，禁止付费优先");
 }
+var noTicket = TravelGraph.Options(FareMode.Fastest, true, true, false, true,
+    autoPayFares: false, allowFreeWarps: true);
+Check(noTicket["UseWarps"] is false && noTicket["UseChocoboPorter"] is false,
+    "即使误带免费入口许可，非零预算路线也不应绕过购票开关");
 var continuation = TravelGraph.Options(FareMode.FreeOnly, true, true, false, false, afterFerry: true);
 object[] continuationFields = [132u, new Vector3(24, 55, 62), 1.2f, true, continuation];
 Check(invoke.Invoke(gate, [continuationFields]) is Task { IsCompletedSuccessfully: true }, "渡船后 IPC 参数");

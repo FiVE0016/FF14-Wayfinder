@@ -15,6 +15,9 @@ internal readonly record struct TravelFares(FareMode Requested, bool Enabled, bo
     internal FareMode Strategy => Unsettled ? FareMode.FreeOnly : Requested;
     internal bool Teleport => Enabled && !Unsettled;
     internal bool Tickets => Teleport && AutoPay && Strategy != FareMode.FreeOnly;
+    // Both of the player's transport switches govern NPC entrances. A hold
+    // on spending must not itself revoke permission for a zero-gil entrance.
+    internal bool AllowFreeWarps => Enabled && AutoPay && Strategy == FareMode.FreeOnly;
     internal bool MayCharge(bool remote, bool grouped) =>
         remote && Teleport && Strategy != FareMode.FreeOnly && (!grouped || AutoPay);
 }
@@ -67,13 +70,16 @@ internal sealed class TravelGraph
     // MTR's record type or serializing a plugin-defined DTO can pin old builds.
     internal static Dictionary<string, object> Options(FareMode fare, bool mount, bool flight,
         bool localOnly, bool teleport, bool afterFerry = false, uint mountId = 0, bool roulette = false, bool autoPayFares = true,
-        bool cityNetwork = false, bool party = false)
+        bool cityNetwork = false, bool party = false, bool allowFreeWarps = false)
     {
         if (cityNetwork && !localOnly) throw new ArgumentException("城内行程不得跨区。");
         if (!Enum.IsDefined(fare)) throw new ArgumentOutOfRangeException(nameof(fare));
         if (afterFerry && (fare != FareMode.FreeOnly || localOnly || teleport))
             throw new ArgumentException("渡船后仅允许免费跨区续程。");
         var paid = !localOnly && teleport && fare != FareMode.FreeOnly;
+        // MTR groups free area entrances with paid NPC travel. Only enable
+        // those edges under a zero budget when permitted for this request.
+        var freeWarps = !localOnly && fare == FareMode.FreeOnly && allowFreeWarps;
         Dictionary<string, object> result = new(StringComparer.Ordinal)
         {
             ["QueueIfBusy"] = false,
@@ -88,7 +94,7 @@ internal sealed class TravelGraph
             // The standard teleport can prompt the rest of a party, even
             // when the destination is free. Keep individual tickets available.
             ["UseAetherytes"] = paid && !party,
-            ["UseWarps"] = paid && autoPayFares || afterFerry,
+            ["UseWarps"] = paid && autoPayFares || afterFerry || freeWarps,
             ["UseChocoboPorter"] = paid && autoPayFares,
         };
         // Unset means inherit the provider's preferences for this trip.
@@ -129,7 +135,8 @@ internal sealed class TravelGraph
 
     internal Task Start(Assembly provider, uint territory, Vector3 point, FareMode fare,
         bool mount, bool flight, bool localOnly, bool teleport, float tolerance = 2.85f, bool afterFerry = false,
-        uint mountId = 0, bool roulette = false, bool autoPayFares = true, bool cityNetwork = false, bool party = false)
+        uint mountId = 0, bool roulette = false, bool autoPayFares = true, bool cityNetwork = false, bool party = false,
+        bool allowFreeWarps = false)
     {
         if (territory is 0 or > ushort.MaxValue || !float.IsFinite(point.LengthSquared()) ||
             point == Vector3.Zero || Math.Abs(point.X) >= 10000 || Math.Abs(point.Y) >= 10000 ||
@@ -138,6 +145,7 @@ internal sealed class TravelGraph
         // PathTo does not implement LandAndDismount. PathToArea verifies the
         // floor, includes height and lands before the caller rechecks the NPC.
         return area.InvokeFunc(territory, point, ArrivalRadius(tolerance), true,
-            Options(fare, mount, flight, localOnly, teleport, afterFerry, mountId, roulette, autoPayFares, cityNetwork, party));
+            Options(fare, mount, flight, localOnly, teleport, afterFerry, mountId, roulette,
+                autoPayFares, cityNetwork, party, allowFreeWarps));
     }
 }

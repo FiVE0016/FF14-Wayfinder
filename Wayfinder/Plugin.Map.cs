@@ -568,11 +568,22 @@ public sealed partial class Plugin
                 var preferred = options.MountId;
                 nav.MountId = preferred != 0 && RideController.Unlocked(preferred) ? preferred : 0;
                 nav.Roulette = options.UseRoulette || preferred != nav.MountId;
+                if (!local && !BeginRemote(goal, fares, grouped, now))
+                {
+                    if (StandaloneFollow)
+                    {
+                        mapTick = now + 750;
+                        mapStatus = "接取路线不可达，等待位置或交通条件变化，同时定期重新检查。";
+                    }
+                    else DeferOffer("相同条件下暂无接取路线。");
+                    return;
+                }
                 nav.AutoPayFares = fares.Tickets;
                 triedTransport = true;
                 issuingTransfer = fares.MayCharge(!local, grouped);
                 var started = nav.Launch(goal, local, fares.Strategy,
-                    options.Mount, options.Flight, fares.Teleport, now, cityNetwork: city, party: grouped);
+                    options.Mount, options.Flight, fares.Teleport, now, cityNetwork: city, party: grouped,
+                    allowFreeWarps: fares.AllowFreeWarps);
                 remoteTransfer = started && issuingTransfer;
                 issuingTransfer = false;
                 if (started)
@@ -641,7 +652,12 @@ public sealed partial class Plugin
             return;
         }
         if (state == TravelState.Blocked && (!nav.FailedRoute || seeking.Territory != zone))
-        { Recover(reason, UnsettledMapTravel); return; }
+        {
+            var missing = nav.NoRoute;
+            if (missing) recovery.NoRoute(now);
+            Recover(reason, UnsettledMapTravel, interruptedRoute: missing);
+            return;
+        }
         nav.Stop();
         if (state == TravelState.Blocked) nav.AvoidRealmForWalk();
         mapRoute = false;

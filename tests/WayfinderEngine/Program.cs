@@ -671,6 +671,37 @@ foreach (var mode in new[] { RouteMode.Continuous, RouteMode.OneStep, RouteMode.
     var recovery = new RecoveryPolicy();
     var key = new RecoveryPolicy.Scope(7, q.Id, false, 1);
     var plain = new RecoveryPolicy.Snapshot(132, q.Sequence, 1, false);
+    var request = new RecoveryPolicy.Route(key, plain.Area, 789, 123, new(10, 0, 3), 7, 9000);
+    foreach (var scenario in new[] { "空闲", "已提交", "扣费", "换区", "角色变化", "采样中断", "读条", "确认", "余额未知" })
+    {
+        var probe = new RecoveryPolicy();
+        var route = scenario == "余额未知" ? request with { Gil = null } : request;
+        Check(probe.BeginRoute(route, default, true, 100), "开始观察跨区行程");
+        probe.ObserveRoute(key, plain.Area, route.Gil, scenario == "读条", 500);
+        probe.Hold(key, 1000, "行程中断", true, false, interruptedRoute: scenario != "已提交");
+        Check(!probe.ReleaseUnusedCharge(key, 1200) && probe.AvoidCharge(key), "行程释放前不重发");
+        for (var t = 1000; t <= 5000; t += 500)
+        {
+            if (scenario == "采样中断" && t is > 1500 and < 4000) continue;
+            probe.ObserveRoute(scenario == "角色变化" ? key with { Actor = 0 } : key,
+                scenario == "换区" ? 9999u : plain.Area, scenario == "扣费" ? 8500u : route.Gil,
+                scenario == "确认" && t == 2500, t);
+            probe.Ready(plain, t, true);
+        }
+        Check(probe.ReleaseUnusedCharge(key, 5000) == (scenario == "空闲") &&
+            probe.AvoidCharge(key) == (scenario != "空闲"), "区分可能扣费与未发起的行程 " + scenario);
+    }
+    var noPath = new RecoveryPolicy();
+    Check(noPath.BeginRoute(request, default, true, 100), "首次允许寻找路径");
+    noPath.NoRoute(200);
+    Check(!noPath.BeginRoute(request, default, true, 1500) && noPath.BeginRoute(request, default, true, 5200),
+        "相同路径失败后抑制瞬时重复请求");
+    noPath.NoRoute(5300);
+    Check(!noPath.BeginRoute(request, default, true, 18000) &&
+        noPath.BeginRoute(request with { Options = 9 }, default, false, 18000), "条件改变立即重算");
+    noPath.NoRoute(19000);
+    Check(noPath.BeginRoute(request with { Options = 9 }, new(5, 0, 1), false, 19500),
+        "手动接近入口后立即恢复");
     recovery.Hold(key, 1000, "付款未确认", true, false);
     Check(recovery.AvoidCharge(key) && !recovery.AvoidCharge(key with { Step = 2 }) &&
         !recovery.AvoidCharge(key with { Actor = 8 }) && !recovery.AvoidCharge(key with { Issuer = true }),
