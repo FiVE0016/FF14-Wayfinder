@@ -35,7 +35,39 @@ internal sealed class QuestDialogue
     private int previous = -1;
 
     private (int Start, int End, string Speaker)? branch;
-    internal bool InBranch => branch != null;
+    private int exchange = -1;
+    private readonly HashSet<string> cast = new(StringComparer.Ordinal);
+    private readonly HashSet<string> bound = new(StringComparer.Ordinal);
+    internal bool InBranch => branch != null || exchange >= 0;
+
+    // A different questioner must be both a named participant in this quest
+    // and a bound NPC. Script key spelling alone cannot identify an actor.
+    internal void ReadCast(Lumina.Excel.Sheets.Quest quest, Func<uint, uint> levelActor,
+        Func<uint, string?> npcName)
+    {
+        foreach (var entry in quest.QuestParams)
+        {
+            var key = entry.ScriptInstruction.ToString();
+            var bind = key.StartsWith("BIND_", StringComparison.Ordinal);
+            if (!bind && !key.StartsWith("ACTOR", StringComparison.Ordinal) &&
+                !key.StartsWith("LOC_", StringComparison.Ordinal)) continue;
+            var actor = bind ? levelActor(entry.ScriptArg) : entry.ScriptArg;
+            if (actor is < 1000000 or >= 2000000 || npcName(actor)?.Trim() is not { Length: > 0 } name) continue;
+            (bind ? bound : cast).Add(name);
+        }
+    }
+
+    internal void ClearCast()
+    {
+        cast.Clear();
+        bound.Clear();
+    }
+
+    internal bool ChangedQuestioner(string first, string second) =>
+        NextQuestionRow > 0 && previous > 0 && rows[previous - 1] is { } prior &&
+        rows[previous] is { } next && next.Source != prior.Source && next.Number == prior.Number + 1 &&
+        (bound.Contains(first) && cast.Contains(first) && Matches(next, first, second) ||
+         bound.Contains(second) && cast.Contains(second) && Matches(next, second, first));
     internal bool AfterReply { get; private set; }
 
     internal static bool AwaitNext(bool afterTalk, bool occupied, long elapsed, bool afterReply = false) =>
@@ -68,7 +100,7 @@ internal sealed class QuestDialogue
     private static bool Matches(Line line, string actor, string body) =>
         actor.Length != 0 && (line.Actor == "" || line.Actor == actor) && line.Body == body;
 
-    internal void Answered(QuestAnswers.Reply? reply, int anchor, string speaker)
+    internal void Answered(QuestAnswers.Reply? reply, int anchor, string speaker, bool changedQuestioner = false)
     {
         Break();
         if (reply is not { } group) return;
@@ -76,8 +108,16 @@ internal sealed class QuestDialogue
         // The row immediately before this exact question was verified against
         // the live speaker. Require the same script actor and scene afterwards.
         if (speaker.Length == 0 || anchor != group.Question || anchor <= 0 || anchor >= rows.Count ||
-            group.Start <= anchor + 1 || group.Start >= rows.Count || rows[anchor - 1] is not { } from ||
-            from.Actor != "" && speaker != from.Actor) return;
+            group.Start <= anchor + 1 || group.Start >= rows.Count || rows[anchor - 1] is not { } from) return;
+        if (changedQuestioner)
+        {
+            // The first participant to respond may be neither the target nor
+            // the questioner. Never scan forward past this exact reply group.
+            if (rows[group.Start] is { } first && first.Number - from.Number is 1 or 2)
+                exchange = group.Start;
+            return;
+        }
+        if (from.Actor != "" && speaker != from.Actor) return;
         var end = group.Start;
         int? prior = null;
         while (end < rows.Count && rows[end] is { } line && line.Source == from.Source &&
@@ -95,6 +135,15 @@ internal sealed class QuestDialogue
 
     private int FollowingRow(string first, string second)
     {
+        if (exchange >= 0)
+        {
+            var row = previous < 0 ? exchange : previous + 1;
+            if (row >= rows.Count || rows[row] is not { } next ||
+                previous >= 0 && (rows[previous] is not { } prior || next.Number != prior.Number + 1)) return -1;
+            bool Match(string who, string text) => cast.Contains(who) && Matches(next, who, text) &&
+                (previous >= 0 || Locate(who, text) == row);
+            return Match(first, second) || Match(second, first) ? row : -1;
+        }
         if (branch is { } range)
         {
             // Script answer numbers are not branch offsets. Identify the
@@ -151,6 +200,7 @@ internal sealed class QuestDialogue
     {
         previous = -1;
         branch = null;
+        exchange = -1;
         AfterReply = false;
     }
 }

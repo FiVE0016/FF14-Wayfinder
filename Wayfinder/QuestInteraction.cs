@@ -42,6 +42,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
     private readonly HashSet<int> menus = [];
     private QuestAnswers? answers;
     private int questionRow = -1;
+    private bool changedQuestioner;
     private QuestDialogue? dialogue;
     private MovieLink? movie;
     private bool resumed;
@@ -67,6 +68,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         seen = completeSent = false;
         menus.Clear();
         questionRow = -1;
+        changedQuestioner = false;
         answers = null;
         dialogue = null;
         movie = null;
@@ -249,6 +251,18 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
                     answers.Read(key, body);
                     dialogue.Read(key, body);
                     if (ScriptLine(key, body)) script.Add(body);
+                }
+                try
+                {
+                    var levels = Data.GetExcelSheet<Lumina.Excel.Sheets.Level>();
+                    var npcs = Data.GetExcelSheet<Lumina.Excel.Sheets.ENpcResident>();
+                    dialogue.ReadCast(row, id => levels.GetRowOrDefault(id)?.Object.RowId ?? 0,
+                        id => npcs.GetRowOrDefault(id)?.Singular.ToString());
+                }
+                catch (Exception)
+                {
+                    // Missing optional cast metadata must not discard the dialogue index.
+                    dialogue.ClearCast();
                 }
             }
             catch (Exception e)
@@ -674,7 +688,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
                 AtkValue value = new() { Type = AtkValueType.Int, Int = choice };
                 unit->FireCallback(1, &value, true);
             }
-            dialogue?.Answered(reply, anchor, goal.Name.Trim());
+            dialogue?.Answered(reply, anchor, goal.Name.Trim(), anchor >= 0 && changedQuestioner);
             Status = $"已提交核实过的第 {choice + 1} 项，等待游戏反馈。";
         }
         else if (results != null)
@@ -694,12 +708,13 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
             if (!Advance(talk, fingerprint)) return End("对话变化或暂不可推进，已交还操作。", true);
             LoadText(quest);
             dialogue?.Observed(first, second);
-            // Never carry this evidence across a new interaction, a changed
-            // speaker, a cinematic, or a page advanced by another plugin.
+            // A verified adjacent page can pass the question to another
+            // participant. The whole menu must still match that precise row.
             var speaker = goal.Name.Trim();
-            if (!cinematic && goal.Kind == GoalKind.Talk && speaker.Length > 0 &&
-                (first == speaker || second == speaker))
-                questionRow = dialogue?.NextQuestionRow ?? -1;
+            changedQuestioner = !Accepting && proof == Proof.Continuation &&
+                first != speaker && second != speaker && dialogue?.ChangedQuestioner(first, second) == true;
+            questionRow = !cinematic && goal.Kind == GoalKind.Talk && speaker.Length > 0 &&
+                (first == speaker || second == speaker || changedQuestioner) ? dialogue?.NextQuestionRow ?? -1 : -1;
             movie?.ObserveTalk(now);
             Status = skip ? "正在快速跳过当前任务对白。" : "已请求推进一页对话。";
         }

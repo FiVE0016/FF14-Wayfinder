@@ -133,5 +133,46 @@ internal static partial class Program
             Check(!dialogue.InBranch && !dialogue.Follows(speaker, rows[start + 1].Body, true, true, false),
                 step + " 取消后不延续答复");
         }
+
+        // Stage six starts with the quest target, passes the question to
+        // a second participant and resumes with three different villagers.
+        var levels = game.Excel.GetSheet<Level>();
+        var q11 = rows.FindIndex(r => r.Key.EndsWith("_Q11_000_000", StringComparison.Ordinal));
+        var target = residents.GetRow(1035630).Singular.ToString();
+        var questioner = residents.GetRow(1035629).Singular.ToString();
+        var opening = rows[q11 - 2].Body;
+        var prompt = rows[q11 - 1].Body;
+        Check(target != questioner && q11 >= 2, "多人提问人不同于最先点到的对象");
+        dialogue.Observed(target, opening);
+        Check(dialogue.Follows(questioner, prompt, true, true, false), "从目标接到紧邻的提问人");
+        dialogue.Observed(questioner, prompt);
+        Check(!dialogue.ChangedQuestioner(questioner, prompt), "没有出场证据不接管换人后的选项");
+        dialogue.ReadCast(quest, id => levels.GetRowOrDefault(id)?.Object.RowId ?? 0,
+            id => residents.GetRowOrDefault(id)?.Singular.ToString());
+        Check(dialogue.ChangedQuestioner(questioner, prompt) && dialogue.ChangedQuestioner(prompt, questioner) &&
+            !dialogue.ChangedQuestioner("无关角色", prompt) && !dialogue.ChangedQuestioner(questioner, opening),
+            "核验问话角色、完整原文与实际绑定");
+        var keyRow = dialogue.NextQuestionRow;
+        var menu = rows.Skip(q11 + 1).Take(3).Select(r => r.Body).ToArray();
+        Check(answers.Match(menu, "", 0, keyRow) < 0 && answers.Match(menu[..2], "", 1, keyRow) < 0 &&
+            answers.Match(menu, "", 2, keyRow) == 2, "换人后仍按回复偏好核验整组选项");
+        var pick = answers.Match(menu, "", 1, out var group, keyRow);
+        Check(pick == 0 && group?.Question == q11, "多人场景仍需准确的提问行");
+        dialogue.Break();
+        dialogue.Answered(group, keyRow, target, true);
+        var startRow = q11 + 4;
+        Check(dialogue.InBranch && !dialogue.Follows("无关角色", rows[startRow].Body, true, true, false) &&
+            !dialogue.Follows(target, rows[startRow + 1].Body, true, true, false), "多人回复不跳行或推进无关演员");
+        uint[] cast = [1036495, 1036497, 1036496, 1029445, 1029445, 1029445, 1029445];
+        for (var i = 0; i < cast.Length; i++)
+        {
+            var name = residents.GetRow(cast[i]).Singular.ToString();
+            var body = rows[startRow + i].Body;
+            Check(dialogue.Follows(name, body, true, true, false) &&
+                !dialogue.Follows(name, body, true, false, false) &&
+                !dialogue.Follows(name, body, true, true, true), $"多人答复后的第 {i + 1} 页");
+            dialogue.Observed(name, body);
+        }
+        dialogue.Break();
     }
 }
