@@ -10,6 +10,7 @@ internal static partial class Program
     private static void Acceptance()
     {
         EmoteAliases();
+        FreeDialogueChecks();
         Check(MayRecheck(GoalKind.Talk, false, false, false, false), "普通空交互交还给行程重查");
         Check(!MayRecheck(GoalKind.Talk, false, false, true, false) &&
             !MayRecheck(GoalKind.Talk, false, false, false, true) &&
@@ -214,6 +215,53 @@ internal static partial class Program
         ReplyMatching();
         AnswerWindows();
         JourneyFallback();
+    }
+
+    private static void FreeDialogueChecks()
+    {
+        var flow = new FreeDialogue();
+        Check(flow.Enter(1, 22, true, 1000), "手动打开 NPC 对话，无需先运行任务");
+        Check(!flow.Ready("Talk", 10, 1000, 1800, null, null) &&
+            !flow.Ready("Talk", 10, 2799, 1800, null, null) &&
+            flow.Ready("Talk", 10, 2800, 1800, null, null) &&
+            !flow.Ready("Talk", 10, 6000, 1800, null, null), "留出阅读时间，同页不重复翻页");
+        flow.Pause();
+        Check(!flow.Ready("Talk", 11, 6100, 1800, null, null) &&
+            !flow.Ready("Talk", 12, 7900, 1800, null, null) &&
+            flow.Ready("Talk", 12, 9700, 1800, null, null), "手动翻页后只处理稳定的新页");
+        flow.Stop();
+        Check(!flow.Enter(1, 22, true, 10000) && !flow.Enter(1, 22, false, 10050) &&
+            !flow.Enter(1, 22, true, 10300), "停止后原对话短暂收起也不恢复");
+        Check(!flow.Enter(1, 22, false, 10400) && !flow.Enter(1, 22, false, 11000) &&
+            flow.Enter(1, 22, true, 11200), "新对话重新按偏好处理");
+        flow.Stop();
+        Check(flow.Enter(2, 22, true, 11300) && !flow.Enter(0, 22, true, 11400),
+            "角色变更隔离，未登录不处理");
+        var sheet = new QuestAnswers();
+        const string prompt = "如何作答？";
+        string[] names = ["仰望星空", "眺望大海"];
+        Check(FreeChoice(sheet, names, prompt, 1, false, false, out var answer) == 0 &&
+            FreeChoice(sheet, names, prompt, 2, false, false, out _) == 1 &&
+            FreeChoice(sheet, names, prompt, 0, false, false, out _) < 0,
+            "无任务剧本的普通提问遵守首项、末项和唯一偏好");
+        Check(FreeChoice(sheet, ["今晚晴朗"], prompt, 0, false, false, out _) == 0 &&
+            FreeChoice(sheet, names, "", 1, true, false, out _) == 0 &&
+            FreeChoice(sheet, names, "", 1, false, false, out _) < 0 &&
+            FreeChoice(sheet, names, prompt, 1, false, true, out _) < 0, "专用过场列表、普通菜单和禁用选项分开");
+        foreach (var risk in new[] { "传送", "参加副本", "需要500金币", "是", "取消", "兑换", "放弃任务", "接受任务", "领取奖励" })
+            Check(FreeChoice(sheet, ["你好", risk], prompt, 1, false, false, out _) < 0 &&
+                FreeChoice(sheet, ["你好", risk], "", 1, true, false, out _) < 0, $"日常对话不操作 {risk}");
+        Check(!flow.Ready("SelectString", 1, 12000, 850, null, answer) &&
+            flow.Ready("SelectString", 1, 12850, 850, null, answer) &&
+            !flow.Ready("SelectString", 2, 13200, 850, null, answer) &&
+            !flow.Ready("SelectString", 2, 14700, 850, null, answer), "选项重排不重复提交");
+        sheet.Read("TEXT_TEST_00100_Q1_000_100", prompt);
+        sheet.Read("TEXT_TEST_00100_A1_000_101", names[0]);
+        sheet.Read("TEXT_TEST_00100_A1_000_102", names[1]);
+        Check(FreeChoice(sheet, [names[1], names[0]], "", 1, false, false, out _) == 1 &&
+            FreeChoice(sheet, [names[1], names[0]], "", 2, false, false, out _) == 0 &&
+            FreeChoice(sheet, [names[0]], prompt, 1, false, false, out _) < 0,
+            "日常对话有剧本时尊重剧本顺序，不替残缺列表作答");
     }
 
     private static void JourneyFallback()

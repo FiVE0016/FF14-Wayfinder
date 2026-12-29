@@ -54,7 +54,12 @@ public sealed partial class Plugin
             }
             Help(help);
         }
-        Section("对话与剧情");
+        Section("日常对话（未执行任务时）");
+        Toggle("自动对话翻页", options.FreeAdvance, static (s,v) => s.FreeAdvance = v,
+            "手动与 NPC 交谈时，按对白长度留出阅读时间后翻页。不会主动找人、接取任务或跳过动画。输入 /wf stop 可停止这一次对话。");
+        Toggle("自动选择对话选项", options.FreeChoices, static (s,v) => s.FreeChoices = v,
+            "独立于翻页。仅自动回答剧情问题，沿用回复偏好。没有剧本时按屏幕顺序选择。不会操作商店、交通、付款和确认窗口。");
+        Section("任务对话与剧情");
         Toggle("过场或界面隐藏时自动处理", options.AutoHandleScenes, static (s,v) => s.AutoHandleScenes = v,
             "主动执行时可从正在播放的过场开始。缺少事件编号也按下方选项处理。界面隐藏时接续可见对白，恢复后重新核对进度。");
         Toggle("关闭窗口后继续执行", options.KeepRunningWhenHidden, static (s,v) => s.KeepRunningWhenHidden = v,
@@ -73,7 +78,7 @@ public sealed partial class Plugin
             "包含首次观看的剧情。只跳过当前任务中游戏允许跳过的片段，不可跳过时等待自然播放。不会处理已有的跳过窗口。");
         Toggle("自动选择选项", options.SelectOptions, static (s,v) => s.SelectOptions = v,
             "选择唯一同名任务，或依据下方偏好选择已核对的剧情回答。无法判断、付费、交通或奖励相关选项请手动操作。");
-        ImGui.BeginDisabled(!options.SelectOptions);
+        ImGui.BeginDisabled(!options.SelectOptions && !options.FreeChoices);
         try
         {
             ImGui.SetNextItemWidth(em * 8.7f);
@@ -91,7 +96,7 @@ public sealed partial class Plugin
                 }
                 finally { ImGui.EndCombo(); }
             }
-            Help("默认仅处理唯一选项。多项剧情回答可选择按国服任务文本中的顺序取第一项或最后一项。此偏好不判断谜题的正确答案。");
+            Help("日常对话和任务共用此偏好。默认仅处理唯一选项。多项回答按国服剧本顺序取首项或末项，无剧本的明确提问按屏幕顺序。不判断谜题的正确答案。");
         }
         finally { ImGui.EndDisabled(); }
 

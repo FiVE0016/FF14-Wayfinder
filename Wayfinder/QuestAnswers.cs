@@ -269,10 +269,11 @@ internal sealed class QuestAnswers
 
     // Only an explicit story heading can replace missing script data. Never
     // use a partial, ambiguous or disabled list to reconstruct a known answer.
-    internal int VisibleReply(string[] names, string prompt, int preference, out Reply? reply)
+    internal int VisibleReply(string[] names, string prompt, int preference, out Reply? reply, bool cutsceneList = false)
     {
         reply = null;
-        if (!StoryPrompt(prompt) || Sensitive(prompt) || preference is < 0 or > 2 ||
+        if ((!StoryPrompt(prompt) && !(cutsceneList && prompt.Length == 0)) ||
+            Sensitive(prompt) || preference is < 0 or > 2 ||
             names.Length is < 1 or > 16 || preference == 0 && names.Length != 1 ||
             names.Any(v => string.IsNullOrWhiteSpace(v) || v.Length > 256 || Sensitive(v) ||
                 v.Any(char.IsDigit) || v.Contains('￥') || v.Contains('$')) ||

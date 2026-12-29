@@ -122,6 +122,25 @@ internal static partial class Program
                 "查看装备、穿戴等要求不可当成交物");
         }
         var areas = game.Excel.GetSheet<TerritoryType>();
+        bool Duty(uint id, byte sequence) =>
+            QuestReader.RequiresDuty(quests.GetRow(id), sequence, levels, areas, ReadScript);
+        Check(Duty(70500, 1) && !Duty(70500, 0) && !Duty(70500, 2) && !Duty(70500, 255),
+            "爆炸的恶意只在轻量级3需要进本，后续亚纳对话与交付可继续");
+        Check(Duty(65620, 4) && Duty(65620, 5) && Duty(67916, 1) && Duty(70182, 3),
+            "副本区域、同一讨伐的室外入口、无地点随机任务和多变迷宫均可识别");
+        Check(!Duty(71008, 1) && !Duty(71008, 5) && Duty(71008, 6) &&
+            !Duty(70964, 5) && !Duty(65774, 4),
+            "后续有副本也保留当前野外战斗、剧情和使用道具，危命任务不算副本");
+        foreach (var mapBatch in new[] { false, true })
+        {
+            QuestEntry[] accepted = [new(70500, "爆炸的恶意", 1), new(65620, "冷若霜雪的冰神希瓦", 5),
+                new(71008, "发动", 1)];
+            var queue = new AcceptedBatch(7, accepted, mapBatch);
+            while (!queue.Done && Duty(queue.Current.Id, queue.Current.Sequence)) queue.Finish(false);
+            Check(!queue.Done && queue.Current.Id == 71008 && queue.Deferred is [70500, 65620] &&
+                queue.Completed == 0 && accepted[0].Sequence == 1,
+                "地图和已接列表均连续暂放副本，不计为完成，接着执行普通任务");
+        }
         QuestReader.Site[] Search(uint id, byte step, bool missing = false, bool wrong = false)
         {
             var row = quests.GetRow(id);

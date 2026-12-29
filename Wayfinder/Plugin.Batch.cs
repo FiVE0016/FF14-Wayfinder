@@ -7,6 +7,23 @@ public sealed partial class Plugin
 {
     private AcceptedBatch? batch;
     private long nextBatch;
+    private (uint Id, byte Sequence) checkedDuty;
+    private bool requiresDuty;
+
+    private bool DeferDuty(long now, QuestEntry item)
+    {
+        if (checkedDuty != (item.Id, item.Sequence))
+        {
+            requiresDuty = data.GetExcelSheet<Quest>().GetRowOrDefault(item.Id) is { } row &&
+                QuestReader.RequiresDuty(row, item.Sequence, data.GetExcelSheet<Level>(),
+                    data.GetExcelSheet<TerritoryType>(), name => data.GetExcelSheet<Lumina.Excel.RawRow>(null, name));
+            checkedDuty = (item.Id, item.Sequence);
+        }
+        if (!requiresDuty || run.Active && (dialog.Active || dialog.InEvent || dialog.OpenDialogue ||
+            crystals.ConfirmPending || ferry.Occupied || dialog.AcceptanceBlocker() != null)) return false;
+        FinishBatchItem(now, false, $"阶段 {item.Sequence} 需要进入副本或对战区域，保留任务。");
+        return true;
+    }
 
     private bool BatchActive => batch != null;
     private string BatchStatus => batch?.Status ?? "";
@@ -128,6 +145,7 @@ public sealed partial class Plugin
             return true;
         }
         queue.Present();
+        if (DeferDuty(now, item)) return true;
         owner = actor.EntityId;
         zone = (ushort)client.TerritoryType;
         position = actor.Position;
@@ -144,7 +162,9 @@ public sealed partial class Plugin
         if (stamp != 0 || completed)
         {
             batch.Present();
-            return false;
+            // Wait for the expedition's progress debounce and the previous
+            // dialogue to finish before acting on a new objective.
+            return !completed && selected != null && run.Current(selected, stamp) && DeferDuty(now, selected);
         }
         if (nav.Running) nav.Stop();
         if (batch.Missing(now) && !dialog.InEvent && !dialog.OpenDialogue && dialog.AcceptanceBlocker() == null)

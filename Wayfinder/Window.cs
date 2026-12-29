@@ -52,7 +52,7 @@ public sealed partial class Plugin
         if (disposed) return;
         if (!open)
         {
-            if (Executing || dialog?.Accepting == true) dialog?.CaptureMouse(ImGui.GetIO().WantCaptureMouse);
+            if (Executing || dialog?.Accepting == true || options.FreeEnabled) dialog?.CaptureMouse(ImGui.GetIO().WantCaptureMouse);
             return;
         }
         var em = ImGui.GetFontSize();
@@ -420,6 +420,9 @@ public sealed partial class Plugin
         try
         {
             pi.SavePluginConfig(updated);
+            if (options.FreeEnabled && !updated.FreeEnabled) dialog?.Free.Reset();
+            else if (options.FreeAdvance != updated.FreeAdvance || options.FreeChoices != updated.FreeChoices ||
+                options.AnswerStyle != updated.AnswerStyle) dialog?.Free.Pause();
             options = updated;
             if (!options.StartOnAccept) acceptance.CancelStart();
             run.CrossZones = options.CrossZones;

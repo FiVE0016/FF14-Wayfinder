@@ -13,6 +13,71 @@ internal sealed unsafe partial class QuestReader
         Vector3 Position, GoalKind Kind, int Confidence, string Reason, bool AllRequired = false,
         byte CompletionMask = 0, bool ProgressVerified = false);
 
+    // Batch runs can reach a mandatory instance before the route planner has a
+    // usable coordinate. Inspect the current objective in the game tables first.
+    internal static bool RequiresDuty(Quest row, byte sequence, ExcelSheet<Level> levels,
+        ExcelSheet<TerritoryType> areas, Func<string, ExcelSheet<RawRow>> script)
+    {
+        if (sequence == 0) return false;
+        int current = -1, previousDuty = -1;
+        for (var i = 0; i < row.TodoParams.Count; i++)
+        {
+            var todo = row.TodoParams[i];
+            if (todo.ToDoCompleteSeq != sequence && todo.ToDoCompleteSeq != sequence - 1) continue;
+            if (todo.ToDoCompleteSeq == 0) continue;
+            if (todo.ToDoCompleteSeq == sequence) current = i;
+            var duty = false;
+            foreach (var link in todo.ToDoLocation)
+            {
+                if (link.RowId == 0) continue;
+                if (levels.GetRowOrDefault(link.RowId) is not { } level ||
+                    areas.GetRowOrDefault(level.Territory.RowId) is not { } area ||
+                    area.ContentFinderCondition.RowId == 0 && !area.IsPvpZone)
+                {
+                    // Alternative open-world locations may still be accessible.
+                    duty = false;
+                    break;
+                }
+                duty = true;
+            }
+            if (!duty) continue;
+            if (todo.ToDoCompleteSeq == sequence) return true;
+            previousDuty = i;
+        }
+
+        // Some duty entrances and roulettes have only an outdoor marker or no
+        // location at all. Neither a quest-wide instance key nor a generic event
+        // listener is sufficient evidence by itself (e.g. field fights or FATEs).
+        if (current < 0 || sequence == 255) return false;
+        var trigger = false;
+        foreach (var listener in row.QuestListenerParams)
+            if (listener.ActorSpawnSeq == sequence && listener.Listener is 5010000 or 5020000)
+                trigger = true;
+        if (!trigger) return false;
+        var instance = false;
+        foreach (var p in row.QuestParams)
+            if (p.ScriptArg != 0 && p.ScriptInstruction.ToString().StartsWith("INSTANCEDUNGEON", StringComparison.Ordinal))
+                instance = true;
+        if (!instance) return false;
+        try
+        {
+            var label = $"TEXT_{row.Id}_TODO_{current:00}";
+            var previous = previousDuty < 0 ? null : $"TEXT_{row.Id}_TODO_{previousDuty:00}";
+            var lines = script($"quest/{(ushort)row.RowId / 100:000}/{row.Id}");
+            if (lines.Count is 0 or > 2000) return false;
+            string? text = null, prior = null;
+            foreach (var line in lines)
+            {
+                var key = line.ReadStringColumn(0).ToString();
+                if (key.Equals(label, StringComparison.OrdinalIgnoreCase)) text = line.ReadStringColumn(1).ToString();
+                if (key.Equals(previous, StringComparison.OrdinalIgnoreCase)) prior = line.ReadStringColumn(1).ToString();
+            }
+            return !string.IsNullOrWhiteSpace(text) && (text == prior ||
+                text.StartsWith("突破", StringComparison.Ordinal) || text.StartsWith("完成随机任务", StringComparison.Ordinal));
+        }
+        catch (Exception) { return false; } // The optional quest script can be unavailable.
+    }
+
     // A tracked objective is scoped to this quest and sequence. Map groups
     // have no sequence, so a map-only entry also needs an exact event link.
     internal static Site[] Recover(QuestEntry quest, Quest? row, Hints hints, ExcelSheet<Level> levels)

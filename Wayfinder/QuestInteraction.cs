@@ -467,6 +467,25 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         return script?.Contains(text) == true;
     }
 
+    private QuestRow? ReadScript(uint questId, QuestAnswers answers, QuestDialogue? dialogue, HashSet<string>? script)
+    {
+        if (Data == null) return null;
+        if (Data.GetExcelSheet<QuestRow>().GetRowOrDefault(questId) is not { } row) return null;
+        var name = $"quest/{(ushort)questId / 100:000}/{row.Id}";
+        var lines = Data.GetExcelSheet<RawRow>(null, name);
+        if (lines.Count > 2000) return null;
+        var player = objects.LocalPlayer?.Name.TextValue ?? "";
+        foreach (var line in lines)
+        {
+            var key = line.ReadStringColumn(0).ToString();
+            var body = ScriptBody(line.ReadStringColumn(1).AsSpan(), player);
+            answers.Read(key, body);
+            dialogue?.Read(key, body);
+            if (script != null && ScriptLine(key, body)) script.Add(body);
+        }
+        return row;
+    }
+
     private void LoadText(QuestEntry quest)
     {
         if (Data == null) return;
@@ -477,19 +496,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
             dialogue = new();
             try
             {
-                if (Data.GetExcelSheet<QuestRow>().GetRowOrDefault(quest.Id) is not { } row) return;
-                var name = $"quest/{(ushort)quest.Id / 100:000}/{row.Id}";
-                var lines = Data.GetExcelSheet<RawRow>(null, name);
-                if (lines.Count > 2000) return;
-                var player = objects.LocalPlayer?.Name.TextValue ?? "";
-                foreach (var line in lines)
-                {
-                    var key = line.ReadStringColumn(0).ToString();
-                    var body = ScriptBody(line.ReadStringColumn(1).AsSpan(), player);
-                    answers.Read(key, body);
-                    dialogue.Read(key, body);
-                    if (ScriptLine(key, body)) script.Add(body);
-                }
+                if (ReadScript(quest.Id, answers, dialogue, script) is not { } row) return;
                 try
                 {
                     var levels = Data.GetExcelSheet<Lumina.Excel.Sheets.Level>();
@@ -1068,18 +1075,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
             storyAt = 0;
             questionRow = -1;
             menus.Add(fingerprint);
-            if (sceneList != null)
-            {
-                var list = ((AddonCutSceneSelectString*)sceneList)->OptionList;
-                if (list == null || choice >= list->GetItemCount() || list->GetItemDisabledState(choice))
-                    return End("剧情选项已变化，未提交。", true);
-                list->DispatchItemEvent(choice, AtkEventType.ListItemClick);
-            }
-            else
-            {
-                AtkValue value = new() { Type = AtkValueType.Int, Int = choice };
-                unit->FireCallback(1, &value, true);
-            }
+            if (!SubmitMenu(unit, sceneList, choice)) return End("剧情选项已变化，未提交。", true);
             dialogue?.Answered(reply, anchor, goal.Name.Trim(), anchor >= 0 && changedQuestioner);
             Status = $"已提交核实过的第 {choice + 1} 项，等待游戏反馈。";
         }
@@ -1138,18 +1134,19 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
     internal static bool CanReply(bool disabled, Proof proof) =>
         !disabled && proof is Proof.Native or Proof.Handler or Proof.Cinematic;
 
-    private int FindChoice(QuestEntry quest, AtkUnitBase* icon, AtkUnitBase* text, AtkUnitBase* scene,
-        Proof proof, int preference, out int fingerprint, out QuestAnswers.Reply? reply)
+    private static int ReadMenu(AtkUnitBase* icon, AtkUnitBase* text, AtkUnitBase* scene,
+        out string[] names, out string question, out int fingerprint, out bool disabled)
     {
+        names = [];
+        question = "";
         fingerprint = 0;
-        reply = null;
+        disabled = false;
         var popup = scene != null ? null : icon != null ? &((AddonSelectIconString*)icon)->PopupMenu.PopupMenu :
             &((AddonSelectString*)text)->PopupMenu.PopupMenu;
         var list = scene != null ? ((AddonCutSceneSelectString*)scene)->OptionList : popup->List;
         if (list == null || popup != null && popup->EntryNames == null) return -2;
         var count = list->GetItemCount();
         if (count is < 1 or > 32 || popup != null && popup->EntryCount != count) return -2;
-        var question = "";
         if (scene != null && ((AddonCutSceneSelectString*)scene)->TextLabel != null)
             question = NodeText(((AddonCutSceneSelectString*)scene)->TextLabel->AtkTextNode);
         if (text != null)
@@ -1158,10 +1155,9 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
             if (QuestAnswers.Sensitive(heading) || QuestAnswers.Operation(heading)) return -1;
             if (QuestAnswers.ScriptPrompt(heading)) question = heading;
         }
-        var names = new string[count];
+        names = new string[count];
         var hash = new HashCode();
         hash.Add(question);
-        var disabled = false;
         for (var i = 0; i < names.Length; ++i)
         {
             var value = popup != null ? popup->EntryNames[i] : list->GetItemLabel(i);
@@ -1172,8 +1168,163 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
             disabled |= list->GetItemDisabledState(i);
         }
         fingerprint = hash.ToHashCode();
+        return count;
+    }
+
+    private static bool SubmitMenu(AtkUnitBase* unit, AtkUnitBase* sceneList, int choice)
+    {
+        if (sceneList != null)
+        {
+            var list = ((AddonCutSceneSelectString*)sceneList)->OptionList;
+            if (list == null || choice >= list->GetItemCount() || list->GetItemDisabledState(choice))
+                return false;
+            list->DispatchItemEvent(choice, AtkEventType.ListItemClick);
+        }
+        else
+        {
+            AtkValue value = new() { Type = AtkValueType.Int, Int = choice };
+            unit->FireCallback(1, &value, true);
+        }
+        return true;
+    }
+
+    // A separate state machine for conversations opened by the player. It
+    // keeps no addon pointers and never starts a quest or interacts with an NPC.
+    internal sealed class FreeDialogue
+    {
+        private (ulong Owner, uint Area) scope;
+        private (string Name, int Hash)? candidate, last;
+        private long since, submitted, left;
+        private readonly DailyDialogGate grace = new();
+        private readonly HashSet<int> replies = [];
+        private bool stopped;
+        internal uint Quest { get; set; }
+        internal QuestAnswers Sheet { get; set; } = new();
+
+        internal void Reset()
+        {
+            scope = default;
+            candidate = last = null;
+            since = submitted = left = Quest = 0;
+            stopped = false;
+            replies.Clear();
+            Sheet = new();
+            grace.Reset();
+        }
+
+        internal void Pause() => candidate = null;
+        internal void Stop() { Pause(); stopped = true; }
+
+        internal bool Enter(ulong player, uint area, bool occupied, long now)
+        {
+            if (scope != default && (player == 0 || area == 0 || scope != (player, area))) Reset();
+            if (player == 0 || area == 0) return false;
+            scope = (player, area);
+            if (!occupied)
+            {
+                Pause();
+                if (left == 0) left = now;
+                if (now - left >= 600 && (stopped || submitted != 0 || Quest != 0)) Reset();
+                return false;
+            }
+            left = 0;
+            return !stopped;
+        }
+
+        internal bool Ready(string name, int hash, long now, int delay, Func<string, bool>? dailyEnabled,
+            QuestAnswers.Reply? reply)
+        {
+            var key = (name, hash);
+            var yielding = grace.Wait(name, hash, now, dailyEnabled);
+            if (candidate != key) { candidate = key; since = now; return false; }
+            if (yielding || last == key || now - since < delay || !Stable(false, now - since, now - submitted))
+                return false;
+            if (reply is { } answer && !replies.Add(answer.Question)) return false;
+            submitted = now;
+            last = key;
+            return true;
+        }
+    }
+
+    internal FreeDialogue Free { get; } = new();
+
+    internal static int FreeChoice(QuestAnswers sheet, string[] labels, string question, int preference,
+        bool cinematic, bool disabled, out QuestAnswers.Reply? reply)
+    {
+        reply = null;
+        if (disabled || QuestAnswers.Sensitive(question) || QuestAnswers.Operation(question) ||
+            labels.Any(QuestAnswers.Operation)) return -1;
+        var exact = sheet.Match(labels, question, preference, out reply);
+        if (exact >= 0) return exact;
+        // A plain option list can be a shop, destination or activity menu.
+        // Only the dedicated cutscene answer window can omit its heading.
+        return sheet.VisibleReply(labels, question, preference, out reply, cinematic);
+    }
+
+    internal void PollFree(long now, bool advance, bool choose, int preference, bool movie)
+    {
+        if (Active || !InEvent || AcceptanceBlocker() != null || ReadInput() != InputState.Clear)
+        { Free.Pause(); return; }
+        var scene = Find("CutSceneSelectString");
+        var text = Find("SelectString");
+        var icon = Find("SelectIconString");
+        if (scene != null || text != null || icon != null)
+        {
+            // Never advance a Talk window still showing underneath the menu.
+            var unit = scene != null ? scene : text != null ? text : icon;
+            if (!choose || !ReadyDialogue(unit) || scene != null && (!movie || text != null || icon != null) ||
+                text != null && icon != null)
+            { Free.Pause(); return; }
+            var quest = OfferEvent();
+            if (quest == uint.MaxValue) { Free.Pause(); return; }
+            if (quest != Free.Quest)
+            {
+                Free.Pause();
+                Free.Quest = quest;
+                Free.Sheet = new();
+                if (quest != 0 && Data != null)
+                {
+                    try { ReadScript(quest, Free.Sheet, null, null); }
+                    catch (Exception) { Free.Sheet = new(); }
+                }
+            }
+            if (ReadMenu(icon, text, scene, out var names, out var question, out var hash, out var disabled) < 0)
+            { Free.Pause(); return; }
+            var index = FreeChoice(Free.Sheet, names, question, preference, scene != null, disabled, out var reply);
+            if (index < 0 || reply == null) { Free.Pause(); return; }
+            if (!Free.Ready(unit->NameString, hash, now, 850, DailyEnabled, reply)) return;
+            if (OfferEvent() != quest || Find(unit->NameString) != unit ||
+                ReadMenu(icon, text, scene, out _, out _, out var check, out disabled) < 0 || disabled || check != hash ||
+                !SubmitMenu(unit, scene, index))
+            { Free.Stop(); return; }
+            if (Diagnostics?.Invoke() == true)
+                log.Information("[WAYFINDER] 日常对话已选择第 {Index} 项。", index + 1);
+            return;
+        }
+
+        var talk = Find("Talk");
+        if (!advance || !ReadyDialogue(talk)) { Free.Pause(); return; }
+        var box = (AddonTalk*)talk;
+        var page = PageHash(box);
+        if (page == 0) { Free.Pause(); return; }
+        var length = Math.Max(NodeText(box->AtkTextNode220).Length, NodeText(box->AtkTextNode228).Length);
+        if (!Free.Ready("Talk", page, now, ReadingTime(length), DailyEnabled, null)) return;
+        if (!Advance(talk, page)) { Free.Stop(); return; }
+        if (Diagnostics?.Invoke() == true) log.Information("[WAYFINDER] 日常对话已翻页。");
+    }
+
+    private int FindChoice(QuestEntry quest, AtkUnitBase* icon, AtkUnitBase* text, AtkUnitBase* scene,
+        Proof proof, int preference, out int fingerprint, out QuestAnswers.Reply? reply)
+    {
+        reply = null;
+        var state = ReadMenu(icon, text, scene, out var names, out var question, out fingerprint, out var disabled);
+        if (state < 0) return state;
         if (!Accepting && scene == null && question.Length == 0 && UniqueChoice(quest.Name, names) is >= 0 and var title)
-            return list->GetItemDisabledState(title) ? -1 : title;
+        {
+            var popup = icon != null ? &((AddonSelectIconString*)icon)->PopupMenu.PopupMenu :
+                &((AddonSelectString*)text)->PopupMenu.PopupMenu;
+            return popup->List->GetItemDisabledState(title) ? -1 : title;
+        }
         if (disabled) return -1;
         if (proof == Proof.AdjacentQuestion && (text == null || scene != null || icon != null || questionRow < 0))
             return -1;

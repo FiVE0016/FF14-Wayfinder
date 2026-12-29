@@ -29,6 +29,9 @@ public sealed class Settings : IPluginConfiguration
     public bool AdvanceOnAccept { get; set; } = true;
     internal bool HandleOffer => SkipOnAccept || AdvanceOnAccept;
     internal bool WatchOffers => HandleOffer || StartOnAccept;
+    public bool FreeAdvance { get; set; }
+    public bool FreeChoices { get; set; }
+    internal bool FreeEnabled => FreeAdvance || FreeChoices;
     public bool Advance { get; set; } = true;
     public bool SkipDialogue { get; set; }
     public bool SkipCutscenes { get; set; }
@@ -294,6 +297,7 @@ public sealed partial class Plugin : IDisposable
 
     private void Stop(string reason)
     {
+        dialog?.Free.Stop();
         batch = null;
         if (MapActive) StopMap();
         if (acceptance.Introducing) stoppedOffer = (identity.ContentId, acceptance.Quest);
@@ -576,6 +580,30 @@ public sealed partial class Plugin : IDisposable
         return true;
     }
 
+    private long nextFree;
+    private void UpdateFreeDialogue(long now)
+    {
+        if (!options.FreeEnabled || now < nextFree) return;
+        nextFree = now + 60;
+        var free = dialog.Free;
+        if (!client.IsLoggedIn || flags[ConditionFlag.LoggingOut] || flags[ConditionFlag.BetweenAreas] ||
+            flags[ConditionFlag.BetweenAreas51] || objects.LocalPlayer is not { IsDead: false } player)
+        { free.Reset(); return; }
+        if (!free.Enter(player.GameObjectId, client.TerritoryType, dialog.InEvent, now)) return;
+        // Do not take over a task or an offer when its own options were disabled,
+        // the user just stopped it, or the last quest window is still closing.
+        if (Executing || dialog.Active || acceptance.Active || acceptance.PendingStart != 0 ||
+            offerWindow && now - offerSeen <= 10000 || dialog.VisibleOffer().Length != 0)
+        { free.Stop(); return; }
+        if (client.IsPvP || flags[ConditionFlag.InCombat] || flags[ConditionFlag.TradeOpen] ||
+            flags[ConditionFlag.Unconscious] || flags[ConditionFlag.PlayingMiniGame] ||
+            !options.AutoHandleScenes && (InMovie || gui.GameUiHidden) || player.IsCasting ||
+            WayNavigation.ManualMovement())
+        { free.Pause(); return; }
+        daily.Poll(now, options.CoordinateDaily, options.Diagnostics);
+        dialog.PollFree(now, options.FreeAdvance, options.FreeChoices, options.AnswerStyle, InMovie);
+    }
+
     private void Update(IFramework f)
     {
         if (disposed || f.IsFrameworkUnloading) return;
@@ -585,11 +613,13 @@ public sealed partial class Plugin : IDisposable
             UpdateCatalog(now);
             if (!initialized || open || run.Active || BatchActive || MapActive || acceptance.Active)
                 daily.Poll(now, options.CoordinateDaily, options.Diagnostics);
+            if (options.FreeEnabled && (Executing || acceptance.Active)) dialog.Free.Stop();
             if (MapActive && !BatchActive) { UpdateMap(now); return; }
             if (BatchActive && UpdateBatch(now)) return;
             // Independent of the preview refresh and the visibility of /wf.
             if (!run.Active && (options.WatchOffers || acceptance.Watching))
                 ObserveAcceptance(now);
+            if (!Executing && options.FreeEnabled) UpdateFreeDialogue(now);
             if (run.Active)
             {
                 if (passage != null) { Follow(passage, now); return; }
@@ -799,7 +829,7 @@ public sealed partial class Plugin : IDisposable
         catch (Exception error)
         {
             if (run.Active || BatchActive || MapActive) Stop("数据读取异常，已停止本次操作。");
-            else { ResetAcceptance(); nextAcceptance = now + 5000; }
+            else { dialog.Free.Stop(); ResetAcceptance(); nextAcceptance = now + 5000; }
             context = "暂时无法核对游戏数据。";
             next = now + 5000;
             if (now >= warnAt)

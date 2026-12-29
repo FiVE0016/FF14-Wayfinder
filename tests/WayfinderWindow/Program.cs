@@ -56,6 +56,10 @@ internal static unsafe class Program
             Check(Read(legacy, "AutoPayFares") is true, "旧版保留自动付费默认，费用策略不变");
             Check(Read(legacy, "AutoHandleScenes") is true && Read(legacy, "KeepRunningWhenHidden") is true,
                 "旧版缺少新配置时默认处理剧情，关闭窗口继续执行");
+            Check(Read(legacy, "FreeAdvance") is false && Read(legacy, "FreeChoices") is false,
+                "旧配置不替玩家接管任务外的日常对话");
+            Write(legacy, "FreeAdvance", !advance);
+            Write(legacy, "FreeChoices", advance);
             Write(legacy, "AutoHandleScenes", false);
             Write(legacy, "KeepRunningWhenHidden", false);
             Write(legacy, "StartOnAccept", false);
@@ -76,6 +80,8 @@ internal static unsafe class Program
             Check(Read(updated, "SelectOptions").Equals(!advance) && Read(updated, "Advance").Equals(advance) &&
                 Read(updated, "SkipDialogue").Equals(!advance) && Read(updated, "SkipCutscenes").Equals(advance) &&
                 Read(updated, "AnswerStyle") is 2 && Read(updated, "AutoPayFares") is false, "新版各对话开关与偏好独立持久化");
+            Check(Read(updated, "FreeAdvance").Equals(!advance) && Read(updated, "FreeChoices").Equals(advance) &&
+                Read(updated, "FreeEnabled") is true, "日常翻页与剧情选项可独立开启并保存");
             Write(updated, "AnswerStyle", advance ? 3 : -1);
             Upgrade(updated);
             Check(Read(updated, "AnswerStyle") is 0 && Read(legacy, "AnswerStyle") is 2,
@@ -263,6 +269,7 @@ internal static unsafe class Program
                             lastText.Contains("接取任务后立刻开始做接取的任务") &&
                             lastText.Contains("接取任务后自动跳过一切") && lastText.Contains("自动进行接取阶段的剧情") && lastText.Contains("回复偏好") &&
                             lastText.Contains("自动进行对话") && lastText.Contains("自动跳过所有动画 CG") &&
+                            lastText.Contains("自动对话翻页") && lastText.Contains("自动选择对话选项") &&
                             lastText.Contains("自动选择选项") && lastText.Contains("传送与换区") &&
                             lastText.Contains("坐骑与飞行"), $"设置页两组控件均可见 {width}");
                     if (name == "Records")
