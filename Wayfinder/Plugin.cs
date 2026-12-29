@@ -496,7 +496,7 @@ public sealed partial class Plugin : IDisposable
         }
         var stamp = quest == null ? 0 : reader.ReadProgress(quest);
         var done = id != 0 && id == journeyOwner && quest == null && reader.Completed(chosen);
-        var resumed = run.CheckSceneLoad(id, area, quest, stamp, done, now);
+        var resumed = run.CheckSceneLoad(id, area, quest, stamp, done, now, player?.Position);
         if (run.State == Journey.SceneLoad) return true;
         if (resumed && player != null)
         {
@@ -508,6 +508,7 @@ public sealed partial class Plugin : IDisposable
         }
         if (run.State == Journey.Verifying) dialog.ResumeAfterScene(now);
         else ResetInputs();
+        if (resumed) sceneGrace = now + 3500;
         next = now + 400;
         Note(run.Status);
         return true;
@@ -556,6 +557,12 @@ public sealed partial class Plugin : IDisposable
                         if (Unsafe(true, allowMovie: true) is { } refuse) Stop(refuse);
                         return;
                     }
+                }
+                if (run.AtGate && run.Locked is { GateTo: 896, Territory: 896, DataId: 2010879 } &&
+                    FactoryLink.AtFirstArea(actor.Position))
+                {
+                    Recheck(now, "已回到第一区，重新规划至工厂出口。");
+                    return;
                 }
                 if (HandleScreen(now, interaction, openStory)) return;
                 if (run.Mode != RouteMode.Lead && !client.IsPvP && client.IsLoggedIn &&

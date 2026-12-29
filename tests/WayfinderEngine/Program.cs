@@ -12,6 +12,38 @@ var q = new QuestEntry(68309, "购物高手", 1);
 var npc = new Objective(1000001, 72, "目标", 132, new(60, 22, 80), GoalKind.Talk, 92, "测试");
 var remote = npc.Position + Vector3.UnitX * 10;
 {
+    var salvage = npc with { Kind = GoalKind.Interact, Territory = 896, Position = new(-679,335,-308) };
+    var link1 = FactoryLink.Next(896, new(-499,484,268), salvage);
+    var link2 = FactoryLink.Next(896, new(-500,464,215), salvage);
+    var link3 = FactoryLink.Next(896, new(-500,401,17), salvage);
+    Check(link1 is { Index: 1 } a && a.AtStart(new(-500,484,221)) && a.Departed(new(-500,464,215)) &&
+        !a.AtStart(new(-504,484,221)), "工厂第一处仅沿中央通道下行");
+    Check(link2 is { Index: 2 } b && b.AtStart(new(-500,424,25)) && b.Departed(new(-500,401,17)) &&
+        !b.AtStart(new(-500,464,25)), "第二段核实上下层高度");
+    Check(link3 is { Index: 3 } c && c.AtStart(new(-558,383,-139)) && !c.AtStart(new(-556,383,-139)) &&
+        c.Departed(new(-566,353,-241)), "滑道入口须在实际触发区中心附近");
+    Check(link1!.Value.Landed(new(-500,464,215)) && link2!.Value.Landed(new(-500,401,17)) &&
+        !link3!.Value.Landed(new(-558,383,-153)) && !link3.Value.Landed(new(-558,362,-223)) &&
+        link3.Value.Landed(new(-566,353,-241)), "滑行期间不算路，落点逐层确认");
+    Check(FactoryLink.Next(896, new(-566,353,-241), salvage) == null &&
+        FactoryLink.Next(882, new(-499,484,268), salvage) == null &&
+        FactoryLink.Next(896, new(-499,484,268), npc) == null, "目标层及其他区域不触发");
+    var back = salvage with { DataId = 2010879, Name = "移动到第一区", GateTo = 896 };
+    var warp = new Expedition();
+    warp.Start(q, 1, 896, RouteMode.Continuous, 1000);
+    warp.Tick(q, 1, false, 896, back.Position, [back], 1600);
+    warp.Tick(q, 1, false, 896, back.Position, [back], 2200);
+    Vector3 exit = new(-494, 484, 247);
+    Check(warp.BeginSceneLoad(true, 99, 2500) &&
+        !warp.CheckSceneLoad(99, 896, q, 1, false, 2900, back.Position) &&
+        !warp.CheckSceneLoad(99, 896, q, 1, false, 3700, back.Position) &&
+        !warp.CheckSceneLoad(99, 896, q, 1, false, 3900, exit) &&
+        warp.CheckSceneLoad(99, 896, q, 1, false, 4600, exit) && warp.Steps == 0,
+        "同地图传送两次黑屏之间的原坐标不能当作到达");
+    Check(AreaGate.Confirm(back, "要前往第一区吗？") && !AreaGate.Confirm(back, "要前往第四区吗？") &&
+        !AreaGate.Confirm(back with { DataId = 2010881 }, "要前往第一区吗？"), "按具体交互物核对同图返回入口");
+}
+{
     var gate = new Objective(2010832, 51, "进入机械遗迹坑道", 814, npc.Position,
         GoalKind.Interact, 92, "", GateTo: 895);
     var gateTrip = new Expedition { CrossZones = true };
@@ -222,6 +254,17 @@ trip = Trip(Transport.Ride);
 Check(!trip.OwnRide, "未骑上时不请求下马");
 trip.Riding = true;
 Check(trip.OwnRide, "仅自动地面骑乘允许处理下马");
+Check(trip.CheckRide(5000, true, true, false, false) == RideLeg.Ground &&
+    trip.CheckRide(5200, true, false, false, true) == RideLeg.Wait &&
+    trip.CheckRide(5400, true, true, true, false) == RideLeg.Wait &&
+    trip.CheckRide(5600, true, true, true, false) == RideLeg.Wait &&
+    trip.CheckRide(5800, true, true, true, false) == RideLeg.Flight, "途中起飞等待稳定，再切换三维寻路");
+Check(trip.CheckRide(6100, false, false, true, false) == RideLeg.Wait &&
+    trip.CheckRide(6300, true, true, false, false) == RideLeg.Ground, "瞬时丢失骑乘标志不当作下马");
+Check(trip.CheckRide(7000, false, false, false, false) == RideLeg.Wait &&
+    trip.CheckRide(7400, false, false, false, false) == RideLeg.Walk && !trip.Walking, "落地后确认步行");
+trip.ContinueOnFoot();
+Check(trip.Walking && trip.Riding, "步行继续，不重复请求上马");
 var hint = npc with { Kind = GoalKind.Special, Confidence = 65 };
 e = Start(RouteMode.Lead);
 Check(e.ForMode(RouteMode.Lead, [hint], 132, remote) == hint, "唯一特殊物品目标可仅带路");

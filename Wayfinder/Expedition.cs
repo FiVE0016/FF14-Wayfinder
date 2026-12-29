@@ -302,7 +302,7 @@ internal sealed class Expedition
     }
 
     internal bool CheckSceneLoad(ulong character, ushort territory, QuestEntry? quest, ulong stamp,
-        bool complete, long now)
+        bool complete, long now, Vector3? landing = null)
     {
         if (State != Journey.SceneLoad) return false;
         if (now >= sceneDeadline) { Pause("剧情转场后未能确认任务进度，已停止。"); return false; }
@@ -310,6 +310,14 @@ internal sealed class Expedition
         { Pause("转场前后的角色或任务不同，已停止。"); return false; }
         if (character == 0 || territory == 0 || (quest == null ? !complete :
             stamp == 0 || !replanAfterLoad && territory != zone && Current(quest, stamp)))
+        {
+            pendingSince = 0;
+            return false;
+        }
+        // The factory's internal warp can briefly restore the old location
+        // between two loading flags. The territory number is unchanged.
+        if (Locked is { GateTo: 896, Territory: 896, DataId: 2010879 } &&
+            (landing is not { } point || !FactoryLink.AtFirstArea(point)))
         {
             pendingSince = 0;
             return false;

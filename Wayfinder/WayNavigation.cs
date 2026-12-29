@@ -187,6 +187,79 @@ internal sealed partial class WayNavigation : IDisposable
         return held;
     }
 
+    private FactoryLink? crossing;
+    private FactoryLink? settling;
+    private long crossedAt, settledAt;
+    private Vector3 settlement;
+
+    internal TravelState? FactoryMove(ushort area, Vector3 player, Objective target, long now)
+    {
+        if (crossing is { } active)
+        {
+            if (ManualMovement() || Territory?.Invoke() != area || area != 896) return Halt("手动操作或区域已变化。");
+            if (active.Departed(player))
+            {
+                Stop();
+                settling = active;
+                crossedAt = now;
+                Status = $"已离开第 {active.Index} 段，等待角色着地。";
+                return TravelState.Waiting;
+            }
+            if (now - issuedAt > 5200) return Halt("通道没有产生预期位移，已停止本段移动。");
+            return TravelState.Moving;
+        }
+        if (settling is { } landing)
+        {
+            if (now - crossedAt > 20000) return Halt("未能确认通道落点，已停止本段行程。");
+            if (!landing.Landed(player))
+            {
+                settledAt = 0;
+                return TravelState.Waiting;
+            }
+            if (settledAt == 0 || Vector3.DistanceSquared(settlement, player) > .09f)
+            {
+                settlement = player;
+                settledAt = now;
+                return TravelState.Waiting;
+            }
+            if (now - settledAt < 650) return TravelState.Waiting;
+            settling = null;
+            settledAt = crossedAt = 0;
+        }
+        if (FactoryLink.Next(area, player, target) is not { } link) return null;
+        if (!link.AtStart(player))
+            return Move(player, link.Start, link.Index == 3 ? .75f : 1.35f, now);
+
+        if (Running || GroundLeg)
+        {
+            StopForInteraction(now);
+            Status = $"已到第 {link.Index} 段通道，等待地面寻路释放。";
+            return TravelState.Waiting;
+        }
+        if (Stopping || disposed || Territory?.Invoke() != 896 || ManualMovement())
+            return Halt("区域或移动输入发生变化，未进入通道。");
+        var state = Snapshot(now);
+        if (!state.CanSubmit(NavigationEngine.Vnav) || vnm == null)
+        {
+            Status = "等待 vnavmesh 执行短距离直线路段。";
+            return TravelState.Waiting;
+        }
+        try
+        {
+            // Navex requires its exact computed mesh route. Only vnavmesh
+            // supports a separate straight segment across this mesh boundary.
+            selected = NavigationEngine.Vnav;
+            issuedBy = vnm;
+            issuedAt = now;
+            route = [link.End];
+            crossing = link;
+            vnav.Move(vnm, route).GetAwaiter().GetResult();
+            Status = link.Index == 3 ? "正在进入废墟滑道。" : $"正在通过第 {link.Index} 处下层通道。";
+            return TravelState.Moving;
+        }
+        catch (Exception) { return Halt("通道移动请求未成功，保留当前任务。"); }
+    }
+
     internal TravelState Move(Vector3 player, Vector3 destination, float tolerance, long now)
     {
         if (disposed || Stopping) return TravelState.Blocked;
@@ -298,7 +371,8 @@ internal sealed partial class WayNavigation : IDisposable
         }
         if (query.IsCanceled) return Halt("算路已取消");
         if (query.IsFaulted) return Retry(now, $"{GroundName} 无可行路线");
-        if (Vector3.DistanceSquared(lastPosition, player) > 4) return Halt("算路期间角色已移动");
+        if (Vector3.DistanceSquared(lastPosition, player) > 4)
+            return Retry(now, "算路期间位置变化，从落点重新规划", providerFailed: false);
         // A fully resolved task may race the provider clearing its own
         // calculating flag. Never submit or switch providers during that gap.
         if (!state.CanSubmit(selected))
@@ -417,6 +491,8 @@ internal sealed partial class WayNavigation : IDisposable
     private void StopCore(long? arrival)
     {
         if (Running) Release(arrival);
+        crossing = settling = null;
+        crossedAt = settledAt = 0;
         ForgetProviders();
         zone = 0;
         retries = 0;

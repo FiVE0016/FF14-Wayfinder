@@ -3,6 +3,7 @@ using System.Numerics;
 namespace Wayfinder;
 
 internal enum Transport { Realm, Direct, Ride }
+internal enum RideLeg { Ground, Wait, Walk, Flight }
 
 // A transfer is a lease on one quest step, never a general permission to change
 // maps. Loading screens can temporarily erase both the actor and the journal.
@@ -27,6 +28,23 @@ internal sealed class Passage(Transport mode, ulong character, ushort origin, Ob
     internal bool Riding { get; set; }
     internal bool Arrived { get; set; }
     internal bool OwnRide => Mode == Transport.Ride && Riding;
+    private long changeAt;
+    private RideLeg observed = RideLeg.Ground;
+    internal bool Walking { get; private set; }
+
+    // A mount flag can disappear for one frame on take-off or landing.
+    // Stabilize the replacement state before releasing a ground route.
+    internal RideLeg CheckRide(long now, bool mounted, bool stable, bool flying, bool changing)
+    {
+        var state = changing || mounted && !stable || flying && !mounted ? RideLeg.Wait :
+            flying ? RideLeg.Flight : mounted ? RideLeg.Ground : RideLeg.Walk;
+        if (state != observed) { changeAt = now; observed = state; }
+        if (state == RideLeg.Wait || state != RideLeg.Ground && now - changeAt < 400)
+            return RideLeg.Wait;
+        return state;
+    }
+
+    internal void ContinueOnFoot() => Walking = true;
     internal long FinishedAt { get; set; }
     internal long AuditAt { get; set; }
     private long stableSince = now, lastChange = now, loadingSince;

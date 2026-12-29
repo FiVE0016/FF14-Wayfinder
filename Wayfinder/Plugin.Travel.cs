@@ -20,9 +20,15 @@ public sealed partial class Plugin
     {
         var sites = run.Remaining(quest, stamp, reader.ReadObjectives(quest, zone, player));
         if (AreaGate.Next(zone, sites, options.CrossZones) is not { } gate) return sites;
+        if (gate.From == 896 && FactoryLink.SalvageFloor(player)) gate = AreaGate.ReturnToFirst;
         if (data.GetExcelSheet<EObjName>().GetRowOrDefault(gate.Actor)?.Singular.ToString() != gate.Title) return sites;
         Vector3 point;
-        if (gate.Actor == 2010829)
+        if (gate.Actor == 2010879)
+        {
+            // Exploration layer QST_EOBJ_001 in n4r1, instance 8149908.
+            point = new(-678.0031f, 338.4135f, -329.5095f);
+        }
+        else if (gate.Actor == 2010829)
         {
             // n4e8 planevent.lgb, instance 8143276 has no matching Level row.
             // As for all entrances, only the actual targetable actor can be used.
@@ -54,6 +60,13 @@ public sealed partial class Plugin
 
     private void Travel(Objective goal, long now)
     {
+        if (zone == 896 && !ride.Mounted && !ride.InWater && !ride.Flying &&
+            nav.FactoryMove(zone, position, goal, now) is { } leg)
+        {
+            if (leg == TravelState.Blocked) Stop(nav.Status);
+            else Note(nav.Status);
+            return;
+        }
         var remote = goal.Territory != zone;
         var continuingRide = initialMount != 0 && ride.CurrentMount == initialMount;
         var distance = Vector3.Distance(position, goal.Position);
@@ -384,6 +397,12 @@ public sealed partial class Plugin
 
     private bool GroundRide(Passage trip, long now)
     {
+        if (!trip.Riding && ride.Stable)
+        {
+            trip.Riding = true;
+            ride.Reset();
+            Note("已确认当前坐骑，继续本段路线。");
+        }
         if (!trip.Riding)
         {
             if (!nav.FreeForInteraction(now)) { Stop("其他寻路正在运行，未发起骑乘。"); return false; }
@@ -391,7 +410,7 @@ public sealed partial class Plugin
             {
                 if (mountGrace == 0) mountGrace = now;
                 if (now - mountGrace < 1000) { Note("等待 Daily 骑乘状态同步。"); return false; }
-                if (ride.Mounted || ride.Transition) { Stop("外部骑乘已经接管，未再次召唤。"); return false; }
+                if (ride.Mounted || ride.Transition) { Note("正在等待骑乘切换结束。"); return false; }
             }
             var mounted = ride.Mount(now);
             if (mounted == TravelState.Blocked) { Stop(ride.Status); return false; }
@@ -399,8 +418,46 @@ public sealed partial class Plugin
             trip.Riding = true;
             Note("已确认骑乘，继续地面路径。");
         }
-        if (!ride.Mounted || ride.Flying || ride.Transition)
-        { Stop("骑乘状态发生变化，未再次上马。"); return false; }
+        var state = trip.CheckRide(now, ride.Mounted, ride.Stable, ride.Flying, ride.Transition);
+        if (state == RideLeg.Wait)
+        {
+            Note("等待骑乘状态稳定，保留当前任务目标。");
+            return false;
+        }
+        if (state == RideLeg.Flight || state == RideLeg.Walk && !trip.Walking)
+        {
+            if (nav.Running) nav.StopForInteraction(now);
+            if (!ReadyAfterStop(now)) return false;
+            if (selected == null || !run.Current(selected, reader.ReadProgress(selected)) ||
+                identity.ContentId != journeyOwner || zone != trip.Target.Territory ||
+                crystals.ConfirmPending || ferry.Occupied) return false;
+            if (state == RideLeg.Flight)
+            {
+                if (!options.Flight || !options.Mount)
+                {
+                    Note("当前设置未允许飞行，落地后自动续接地面路线。");
+                    return false;
+                }
+                if (!nav.AvailableForTransfer(now))
+                {
+                    Note("等待原地面路线释放，随后继续飞行。");
+                    return false;
+                }
+                // This is the same live goal and the same territory. No
+                // cross-zone journey, ticket or teleport may be resubmitted.
+                if (!nav.Launch(trip.Target, true, FareMode.FreeOnly, true, true, false, now))
+                {
+                    Note("等待 MTR 飞行接口或落地后继续地面路线。");
+                    return false;
+                }
+                passage = new(Transport.Realm, journeyOwner, zone, trip.Target, now);
+                Note("已从地面骑乘切换到飞行，MTR 继续前往同一目标并落地。");
+                return false;
+            }
+            ride.Reset();
+            trip.ContinueOnFoot();
+            Note("已确认下马，继续步行至当前目标。");
+        }
         var travel = nav.Move(position, trip.Target.Position, Expedition.Tolerance(trip.Target), now);
         if (travel == TravelState.Blocked) { Stop(nav.Status); return false; }
         if (travel == TravelState.Arrived) return true;
