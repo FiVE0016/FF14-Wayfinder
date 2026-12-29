@@ -9,6 +9,7 @@ public sealed partial class Plugin
     private MapSweep? sweep;
     private sealed record FollowUp(ulong Owner, uint Source);
     private FollowUp? following;
+    private long firstEmptyScan;
     private int checkedCompletion;
     private bool MapActive => sweep != null || following != null;
     private bool StandaloneFollow => following != null && batch == null && sweep == null;
@@ -30,14 +31,16 @@ public sealed partial class Plugin
     {
         if (!options.ContinueChain || actor == 0 || source is <= 0x10000 or > 0x1ffff ||
             identity.ContentId != actor || !reader.Completed(source)) return false;
+        handIns.Ignore(actor, source);
         following = new(actor, source);
+        firstEmptyScan = 0;
         ResetAcceptance();
         ClearOfferTrip();
         mapTick = now + 350;
         mapWait = now;
         waitVersion = catalog.Version;
         catalog.Refresh();
-        mapStatus = "已完成任务，正在查找可接取的后续任务";
+        mapStatus = $"已完成任务 {source}，正在核对同系列的下一项任务。";
         Note(mapStatus);
         return true;
     }
@@ -275,28 +278,15 @@ public sealed partial class Plugin
             FollowOffer(now);
             return;
         }
-        // The same NPC may open the next JournalAccept during hand-in.
-        // Bind only the actual sequel, without a second interaction request.
+        // Hand-in can lead straight into a menu, an offer or an already
+        // registered introduction. Never interact with the issuer twice.
         if (following is { } queued && catalog.Ready && waitVersion != catalog.Version &&
-            !InMovie && !gui.GameUiHidden && !player.IsCasting && !nav.Running &&
-            dialog.VisibleOffer() is { Length: > 0 } title &&
-            (seeking ?? NextFollow(queued)) is { Accepted: false } candidateOffer &&
-            candidateOffer.Territory == zone && QuestInteraction.JournalHasRoom() &&
-            !journal.Any(q => q.Id == candidateOffer.Id) && !reader.Completed(candidateOffer.Id) &&
-            QuestInteraction.SameTitle(title, candidateOffer.Name))
-        {
-            var issuer = FindIssuer(candidateOffer);
-            var open = new OfferSession(candidateOffer, issuer, now);
-            if (issuer.ObjectId != 0 && Vector3.DistanceSquared(position, issuer.Position) <= 64 &&
-                open.Matches(title, QuestInteraction.OfferEvent()))
-            {
-                seeking = candidateOffer;
-                offerSession = open;
-                mapStatus = $"接续已打开的后续任务 · {candidateOffer.Name}";
-                Note(mapStatus);
-                return;
-            }
-        }
+            dialog.RecoveryWindow && (dialog.InEvent || dialog.AcceptanceBlocker() == "JournalAccept") &&
+            !player.IsCasting && !nav.Running &&
+            !crystals.ConfirmPending && !ferry.Occupied && Unsafe(true) == null &&
+            dialog.ReadInput() == QuestInteraction.InputState.Clear &&
+            (seeking ?? NextFollow(queued)) is { } candidateOffer &&
+            ResumeFollowOffer(candidateOffer, now)) return;
         if (InMovie || gui.GameUiHidden || dialog.InEvent || dialog.RecoveryWindow || player.IsCasting ||
             crystals.ConfirmPending || ferry.Occupied || ride.Transition ||
             Unsafe(false, travelling: true) != null || dialog.ReadInput() != QuestInteraction.InputState.Clear)
@@ -316,8 +306,10 @@ public sealed partial class Plugin
             var candidate = NextFollow(chain);
             if (candidate == null)
             {
-                // Some unlocks reach the client just after the completion bit.
-                if (now - mapWait < 1800)
+                // Loading the catalogue or watching the ending must not spend
+                // the grace period for delayed unlocks and new map markers.
+                if (firstEmptyScan == 0) firstEmptyScan = now;
+                if (now - firstEmptyScan < 2500)
                 {
                     waitVersion = catalog.Version;
                     catalog.Refresh();
@@ -338,7 +330,8 @@ public sealed partial class Plugin
                 return;
             }
             seeking = candidate;
-            mapStatus = $"接续任务 · {candidate.Name}";
+            var title = catalog.SeriesName(candidate.Id);
+            mapStatus = $"{(title.Length > 0 ? title : "同系列任务")} · 下一环「{candidate.Name}」";
             Note(mapStatus);
         }
         if (seeking == null)
@@ -381,6 +374,92 @@ public sealed partial class Plugin
             return;
         }
         ApproachIssuer(seeking, now);
+    }
+
+    private unsafe bool ResumeFollowOffer(CatalogQuest entry, long now)
+    {
+        var blocker = dialog.AcceptanceBlocker();
+        if (entry.Territory != zone || reader.Completed(entry.Id) ||
+            blocker is not (null or "JournalAccept")) return false;
+        var native = QuestInteraction.OfferEvent();
+        if (native != 0 && native != entry.Id) return false;
+        var issuer = FindIssuer(entry);
+        var fw = FFXIVClientStructs.FFXIV.Client.Game.Event.EventFramework.Instance();
+        if (fw == null || issuer.ObjectId == 0 || !(Vector3.DistanceSquared(position, issuer.Position) <= 64))
+            return false;
+        var target = issuer.ObjectId;
+        var scene = fw->SceneGameObjectId.Id;
+        var first = fw->EventState1.ObjectId.Id;
+        var second = fw->EventState2.ObjectId.Id;
+        bool Other(ulong id) => id is not (0 or 0xE0000000 or ulong.MaxValue) && id != target &&
+            objects.SearchById(id)?.ObjectKind is ObjectKind.EventNpc or ObjectKind.EventObj;
+        if (Other(scene) || Other(first) || Other(second)) return false;
+        var linked = scene == target || first == target || second == target;
+        var open = new OfferSession(entry, issuer, now);
+        var registered = journal.FirstOrDefault(q => q.Id == entry.Id);
+        if (registered != null)
+        {
+            // The offer may have closed before the first catalog snapshot.
+            // Only this verified live event may join the acceptance watcher.
+            if (!options.HandleOffer || native != entry.Id || !linked || !dialog.OpenDialogue ||
+                blocker != null || reader.ReadProgress(registered) == 0) return false;
+            ResetAcceptance();
+            acceptance.Observe(identity.ContentId, zone,
+                journal.Where(q => q.Id != entry.Id).Select(q => new AcceptanceWatch.Slot((ushort)q.Id, q.Sequence)).ToArray(), now);
+            registeredOffer = true;
+        }
+        else
+        {
+            if (entry.Accepted || !entry.CanOffer || !QuestInteraction.JournalHasRoom()) return false;
+            if (blocker == "JournalAccept")
+            {
+                if (!open.Matches(dialog.VisibleOffer(), native)) return false;
+            }
+            else if (!linked || !dialog.OpenDialogue) return false;
+            else if (dialog.ResumeTalk)
+            {
+                if (native != entry.Id || issuer.Name.Length == 0 || dialog.OfferSpeaker() != issuer.Name)
+                    return false;
+            }
+            else if (!FollowMenu(entry.Name)) return false;
+        }
+        seeking = entry;
+        offerSession = open;
+        // Read the live journal immediately. Map ownership suppresses generic
+        // auto-start, and FollowOffer will never resubmit a registered quest.
+        if (options.WatchOffers) ObserveAcceptance(now);
+        mapStatus = $"接续已打开的后续任务 · {entry.Name}";
+        Note(mapStatus);
+        return true;
+    }
+
+    // Read-only admission. OfferStep independently rechecks the exact enabled
+    // row and waits for the same menu to settle before sending one callback.
+    private unsafe bool FollowMenu(string title)
+    {
+        nint Visible(string name)
+        {
+            var addon = gui.GetAddonByName(name);
+            return !addon.IsNull && addon.IsVisible && addon.Name == name ? addon.Address : 0;
+        }
+        var icon = (FFXIVClientStructs.FFXIV.Client.UI.AddonSelectIconString*)Visible("SelectIconString");
+        var text = (FFXIVClientStructs.FFXIV.Client.UI.AddonSelectString*)Visible("SelectString");
+        if ((icon == null) == (text == null) || Visible("CutSceneSelectString") != 0) return false;
+        var menu = (FFXIVClientStructs.FFXIV.Component.GUI.AtkUnitBase*)(icon != null ? (nint)icon : (nint)text);
+        if (!menu->IsReady || menu->UiFlagsHideCount != 0 || menu->Alpha == 0 ||
+            menu->RootNode == null || !menu->RootNode->IsVisible()) return false;
+        var popup = icon != null ? &icon->PopupMenu.PopupMenu : &text->PopupMenu.PopupMenu;
+        if (popup->List == null || popup->EntryNames == null || popup->EntryCount is < 1 or > 32 ||
+            popup->List->GetItemCount() != popup->EntryCount) return false;
+        var labels = new string[popup->EntryCount];
+        for (var i = 0; i < labels.Length; i++)
+        {
+            var value = popup->EntryNames[i].Value;
+            if (value == null) return false;
+            labels[i] = Dalamud.Memory.MemoryHelper.ReadSeStringNullTerminated((nint)value).TextValue;
+        }
+        var index = QuestInteraction.UniqueChoice(title, labels);
+        return index >= 0 && !popup->List->GetItemDisabledState(index);
     }
 
     private Objective FindIssuer(CatalogQuest entry)

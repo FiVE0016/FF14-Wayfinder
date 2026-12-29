@@ -35,6 +35,8 @@ internal static partial class Program
             { Accepted: true, Completed: true, CanOffer: false }, "重复任务仅占一条，已完成和再次接受可以并存");
         Check(Item(70709, p, [70480]) is { CanOffer: false } && Item(70709, p, [70480, 70690]) is { CanOffer: true },
             "全部前置必须同时满足");
+        var series = new QuestSeries(game.Excel.GetSheet<QuestRedo>(), game.Excel.GetSheet<QuestRedoChapterUI>(),
+            game.Excel.GetSheet<QuestAcceptAdditionCondition>(), quests);
         CatalogQuest? Next(uint id, uint[] options, HashSet<uint>? done = null,
             Dictionary<uint, byte>? taken = null, HashSet<uint>? skip = null, QuestCatalog.Profile? state = null)
         {
@@ -42,8 +44,45 @@ internal static partial class Program
             var snapshot = done.Concat(options).Distinct().Select(key => Item(key, state ?? p, done, taken))
                 .OfType<CatalogQuest>().ToArray();
             var log = taken?.Select(k => new QuestEntry(k.Key, entries[k.Key].Item.Name, k.Value)).ToArray() ?? [];
-            return QuestCatalog.FindSuccessor(entries, snapshot, id, log, default, p.Area, skip);
+            return QuestCatalog.FindSuccessor(entries, snapshot, id, log, default, p.Area, skip, series, done);
         }
+        Check(series.Name(70829).Contains("阿卡狄亚") && series.Order(70830, 70971) == 2 &&
+            Next(70828, [70829])?.Id == 70829 && Next(70829, [70830])?.Id == 70830 &&
+            Next(70830, [70971])?.Id == 70971 && Next(70829, [70971]) == null,
+            "按真实章节顺序跨区、跨编号接续阿卡狄亚，不越过未交付环节");
+        Check(Next(67650, [67651, 67652, 67766], [67205, 67650, 67699])?.Id == 67766 &&
+            Next(67650, [67651, 67652, 67766], [67205, 67650]) == null,
+            "优先接上古众神正篇，正篇尚未解锁也不误接极神支线");
+        Check(Next(65970, [65972, 68617, 68737, 65971])?.Id == 65971,
+            "金碟欢迎任务优先于同时解锁的训练师、时尚品鉴和方城战");
+        Check(Next(70336, [70342, 70728], [70336, 70307, 70495], state: p with { Job = 19 })?.Id == 70728 &&
+            Next(70336, [70342], [70336, 70307], state: p with { Job = 19 }) == null,
+            "调查员正篇跨章节优先，武器支线有自己的前置任务");
+        HashSet<uint> roles = [70359, 70365, 70371, 70377, 70383, 70495];
+        foreach (var final in roles.Where(id => id != 70495))
+            Check(Next(final, [70724], roles)?.Id == 70724, "五条职能线无论最后完成哪条都能合流");
+        Check(Next(70371, [70724], [70359, 70365, 70371, 70377, 70495]) == null &&
+            Next(70383, [70724], [70359, 70365, 70371, 70377, 70383]) == null &&
+            Next(70495, [70724], roles) == null, "全职业分支和主线门槛均需满足，门槛本身不触发续接");
+        Check(Next(70871, [70998], [70734, 70796, 70871])?.Id == 70998 &&
+            Next(70871, [70998], [70796, 70871]) == null, "友好部族汇合必须确认全部前置");
+        var watch = new HandInWatch();
+        HashSet<uint> finished = [70500];
+        uint Observe(long now, params uint[] ids) => watch.Observe(1, ids, now, finished.Contains);
+        Check(Observe(1, 70500, 70828) == 0 && Observe(200) == 0, "不触发登录前已完成或尚未确认的旧任务");
+        finished.Add(70828);
+        Check(Observe(500) == 70828 && Observe(900) == 0, "待命时手动交付的延迟完成回执只触发一次");
+        Observe(1000, 70829);
+        watch.Ignore(1, 70829);
+        finished.Add(70829);
+        Check(Observe(1300) == 0, "主动停止不会因随后的交付而重启");
+        Observe(1800, 70830);
+        finished.Add(70830);
+        Check(watch.Observe(2, [], 2000, finished.Contains) == 0, "更换角色丢弃待确认交付");
+        Observe(2200, 70971);
+        Observe(2500);
+        finished.Add(70971);
+        Check(Observe(18000) == 0, "放弃后不接续超期的旧记录");
         Check(Next(70500, [70501, 70825]) is { Id: 70501, Territory: 1224, Issuer: 1049792 } &&
             Next(70501, [70825]) is { Id: 70825, Territory: 1186, Issuer: 1050471, IssuerName.Length: > 0 },
             "阿卡狄亚按国服前置关系跨区接续，不猜测相邻编号或原交付人");

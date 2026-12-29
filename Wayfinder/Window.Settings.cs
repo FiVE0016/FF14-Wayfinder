@@ -71,8 +71,12 @@ public sealed partial class Plugin
         ImGui.EndDisabled();
         Toggle("接取任务后立刻开始做接取的任务", options.StartOnAccept, static (s,v) => s.StartOnAccept = v,
             "默认开启。待命时确认新接到一项普通任务，接取剧情结束后自动选中它并连续执行，沿用当前传送和费用设置。手动接取也生效，输入 /wf stop 可停止。");
-        Toggle("完成后自动接取并继续后续任务", options.ContinueChain, static (s,v) => s.ContinueChain = v,
-            "默认开启。连续执行或批量执行时，交付后寻找同一任务线的可接后续，按需前往发放人。没有后续时继续原列表。仅带路和单步执行不接新任务。");
+        Toggle("完成后自动接取并继续同系列任务", options.ContinueChain, static (s,v) => s.ContinueChain = v,
+            "默认开启。交付后按章节、前置和实际可接条件确认下一环，按需跨区前往发放人。批量执行时优先续做同系列，结束后返回原列表。");
+        ImGui.BeginDisabled(!options.ContinueChain);
+        Toggle("待命时手动交付也接续同系列任务", options.FollowManualHandIns, static (s,v) => s.FollowManualHandIns = v,
+            "默认开启。即使窗口隐藏，也跟进当前角色刚刚交付的普通任务。登录前的完成记录、主动停止、仅带路和单步执行不会触发。");
+        ImGui.EndDisabled();
         Toggle("接取任务后自动跳过一切", options.SkipOnAccept, static (s,v) => s.SkipOnAccept = v,
             "开启时优先按下方的对话、跳过动画和选项设置处理接取剧情。关闭后可单独使用正常翻页。");
         Toggle("自动进行接取阶段的剧情", options.AdvanceOnAccept, static (s,v) => s.AdvanceOnAccept = v,

@@ -32,6 +32,9 @@ internal sealed unsafe partial class QuestCatalog
     private byte[] completion = [];
     private readonly Dictionary<uint, byte> active = [];
     private readonly HashSet<uint> done = [];
+    private HashSet<uint> publishedDone = [];
+    private QuestSeries? series;
+    internal string SeriesName(uint id) => series?.Name(id) ?? "";
     private readonly Dictionary<uint, bool> excluded = [];
     private readonly List<CatalogQuest> staging = [];
     private Dictionary<(uint Id, uint Level), uint> markers = [];
@@ -49,6 +52,7 @@ internal sealed unsafe partial class QuestCatalog
         owner = id;
         Ready = scanning = false;
         Rows = [];
+        publishedDone.Clear();
         active.Clear();
         done.Clear();
         excluded.Clear();
@@ -85,6 +89,8 @@ internal sealed unsafe partial class QuestCatalog
             return;
         }
 
+        series ??= new QuestSeries(data.GetExcelSheet<QuestRedo>(), data.GetExcelSheet<QuestRedoChapterUI>(),
+            data.GetExcelSheet<QuestAcceptAdditionCondition>(), sheet);
         var company = player.GrandCompany;
         var current = new Profile(player.ClassJob.RowId, player.Level, player.FirstClass.RowId,
             player.StartTown.RowId, state->MaxExpansion, company.RowId, company.RowId != 0 &&
@@ -132,9 +138,15 @@ internal sealed unsafe partial class QuestCatalog
         {
             var e = order[cursor - sheet.Count];
             var icon = e.Item.Territory == area ? markers.GetValueOrDefault((e.Item.Id, e.Item.IssuerLevel)) : 0;
-            if (Evaluate(e, profile, entries, done, active, excluded, icon) is { } item) staging.Add(item);
+            if (Evaluate(e, profile, entries, done, active, excluded, icon) is { } item)
+            {
+                if (item.CanOffer && !series.Ready(item.Id, done))
+                    item = item with { CanOffer = false, Reason = "系列前置任务未完成" };
+                staging.Add(item);
+            }
         }
         if (cursor < sheet.Count + order.Count) return;
+        publishedDone = [.. done];
         Rows = staging.ToArray();
         Version++;
         Ready = true;

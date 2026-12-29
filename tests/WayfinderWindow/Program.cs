@@ -24,6 +24,7 @@ internal static unsafe class Program
         T("Settings").GetProperty("Diagnostics", all)!.SetValue(options, false);
         var expedition = Activator.CreateInstance(T("Expedition"))!;
         Set("recovery", Activator.CreateInstance(T("RecoveryPolicy"))!);
+        Set("handIns", Activator.CreateInstance(T("HandInWatch"))!);
         Set("options", options); Set("run", expedition); Set("history", new Queue<string>());
         Set("filter", ""); Set("journal", Array.CreateInstance(T("QuestEntry"), 0));
         Set("goals", Array.CreateInstance(T("Objective"), 0)); Set("context", "");
@@ -66,6 +67,8 @@ internal static unsafe class Program
             Write(legacy, "PluginStopOnly", true);
             Write(legacy, "KeepRunningWhenHidden", false);
             Check(Read(legacy, "ContinueChain") is true, "连续执行默认接取后续");
+            Check(Read(legacy, "FollowManualHandIns") is true, "待命时交付默认接续同系列");
+            Write(legacy, "FollowManualHandIns", false);
             Write(legacy, "ContinueChain", false);
             Write(legacy, "StartOnAccept", false);
             Write(legacy, "SkipOnAccept", true);
@@ -82,6 +85,7 @@ internal static unsafe class Program
                 "关闭自动处理或关窗继续后升级仍保留");
             Check(Read(updated, "PluginStopOnly") is true && Read(updated, "KeepRunningWhenHidden") is false,
                 "仅从插件停止独立保留原关窗偏好");
+            Check(Read(updated, "FollowManualHandIns") is false, "保留待命时交付的开关");
             Check(Read(updated, "ContinueChain") is false, "后续任务开关可单独关闭并保留");
             Check(Read(updated, "StartOnAccept") is false, "关闭接取后启动后升级与复制仍保留");
             Check(Read(updated, "SkipOnAccept") is true && Read(updated, "AdvanceOnAccept") is false, "接取时跳过与正常推进独立保存");

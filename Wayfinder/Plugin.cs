@@ -26,6 +26,7 @@ public sealed class Settings : IPluginConfiguration
     public bool KeepRunningWhenHidden { get; set; } = true;
     public bool PluginStopOnly { get; set; }
     public bool ContinueChain { get; set; } = true;
+    public bool FollowManualHandIns { get; set; } = true;
     public bool StartOnAccept { get; set; } = true;
     public bool SkipOnAccept { get; set; }
     public bool AdvanceOnAccept { get; set; } = true;
@@ -228,6 +229,7 @@ public sealed partial class Plugin : IDisposable
     private void StartChecked(RouteMode mode)
     {
         if (selected == null || chosen == 0 || !BatchActive && !Matches(selected)) { Note("请先选择一项已接任务。"); return; }
+        handIns.Ignore(identity.ContentId, chosen);
         run.Clear();
         var defer = options.AutoHandleScenes && (InMovie || gui.GameUiHidden) ||
             mode != RouteMode.Lead && dialog.OpenDialogue && !gui.GameUiHidden && !InMovie;
@@ -304,6 +306,10 @@ public sealed partial class Plugin : IDisposable
 
     private void Stop(string reason)
     {
+        // A late completion or acceptance must not revive a stopped chain.
+        if (run.QuestId != 0) handIns.Ignore(journeyOwner, run.QuestId);
+        if (seeking != null) handIns.Ignore(ExecutionOwner, seeking.Id);
+        if (acceptance.Active) handIns.Ignore(identity.ContentId, acceptance.Quest);
         recovery.Clear();
         manualUntil = retryPoll = readBackoff = 0;
         dialog?.Free.Stop();
@@ -314,6 +320,7 @@ public sealed partial class Plugin : IDisposable
         ResetAcceptance();
         ResetInputs();
         run.Pause(reason);
+        checkedCompletion = run.Revision;
         Note(reason);
         next = 0;
     }
@@ -620,6 +627,29 @@ public sealed partial class Plugin : IDisposable
         dialog.PollFree(now, options.FreeAdvance, options.FreeChoices, options.AnswerStyle, InMovie);
     }
 
+    private readonly HandInWatch handIns = new();
+    private long nextHandIn;
+
+    private void ObserveHandIns(long now)
+    {
+        if (!options.ContinueChain || !options.FollowManualHandIns || flags[ConditionFlag.LoggingOut] ||
+            !client.IsLoggedIn && !flags[ConditionFlag.BetweenAreas] && !flags[ConditionFlag.BetweenAreas51])
+        {
+            handIns.Reset();
+            return;
+        }
+        if (Executing || now < nextHandIn || catalogArea == 0 || catalogOwner == 0 ||
+            !identity.IsLoaded || identity.ContentId != catalogOwner || client.IsPvP ||
+            flags[ConditionFlag.BoundByDuty] || flags[ConditionFlag.BoundByDuty56] ||
+            flags[ConditionFlag.BoundByDuty95] || flags[ConditionFlag.InDeepDungeon]) return;
+        nextHandIn = now + 250;
+        var source = reader.ObserveHandIn(handIns, catalogOwner, now);
+        if (source == 0 || registeredStart.Quest != 0 || acceptance.Active) return;
+        if (data.GetExcelSheet<Lumina.Excel.Sheets.Quest>().GetRowOrDefault(source) is
+            { IsRepeatable: false, RepeatIntervalType: 0, DailyQuestPool: 0 })
+            BeginFollow(catalogOwner, source, now);
+    }
+
     private long typingUntil;
 
     // ImGui is only queried by Draw, even while WAYFINDER itself is hidden.
@@ -644,10 +674,17 @@ public sealed partial class Plugin : IDisposable
             // arrive here. Only a journey started in continuous mode owns a chain.
             if (run.State == Journey.Complete && !Executing && run.Revision != checkedCompletion)
             {
+                if (options.ContinueChain && run.Mode == RouteMode.Continuous && chosen == run.QuestId &&
+                    journeyOwner != 0 && !flags[ConditionFlag.LoggingOut])
+                {
+                    if (flags[ConditionFlag.BetweenAreas] || flags[ConditionFlag.BetweenAreas51] ||
+                        client.IsLoggedIn && identity.ContentId == 0) return;
+                    if (client.IsLoggedIn && journeyOwner == identity.ContentId &&
+                        !BeginFollow(journeyOwner, chosen, now)) return;
+                }
                 checkedCompletion = run.Revision;
-                if (run.Mode == RouteMode.Continuous && chosen == run.QuestId)
-                    BeginFollow(journeyOwner, chosen, now);
             }
+            ObserveHandIns(now);
             if (!initialized || open || run.Active || BatchActive || MapActive || acceptance.Active)
                 daily.Poll(now, options.CoordinateDaily, options.Diagnostics);
             if (options.FreeEnabled && (Executing || acceptance.Active)) dialog.Free.Stop();

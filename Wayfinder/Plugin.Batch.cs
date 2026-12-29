@@ -83,11 +83,11 @@ public sealed partial class Plugin
             run.Pause(reason, completed);
         }
         var completedId = queue.Current.Id;
-        var launched = queue.Launched;
+        handIns.Ignore(queue.Owner, completedId);
         checkedCompletion = run.Revision;
         queue.Finish(completed);
         Note($"{(completed ? "已完成" : "暂放")}「{title}」 · {reason}");
-        if (completed && launched && BeginFollow(queue.Owner, completedId, now)) return;
+        if (completed && BeginFollow(queue.Owner, completedId, now)) return;
         ContinueBatch(now);
     }
 
