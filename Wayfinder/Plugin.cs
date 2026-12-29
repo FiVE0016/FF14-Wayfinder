@@ -25,6 +25,10 @@ public sealed class Settings : IPluginConfiguration
     public bool AutoHandleScenes { get; set; } = true;
     public bool KeepRunningWhenHidden { get; set; } = true;
     public bool PluginStopOnly { get; set; }
+    public bool AllScroll { get; set; }
+    public bool MapScroll { get; set; }
+    public bool AllSortById { get; set; }
+    public bool MapSortById { get; set; }
     public bool ContinueChain { get; set; } = true;
     public bool FollowManualHandIns { get; set; } = true;
     public bool StartOnAccept { get; set; } = true;

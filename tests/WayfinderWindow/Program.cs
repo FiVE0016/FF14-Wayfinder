@@ -6,6 +6,18 @@ using Dalamud.Bindings.ImGui;
 
 internal static unsafe class Program
 {
+    // Persist only in memory. Exercising Save must never reach a live profile.
+    public class ConfigStore : DispatchProxy
+    {
+        public object? Saved;
+        protected override object? Invoke(MethodInfo? method, object?[]? args)
+        {
+            if (method?.Name != "SavePluginConfig") throw new NotSupportedException(method?.Name);
+            Saved = args!.Single();
+            return null;
+        }
+    }
+
     static void Main(string[] args)
     {
         var home = Environment.GetEnvironmentVariable("DALAMUD_HOME")!;
@@ -37,6 +49,19 @@ internal static unsafe class Program
         void Write(object setting, string name, object value) => setting.GetType().GetProperty(name, all)!.SetValue(setting, value);
         void Upgrade(object setting) => T("Settings").GetMethod("Upgrade", all)!.Invoke(setting, null);
         object Copy(object setting) => T("Settings").GetMethod("Copy", all)!.Invoke(setting, null)!;
+        string[] catalogOptions = ["AllScroll", "MapScroll", "AllSortById", "MapSortById"];
+        Check(catalogOptions.All(key => Read(options, key) is false), "两个任务目录默认分页、按等级排序");
+        for (int mask = 0; mask < 16; ++mask)
+        {
+            var prefs = Copy(options);
+            bool Enabled(int i) => (mask & (1 << i)) != 0;
+            for (int i = 0; i < catalogOptions.Length; ++i) Write(prefs, catalogOptions[i], Enabled(i));
+            Upgrade(prefs);
+            var saved = Copy(prefs);
+            Upgrade(saved);
+            Check(catalogOptions.Select((key, i) => Read(saved, key).Equals(Enabled(i))).All(x => x),
+                $"两个目录的浏览方式和排序独立保留 {mask}");
+        }
         foreach (var advance in new[] { false, true })
         {
             var legacy = Activator.CreateInstance(T("Settings"))!;
@@ -50,6 +75,7 @@ internal static unsafe class Program
             Check(Read(legacy, "Version") is int v && v >= 3 &&
                 Read(legacy, "Advance").Equals(advance) && Read(legacy, "SelectOptions").Equals(advance),
                 $"旧版自动选择继承原对话状态 {advance}");
+            Check(catalogOptions.All(key => Read(legacy, key) is false), "旧配置默认分页和按等级排序");
             Check(Read(legacy, "StartOnAccept") is true, "旧配置默认在接取后连续执行");
             Check(Read(legacy, "SkipOnAccept") is false && Read(legacy, "AdvanceOnAccept") is true, "旧版升级默认正常翻页，不强开跳过");
             Check(Read(legacy, "SkipDialogue") is false && Read(legacy, "SkipCutscenes") is false &&
@@ -223,7 +249,7 @@ internal static unsafe class Program
                 }
                 finally { ImGui.End(); ImGui.EndFrame(); }
             }
-            ImGuiWindowPtr Render(float width)
+            ImGuiWindowPtr Render(float width, float height = 790)
             {
                 gate.SetValue(null, false);
                 ImGui.NewFrame();
@@ -232,7 +258,7 @@ internal static unsafe class Program
                     if (ImGuiP.FindWindowByName(title).Handle != null)
                     {
                         ImGui.SetWindowPos(title, new Vector2(15, 15), ImGuiCond.Always);
-                        ImGui.SetWindowSize(title, new Vector2(width, 790), ImGuiCond.Always);
+                        ImGui.SetWindowSize(title, new Vector2(width, height), ImGuiCond.Always);
                     }
                     var stacks = (context.StyleVarStack.Size, context.ColorStack.Size);
                     draw();
@@ -311,6 +337,124 @@ internal static unsafe class Program
                 io.AddMousePosEvent(2400,900); Render(width); Render(width);
                 Check(gate.GetValue(null) is false, $"窗外正常交还鼠标 {width}");
             }
+
+            var config = (ConfigStore)DispatchProxy.Create(T("Plugin").GetField("pi", all)!.FieldType, typeof(ConfigStore));
+            Set("pi", config);
+            var large = Array.CreateInstance(T("CatalogQuest"), 2304);
+            for (int i = 0; i < large.Length; ++i)
+                large.SetValue(Activator.CreateInstance(T("CatalogQuest"), all, null,
+                    [(uint)(67000 + i), $"任务{i:D4}", (ushort)(i < 2048 ? 41 : 42), 1 + i % 30, 1000000u,
+                     i % 3 == 0 ? "发布甲" : "发布乙", Vector3.One, i % 4 == 2, i % 4 == 1, false, i % 4 == 0,
+                     "", i % 8 < 4 ? "支线任务" : "职业任务"], null), large.Length - 1 - i);
+            Write(book, "Rows", large);
+            Write(book, "Version", 2);
+            io.AddMousePosEvent(-100, -100);
+            foreach (var name in new[] { "All", "Map" })
+            {
+                Set("page", Enum.Parse(Get("page").GetType(), name));
+                var view = Get(name == "All" ? "allView" : "mapView");
+                int Field(string key) => (int)filters.GetField(key, all)!.GetValue(view)!;
+                void Update(string key, object value) => filters.GetField(key, all)!.SetValue(view, value);
+                int count = name == "All" ? large.Length : 2048;
+                var byId = Enumerable.Range(0, count).ToArray();
+                var byLevel = byId.OrderBy(i => i % 30).ThenBy(i => i).ToArray();
+                var id = T("CatalogQuest").GetProperty("Id", all)!;
+                int[] Visible() => ((Array)filters.GetField("Visible", all)!.GetValue(view)!).Cast<object>()
+                    .Select(q => (int)(uint)id.GetValue(q)! - 67000).ToArray();
+                ImGuiWindowPtr Pane(float w = 840, float h = 790) => Render(w, h).DC.ChildWindows[0];
+                void Choose(string tag, string choice)
+                {
+                    ImGuiP.ActivateItem(Pane().GetID(tag));
+                    Pane(); Pane();
+                    Check(context.OpenPopupStack.Size == 1, $"{name} 打开 {tag}");
+                    ImGuiWindowPtr menu = context.OpenPopupStack[0].Window;
+                    ImGuiP.ActivateItem(menu.GetID(choice));
+                    Pane(); Pane();
+                    Check(context.OpenPopupStack.Size == 0 && config.Saved == Get("options"), $"{name} 保存 {choice}");
+                }
+                int small = 0;
+                foreach (var (width, height) in new[] { (312, 312), (350, 540), (840, 790) })
+                {
+                    Pane(width, height);
+                    var frame = Pane(width, height);
+                    var rows = frame.DC.ChildWindows[0];
+                    Check(!frame.ScrollbarY && !rows.ScrollbarY && rows.ScrollMax.Y == 0 &&
+                        rows.DC.CursorMaxPos.Y <= rows.ClipRect.Max.Y + 1 && rows.Scroll.Y == 0,
+                        $"{name} 分页不截断 {width} {rows.ScrollMax.Y} {rows.DC.CursorMaxPos.Y - rows.ClipRect.Max.Y}");
+                    Check(Field("PerPage") > small, $"{name} 随窗口调整容量 {width}");
+                    small = Field("PerPage");
+                }
+                Check(Visible().SequenceEqual(byLevel), $"{name} 全目录按等级、同级按编号");
+                var pane = Pane();
+                ImGuiP.ActivateItem(pane.GetID("下一页"));
+                Pane();
+                Check(Field("Page") == 1, $"{name} 下一页可操作");
+                ImGuiP.ActivateItem(pane.GetID("上一页"));
+                Pane();
+                Check(Field("Page") == 0, $"{name} 上一页可操作");
+                Update("Page", -1);
+                Pane();
+                Check(Field("Page") == 0, $"{name} 页码下限");
+                Update("Page", int.MaxValue);
+                Pane();
+                Check(Field("Page") == (count - 1) / Field("PerPage"), $"{name} 页码上限");
+                Choose("##order", "按任务编号");
+                Check(Field("Page") == 0 && Read(Get("options"), name + "SortById") is true &&
+                    Visible().SequenceEqual(byId), $"{name} 按编号排序并回到首页");
+                Update("Page", 1);
+                Choose("##display", "连续滚动");
+                var other = name == "Map" ? "All" : "Map";
+                Check(Read(Get("options"), name + "Scroll") is true && Read(Get("options"), other + "Scroll") is false &&
+                    Read(Get("options"), other + "SortById") is false && Field("Page") == 0 && Field("PerPage") == 0,
+                    $"{name} 连续滚动取消分页，另一目录设置不变");
+                var scroll = Pane().DC.ChildWindows[0];
+                Check(scroll.ScrollbarY && scroll.ScrollMax.Y > count * 25 && scroll.Scroll.Y == 0,
+                    $"{name} 数千条任务可滚动");
+                io.AddMousePosEvent(scroll.Pos.X + 14, scroll.Pos.Y + 20); Pane(); Pane();
+                io.AddMouseWheelEvent(0, -1); Pane(); Pane();
+                Check(scroll.Scroll.Y > 0, $"{name} 鼠标滚轮滚动");
+                ImGuiP.SetScrollY(scroll, scroll.ScrollMax.Y);
+                Pane(); Pane();
+                Check(Math.Abs(scroll.Scroll.Y - scroll.ScrollMax.Y) <= 1 && Field("Page") == 0 &&
+                    scroll.DC.CursorMaxPos.Y <= scroll.ClipRect.Max.Y + 1, $"{name} 滚动到最后一项");
+                // Hover the final selectable, checking its actual ImGui ID instead of just scroll range.
+                var pitch = scroll.ContentSize.Y / count;
+                // In these bindings PushID(int) uses the pointer-sized overload.
+                var last = ImGuiP.ImHashStr("###entry", scroll.GetID((void*)(67000 + count - 1)));
+                io.AddMousePosEvent(scroll.Pos.X + scroll.Size.X * .65f,
+                    scroll.DC.CursorMaxPos.Y - pitch + ImGui.GetFontSize() * .5f);
+                Pane(); Pane();
+                Check(context.HoveredId == last, $"{name} 实际可指向末条 {count - 1} {context.HoveredId} {last} {pitch}");
+                io.AddMousePosEvent(-100, -100);
+                Choose("##order", "按等级");
+                Check(Visible().SequenceEqual(byLevel) && scroll.Scroll.Y == 0, $"{name} 重新按等级时回到顶部");
+                Update("Text", " 发布甲 "); Update("Group", "职业任务"); Update("Status", 2); Update("Dirty", true);
+                Pane();
+                Check(Visible().SequenceEqual(byLevel.Where(i => i % 3 == 0 && i % 8 == 4)),
+                    $"{name} 等级排序下可接、分类、发放人组合筛选");
+                Choose("##order", "按任务编号");
+                Check(Visible().SequenceEqual(byId.Where(i => i % 3 == 0 && i % 8 == 4)),
+                    $"{name} 切换排序保留组合筛选");
+                Update("Text", "67012"); Update("Dirty", true);
+                var labels = Labels(840);
+                Check(Visible().SequenceEqual([12]) && labels.Contains("任务0012") &&
+                    !labels.Contains("上一页") && !labels.Contains("下一页"), $"{name} 编号搜索，滚动时无翻页按钮");
+                Choose("##display", "分页浏览");
+                labels = Labels(840);
+                Check(labels.Contains("上一页") && labels.Contains("下一页") && Field("PerPage") > 0 &&
+                    Visible().SequenceEqual([12]), $"{name} 回到分页保留筛选和排序");
+                Update("Text", "异地地图"); Update("Group", ""); Update("Status", 0); Update("Dirty", true);
+                Pane();
+                Check(Visible().SequenceEqual(byId.Where(i => i >= 2048)), $"{name} 搜索地图不跨目录");
+                Update("Text", "不存在"); Update("Page", 2); Update("Dirty", true);
+                Check(Labels(840).Contains("没有符合条件的任务") && Field("Page") == 0 &&
+                    Visible().Length == 0, $"{name} 空结果回到首页");
+                Update("Text", ""); Update("Dirty", true);
+                Choose("##order", "按等级");
+                Check(Visible().SequenceEqual(byLevel) && !Pane().DC.ChildWindows[0].ScrollbarY,
+                    $"{name} 恢复分页等级排序");
+            }
+            command("/wf", "");
             foreach (var alias in new[] { "hide", "隐藏" })
             {
                 command("/wf", alias);

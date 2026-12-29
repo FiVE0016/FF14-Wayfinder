@@ -66,7 +66,8 @@ public sealed partial class Plugin
         ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(.76f * em, .66f * em));
         try
         {
-            var visible = ImGui.Begin("WAYFINDER###Wayfinder.Main", ref open, ImGuiWindowFlags.NoCollapse);
+            var visible = ImGui.Begin("WAYFINDER###Wayfinder.Main", ref open, ImGuiWindowFlags.NoCollapse |
+                (page is View.All or View.Map ? CatalogFixed : ImGuiWindowFlags.None));
             try
             {
                 if (visible) Contents(em);
@@ -119,7 +120,7 @@ public sealed partial class Plugin
             {
                 View.Settings => "##settings", View.All => "##allQuests",
                 View.Map => "##mapQuests", _ => "##records"
-            }, new Vector2(0,h), true);
+            }, new Vector2(0,h), true, page is View.All or View.Map ? CatalogFixed : ImGuiWindowFlags.None);
             try
             {
                 if (page == View.Settings) SettingsPage(em);
@@ -419,21 +420,28 @@ public sealed partial class Plugin
         finally { ImGui.EndDisabled(); }
     }
 
+    private bool Persist(Settings updated)
+    {
+        try
+        {
+            pi.SavePluginConfig(updated);
+            options = updated;
+            saveIssue = "";
+            return true;
+        }
+        catch (Exception) { saveIssue = "保存失败，已保留原设置。"; return false; }
+    }
+
     private void Save(Settings updated)
     {
         if (Executing) return;
         updated.Upgrade();
-        try
-        {
-            pi.SavePluginConfig(updated);
-            if (options.FreeEnabled && !updated.FreeEnabled) dialog?.Free.Reset();
-            else if (options.FreeAdvance != updated.FreeAdvance || options.FreeChoices != updated.FreeChoices ||
-                options.AnswerStyle != updated.AnswerStyle) dialog?.Free.Pause();
-            options = updated;
-            if (!options.StartOnAccept) acceptance.CancelStart();
-            run.CrossZones = options.CrossZones;
-            saveIssue = "";
-        }
-        catch (Exception) { saveIssue = "保存失败，已保留原设置。"; }
+        var old = options;
+        if (!Persist(updated)) return;
+        if (old.FreeEnabled && !updated.FreeEnabled) dialog?.Free.Reset();
+        else if (old.FreeAdvance != updated.FreeAdvance || old.FreeChoices != updated.FreeChoices ||
+            old.AnswerStyle != updated.AnswerStyle) dialog?.Free.Pause();
+        if (!options.StartOnAccept) acceptance.CancelStart();
+        run.CrossZones = options.CrossZones;
     }
 }

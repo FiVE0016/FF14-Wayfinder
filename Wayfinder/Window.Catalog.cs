@@ -28,10 +28,35 @@ public sealed partial class Plugin
         catalog.Update(data, identity, id, area, now, MapActive || open && page is View.All or View.Map);
     }
 
+    private const ImGuiWindowFlags CatalogFixed = ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse;
+
     private sealed class CatalogFilter
     {
         internal string Text = "", Group = "";
-        internal int Status, Page, Version = -1;
+        internal int Status, Page, PerPage, Version = -1;
+        internal bool ResetScroll = true;
+        private bool byId;
+
+        internal void Restart()
+        {
+            Page = 0;
+            ResetScroll = Dirty = true;
+        }
+
+        internal int Layout(bool scroll, int capacity)
+        {
+            int perPage = scroll ? 0 : Math.Max(1, capacity);
+            if (PerPage != perPage)
+            {
+                Page = perPage == 0 ? 0 : Page * PerPage / perPage;
+                if (scroll) ResetScroll = true;
+                PerPage = perPage;
+            }
+            if (scroll) { Page = 0; return 0; }
+            int pages = Math.Max(1, (Visible.Length + perPage - 1) / perPage);
+            Page = Math.Clamp(Page, 0, pages - 1);
+            return pages;
+        }
         internal CatalogQuest[] Source = [], Visible = [];
         internal string[] Groups = [];
         internal int Done, Active, Offered;
@@ -41,10 +66,10 @@ public sealed partial class Plugin
         {
             Version = -1;
             Text = Group = "";
-            Page = Status = 0;
+            Status = PerPage = 0;
             Source = Visible = [];
             Groups = [];
-            Dirty = true;
+            Restart();
         }
 
         internal void Load(QuestCatalog source, ushort area)
@@ -56,25 +81,26 @@ public sealed partial class Plugin
             Active = Source.Count(q => !q.Completed && q.Accepted);
             Offered = Source.Count(q => q.CanOffer && !q.Completed && !q.Accepted);
             Groups = Source.Select(q => q.Category).Where(s => s.Length != 0).Distinct().Order().ToArray();
-            if (!Groups.Contains(Group)) Group = "";
+            if (Group.Length > 0 && !Groups.Contains(Group)) { Group = ""; Restart(); }
             Dirty = true;
         }
 
-        internal void Apply(Func<ushort,string> place)
+        internal void Apply(Func<ushort,string> place, bool sortById)
         {
+            if (byId != sortById) { byId = sortById; Restart(); }
             if (!Dirty) return;
             var search = Text.Trim();
             bool Match(string value) => value.Contains(search, StringComparison.OrdinalIgnoreCase);
-            Visible = Source.Where(q =>
+            var filtered = Source.Where(q =>
                 (Group.Length == 0 || q.Category == Group) &&
                 (Status switch
                 {
                     1 => !q.Completed, 2 => !q.Completed && q.CanOffer && !q.Accepted,
                     3 => q.Accepted, 4 => q.Completed, 5 => !q.Completed && !q.Accepted && !q.CanOffer, _ => true,
                 }) && (search.Length == 0 || Match(q.Name) || Match(q.IssuerName) || Match(q.Category) ||
-                    Match(q.Id.ToString()) || Match(place(q.Territory))))
-                .OrderBy(q => q.Completed ? 3 : q.Accepted ? 0 : q.CanOffer ? 1 : 2)
-                .ThenBy(q => q.Level).ThenBy(q => q.Id).ToArray();
+                    Match(q.Id.ToString()) || Match(place(q.Territory))));
+            Visible = (sortById ? filtered.OrderBy(q => q.Id) :
+                filtered.OrderBy(q => q.Level).ThenBy(q => q.Id)).ToArray();
             Dirty = false;
         }
     }
@@ -83,9 +109,24 @@ public sealed partial class Plugin
 
     private void CatalogPage(bool local, float em)
     {
-        ImGui.TextColored(Gold, local && catalogArea != 0 ? $"{Region(catalogArea)} · 任务完成情况" :
-            local ? "当前地图 · 任务完成情况" : "全部任务 · 任务完成情况");
-        Help("按当前角色的完成记录统计，重复任务按任务编号只计一次。地图按任务接取点归属。可接取依据当前条件估算，以游戏现场为准。");
+        var room = ImGui.GetContentRegionAvail();
+        if (room.Y >= 17 * em) { DrawCatalog(local, em, room, false); return; }
+        // Leave room for a complete two-line row even at the minimum size
+        // with the active queue and the stop button both visible.
+        ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(ImGui.GetStyle().FramePadding.X, .08f * em));
+        ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(ImGui.GetStyle().ItemSpacing.X, .23f * em));
+        try { DrawCatalog(local, em, room, true); }
+        finally { ImGui.PopStyleVar(2); }
+    }
+
+    private void DrawCatalog(bool local, float em, Vector2 room, bool compact)
+    {
+        if (!compact)
+        {
+            ImGui.TextColored(Gold, local && catalogArea != 0 ? $"{Region(catalogArea)} · 任务完成情况" :
+                local ? "当前地图 · 任务完成情况" : "全部任务 · 任务完成情况");
+            Help("按当前角色的完成记录统计，重复任务按任务编号只计一次。地图按任务接取点归属。可接取依据当前条件估算，以游戏现场为准。");
+        }
         if (catalog?.Ready != true || catalogOwner == 0 || local && catalogArea == 0)
         {
             ImGui.TextDisabled(catalogOwner == 0 ? "等待当前角色登录…" : "正在核对任务与完成记录…");
@@ -96,13 +137,15 @@ public sealed partial class Plugin
         var total = view.Source.Length;
         var ratio = total == 0 ? 0 : (float)view.Done / total;
         ImGui.PushStyleColor(ImGuiCol.PlotHistogram, new Vector4(.34f, .25f, .56f, 1));
-        try { ImGui.ProgressBar(ratio, new Vector2(-1, 1.42f * em), $"{view.Done:N0} / {total:N0}    {ratio:P1}"); }
+        try { ImGui.ProgressBar(ratio, new Vector2(-1, (compact ? 1.2f : 1.42f) * em), $"{view.Done:N0} / {total:N0}    {ratio:P1}"); }
         finally { ImGui.PopStyleColor(); }
-        ImGui.TextWrapped($"未完成 {total - view.Done:N0}    已接 {view.Active:N0}    可接 {view.Offered:N0}");
+        var summary = $"未完成 {total - view.Done:N0}    已接 {view.Active:N0}    可接 {view.Offered:N0}";
+        if (!compact && ImGui.CalcTextSize(summary).X <= room.X) ImGui.TextColored(Quiet, summary);
+        else if (ImGui.IsItemHovered()) ImGui.SetTooltip(summary);
         var wide = ImGui.GetContentRegionAvail().X > 34 * em;
         ImGui.SetNextItemWidth(wide ? ImGui.GetContentRegionAvail().X - 20 * em : -1);
         if (ImGui.InputTextWithHint("##search", "任务、编号、发放人或地图", ref view.Text, 96))
-        { view.Dirty = true; view.Page = 0; }
+        { view.Restart(); }
         if (wide) ImGui.SameLine();
         ImGui.SetNextItemWidth(wide ? 8 * em : ImGui.GetContentRegionAvail().X * .43f);
         if (ImGui.BeginCombo("##status", CatalogStates[view.Status]))
@@ -111,7 +154,7 @@ public sealed partial class Plugin
             {
                 for (int i = 0; i < CatalogStates.Length; ++i)
                     if (ImGui.Selectable(CatalogStates[i], i == view.Status))
-                    { view.Status = i; view.Dirty = true; view.Page = 0; }
+                    { view.Status = i; view.Restart(); }
             }
             finally { ImGui.EndCombo(); }
         }
@@ -121,79 +164,160 @@ public sealed partial class Plugin
         {
             try
             {
-                if (ImGui.Selectable("全部分类", view.Group == "")) { view.Group = ""; view.Dirty = true; view.Page = 0; }
+                if (ImGui.Selectable("全部分类", view.Group == "")) { view.Group = ""; view.Restart(); }
                 foreach (var group in view.Groups)
-                    if (ImGui.Selectable(group, view.Group == group)) { view.Group = group; view.Dirty = true; view.Page = 0; }
+                    if (ImGui.Selectable(group, view.Group == group)) { view.Group = group; view.Restart(); }
             }
             finally { ImGui.EndCombo(); }
         }
-        view.Apply(Region);
-        const int perPage = 30;
-        var pages = Math.Max(1, (view.Visible.Length + perPage - 1) / perPage);
-        view.Page = Math.Clamp(view.Page, 0, pages - 1);
-        ImGui.BeginDisabled(view.Page == 0);
-        if (ImGui.Button("上一页")) view.Page--;
-        ImGui.EndDisabled();
+        var scroll = local ? options.MapScroll : options.AllScroll;
+        var sortById = local ? options.MapSortById : options.AllSortById;
+        var scrollChoice = CatalogChoice("##display", scroll, "分页浏览", "连续滚动", 6.7f * em);
         ImGui.SameLine();
-        ImGui.TextColored(Quiet, $"{view.Page + 1}/{pages} · {view.Visible.Length:N0} 项");
+        var sortChoice = CatalogChoice("##order", sortById, "按等级", "按任务编号", 7.8f * em);
+        if (scrollChoice != scroll || sortChoice != sortById)
+        {
+            // Only view preferences may change during an active journey.
+            var fresh = options.Copy();
+            if (local) { fresh.MapScroll = scrollChoice; fresh.MapSortById = sortChoice; }
+            else { fresh.AllScroll = scrollChoice; fresh.AllSortById = sortChoice; }
+            if (Persist(fresh))
+            {
+                scroll = scrollChoice;
+                sortById = sortChoice;
+                view.Restart();
+            }
+        }
         ImGui.SameLine();
-        ImGui.BeginDisabled(view.Page + 1 >= pages);
-        if (ImGui.Button("下一页")) view.Page++;
-        ImGui.EndDisabled();
-        if (wide)
+        if (ImGui.Button("刷新")) catalog.Refresh();
+        if (saveIssue.Length != 0 && ImGui.IsItemHovered()) ImGui.SetTooltip(saveIssue);
+        view.Apply(Region, sortById);
+        var count = $"{view.Visible.Length:N0} 项";
+        var height = MathF.Ceiling(2 * ImGui.GetTextLineHeightWithSpacing() + .26f * em);
+        var inline = room.X > 42 * em;
+        var notice = local && !Executing && hintUntil > Environment.TickCount64 &&
+            ImGui.GetContentRegionAvail().Y > height + 2 * ImGui.GetFrameHeightWithSpacing();
+        var available = ImGui.GetContentRegionAvail().Y - (notice ? ImGui.GetTextLineHeightWithSpacing() : 0);
+        if (!scroll && !inline) available -= ImGui.GetFrameHeightWithSpacing();
+        var pages = view.Layout(scroll, (int)MathF.Floor((available - 2) / height));
+        if (!scroll)
+        {
+            if (inline) ImGui.SameLine();
+            CatalogPager(view, pages, em);
+        }
+        if (room.X >= (scroll ? 24 : inline ? 44 : 27) * em)
         {
             ImGui.SameLine();
-            if (ImGui.SmallButton("刷新")) catalog.Refresh();
+            ImGui.TextColored(Quiet, count);
         }
-        if (local && !Executing && hintUntil > Environment.TickCount64) ImGui.TextWrapped(hint);
-        ImGui.Separator();
+        if (notice)
+        {
+            ImGui.TextColored(Quiet, hint);
+            if (ImGui.IsItemHovered()) ImGui.SetTooltip(hint);
+        }
         if (view.Visible.Length == 0) { ImGui.TextDisabled("没有符合条件的任务。"); return; }
-        ImGui.BeginChild("##questRows", new Vector2(0, Math.Max(5 * em, ImGui.GetContentRegionAvail().Y)));
+
+        var visible = ImGui.BeginChild(scroll ? "##questRowsScroll" : "##questRowsPaged", Vector2.Zero, false,
+            scroll ? ImGuiWindowFlags.None : CatalogFixed);
         try
         {
-            var scroll = (local, view.Status, view.Group, view.Text, view.Page, local ? catalogArea : (ushort)0);
-            if (lastScroll != scroll) { lastScroll = scroll; ImGui.SetScrollY(0); }
-            for (var i = view.Page * perPage; i < Math.Min((view.Page + 1) * perPage, view.Visible.Length); ++i)
+            if (!visible) return;
+            if (scroll)
             {
-                var item = view.Visible[i];
-                var state = item.Completed ? "已完成" : item.Accepted ? "已接取" : item.CanOffer ? "可接取" : "暂不可接";
-                var color = item.Completed ? Teal : item.Accepted ? Violet : item.CanOffer ? Gold : Quiet;
-                ImGui.PushID((int)item.Id);
+                if (view.ResetScroll) { ImGui.SetScrollY(0); view.ResetScroll = false; }
+                var clipper = ImGui.ImGuiListClipper();
                 try
                 {
-                    ImGui.TextColored(color, state);
-                    ImGui.SameLine();
-                    ImGui.TextColored(Quiet, $"Lv.{item.Level}");
-                    ImGui.SameLine();
-                    if (ImGui.Selectable($"{item.Name}###entry", false) && item.Accepted && !Executing &&
-                        journal.Any(q => q.Id == item.Id))
-                    { filter = ""; Select(item.Id); page = View.Quests; }
-                    if (ImGui.IsItemHovered())
-                    {
-                        ImGui.BeginTooltip();
-                        try
-                        {
-                            ImGui.PushTextWrapPos(23 * em);
-                            ImGui.TextUnformatted($"{item.Name}   #{item.Id}");
-                            ImGui.TextUnformatted($"{item.Category} · {Region(item.Territory)} · {item.IssuerName}");
-                            if (item.Repeatable) ImGui.TextColored(Violet, "可重复任务");
-                            if (item.Reason.Length != 0) ImGui.TextWrapped(item.Reason);
-                            if (item.Accepted) ImGui.TextColored(Teal, "点击查看已接任务");
-                            ImGui.PopTextWrapPos();
-                        }
-                        finally { ImGui.EndTooltip(); }
-                    }
-                    ImGui.TextColored(Quiet, local ? $"{item.IssuerName}  ·  {item.Category}" :
-                        $"{Region(item.Territory)}  ·  {item.Category}");
-                    ImGui.Separator();
+                    clipper.Begin(view.Visible.Length, height);
+                    while (clipper.Step())
+                        for (var i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i)
+                            CatalogRow(view.Visible[i], local, em, height);
                 }
-                finally { ImGui.PopID(); }
+                finally { clipper.Destroy(); }
+            }
+            else
+            {
+                var first = view.Page * view.PerPage;
+                for (var i = first; i < Math.Min(first + view.PerPage, view.Visible.Length); ++i)
+                    CatalogRow(view.Visible[i], local, em, height);
             }
         }
         finally { ImGui.EndChild(); }
     }
 
-    private (bool, int, string, string, int, ushort) lastScroll;
+    private static bool CatalogChoice(string tag, bool value, string first, string second, float width)
+    {
+        ImGui.SetNextItemWidth(width);
+        if (!ImGui.BeginCombo(tag, value ? second : first)) return value;
+        try
+        {
+            if (ImGui.Selectable(first, !value)) return false;
+            if (ImGui.Selectable(second, value)) return true;
+            return value;
+        }
+        finally { ImGui.EndCombo(); }
+    }
+
+    private static void CatalogPager(CatalogFilter view, int pages, float em)
+    {
+        ImGui.BeginDisabled(view.Page == 0);
+        if (ImGui.Button("上一页")) view.Page--;
+        ImGui.EndDisabled();
+        ImGui.SameLine();
+        ImGui.SetNextItemWidth(3.7f * em);
+        int pageNumber = view.Page + 1;
+        if (ImGui.InputInt("##jump", ref pageNumber, 0, 0, "%d", ImGuiInputTextFlags.EnterReturnsTrue))
+            view.Page = Math.Clamp(pageNumber, 1, pages) - 1;
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip("输入页码并按回车跳转");
+        ImGui.SameLine();
+        ImGui.TextColored(Quiet, $"/ {pages}");
+        ImGui.SameLine();
+        ImGui.BeginDisabled(view.Page + 1 >= pages);
+        if (ImGui.Button("下一页")) view.Page++;
+        ImGui.EndDisabled();
+    }
+
+    private void CatalogRow(CatalogQuest item, bool local, float em, float height)
+    {
+        var start = ImGui.GetCursorPosY();
+        var state = item.Completed ? "已完成" : item.Accepted ? "已接取" : item.CanOffer ? "可接取" : "暂不可接";
+        var color = item.Completed ? Teal : item.Accepted ? Violet : item.CanOffer ? Gold : Quiet;
+        ImGui.PushID((int)item.Id);
+        try
+        {
+            ImGui.TextColored(color, state);
+            ImGui.SameLine();
+            ImGui.TextColored(Quiet, $"Lv.{item.Level}");
+            ImGui.SameLine();
+            if (ImGui.Selectable($"{item.Name}###entry", false) && item.Accepted && !Executing &&
+                journal.Any(q => q.Id == item.Id))
+            { filter = ""; Select(item.Id); page = View.Quests; }
+            if (ImGui.IsItemHovered())
+            {
+                ImGui.BeginTooltip();
+                try
+                {
+                    ImGui.PushTextWrapPos(23 * em);
+                    ImGui.TextUnformatted($"{item.Name}   #{item.Id}");
+                    ImGui.TextUnformatted($"{item.Category} · {Region(item.Territory)} · {item.IssuerName}");
+                    if (item.Repeatable) ImGui.TextColored(Violet, "可重复任务");
+                    if (item.Reason.Length != 0) ImGui.TextWrapped(item.Reason);
+                    if (item.Accepted) ImGui.TextColored(Teal, "点击查看已接任务");
+                    ImGui.PopTextWrapPos();
+                }
+                finally { ImGui.EndTooltip(); }
+            }
+            ImGui.TextColored(Quiet, local ? $"#{item.Id}  ·  {item.IssuerName}  ·  {item.Category}" :
+                $"#{item.Id}  ·  {Region(item.Territory)}  ·  {item.Category}");
+            // One integral line pitch keeps the clipper and the last page
+            // aligned even when the font or item spacing uses fractional pixels.
+            var gap = ImGui.GetStyle().ItemSpacing.Y;
+            ImGui.SetCursorPosY(start + height - gap);
+            ImGui.Separator();
+        }
+        finally { ImGui.PopID(); }
+    }
+
     private void QueueLine(float em)
     {
         var message = BatchActive ? BatchStatus : mapStatus;
