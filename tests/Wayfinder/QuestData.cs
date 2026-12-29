@@ -71,6 +71,51 @@ internal static partial class Program
         Check(sharedTalk.Length == 3 && sharedTalk.All(s => s.AllRequired && s.Kind == GoalKind.Talk) &&
             QuestReader.Select(sharedTalk, new(), [2, 0, 0, 0, 0, 160]).Single().BaseId == 1009156,
             "同一搜索范围内逐人核实交谈进度");
+        QuestReader.Site[] Interviews(uint id, byte seq, bool missingScene = false)
+        {
+            var q = quests.GetRow(id);
+            var sites = QuestReader.Resolve(q, seq, levels, ReadScript, NpcName);
+            return QuestReader.WithInterviews(q, seq, sites, levels, areas,
+                path => missingScene ? null : game.GetFile<Lumina.Data.Files.LgbFile>(path), ReadScript);
+        }
+        var residents = Interviews(70704, 1);
+        Check(residents.Length == 3 && residents.All(s => s is { Territory: 1186, AllRequired: true,
+            Kind: GoalKind.Talk, Confidence: >= 80 }) &&
+            residents.Select(s => s.BaseId).Order().SequenceEqual([1051398u, 1051399u, 1051400u]),
+            "听取三位市民的要求，不把交付人列为第四位");
+        Check(QuestReader.WithProgressFlags(quests.GetRow(70704), 1, residents,
+            name => game.GetFile(name)?.Data).All(s => s.CompletionMask == 0),
+            "独立计数不能猜成单一累计进度");
+        for (var bits = 0; bits < 8; bits++)
+        {
+            var h = new QuestReader.Hints();
+            for (var i = 0; i < residents.Length; i++)
+                if ((bits & 1 << i) != 0) h.Done.Add(residents[i].LevelId);
+            var pending = QuestReader.Select(residents, h);
+            Check(pending.Length == 3 - System.Numerics.BitOperations.PopCount((uint)bits) &&
+                pending.All(s => !h.Done.Contains(s.LevelId)), "按各自完成地点过滤受访者 " + bits);
+        }
+        var station = QuestReader.WithProgressFlags(quests.GetRow(66094), 3, Interviews(66094, 3),
+            name => game.GetFile(name)?.Data);
+        Check(station.Length == 3 && station.All(s => s.AllRequired && s.CompletionMask != 0) &&
+            QuestReader.Select(station, new(), [2, 0, 0, 0, 0, 160]) is [{ CompletionMask: 64, ProgressVerified: true }],
+            "有逐人进度的收集情报任务可直接排除已问过的角色");
+        Check(Interviews(70360, 3) is { Length: > 1 } people && people.All(s => s.AllRequired) &&
+            Interviews(70704, 1, true).All(s => !s.AllRequired), "核对常驻居民或任务场景数据，缺少布置时不扩大对象范围");
+        foreach (var (id, seq) in new (uint, byte)[] { (65856, 2), (69644, 3), (68901, 2), (69718, 1),
+            (68379, 1), (70911, 3), (70911, 4), (69840, 1) })
+        {
+            var q = quests.GetRow(id);
+            var raw = QuestReader.Resolve(q, seq, levels, ReadScript, NpcName);
+            Check(QuestReader.WithInterviews(q, seq, raw, levels, areas,
+                path => game.GetFile<Lumina.Data.Files.LgbFile>(path), ReadScript) == raw,
+                $"不把交物、特殊行为或附加条件当作逐人询问 {id}/{seq}");
+        }
+        foreach (var invalid in new[] { "在旅店展示凭证收集情报", "向店员询问情况，随后交付物品", "在街道使用道具打听情报",
+            "偷听居民的谈话", "和朋友交谈后进行战斗", "在广场收集情报 后续任务" })
+            Check(!QuestReader.InterviewInstruction(invalid), "排除混合指令 " + invalid);
+        Check(QuestReader.InterviewInstruction("听取新配发装备使用者的意见") &&
+            QuestReader.InterviewInstruction("向市民询问情况"), "按询问语义区分人名和物品操作");
         QuestReader.StoryEntrance? Entrance(uint id, byte seq) =>
             QuestReader.FindEntrance(quests.GetRow(id), seq, Search(id, seq), levels, areas, ReadScript);
         const string question = "要前往阿卡狄亚协会的休息室吗？";

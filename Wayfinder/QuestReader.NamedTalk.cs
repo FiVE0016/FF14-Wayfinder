@@ -31,27 +31,7 @@ internal sealed unsafe partial class QuestReader
         }
         var count = slot.Values.Distinct().Count();
         if (slot.Count != sites.Length || count != 1 && count != sites.Length) return sites;
-        Dictionary<uint, int> actors = [];
-        foreach (var l in row.QuestListenerParams)
-        {
-            if (l.ActorSpawnSeq != sequence || l.Listener == 0 || l.ActorDespawnSeq == 255) continue;
-            if (l.QuestUInt8A != 1 || l.ItemBool || l.BehaviorBool || l.AcceptBool || l.QualifiedBool ||
-                l.ConditionType != 0 || l.ConditionValue != 0 || l.Behavior != 0 ||
-                !actors.TryAdd(l.Listener, l.ActorDespawnSeq)) return sites;
-        }
-        if (actors.Count != sites.Length || sites.Select(s => s.BaseId).Distinct().Count() != sites.Length ||
-            sites.Any(s => !slot.TryGetValue(s.LevelId, out var i) ||
-                !actors.TryGetValue(s.BaseId, out var j) || i != j)) return sites;
-        HashSet<uint> aliases = [];
-        foreach (var p in row.QuestParams)
-        {
-            if (!actors.ContainsKey(p.ScriptArg)) continue;
-            var key = p.ScriptInstruction.ToString();
-            if (key.StartsWith("ACTOR", StringComparison.Ordinal) && key.Length > 5 &&
-                key.AsSpan(5).IndexOfAnyExceptInRange('0', '9') < 0 && !aliases.Add(p.ScriptArg))
-                return sites;
-        }
-        if (aliases.Count != actors.Count) return sites;
+        if (!MatchTalkers(row, sequence, sites, slot)) return sites;
         try
         {
             var name = row.Id.ToString();
@@ -77,5 +57,30 @@ internal sealed unsafe partial class QuestReader
             return result.Count == count ? result.ToArray() : sites;
         }
         catch (Exception) { return sites; }
+    }
+
+    private static bool MatchTalkers(Quest row, byte sequence, Site[] sites, Dictionary<uint, int> slot)
+    {
+        Dictionary<uint, int> actors = [];
+        foreach (var l in row.QuestListenerParams)
+        {
+            if (l.ActorSpawnSeq != sequence || l.Listener == 0 || l.ActorDespawnSeq == 255) continue;
+            if (l.QuestUInt8A != 1 || l.ItemBool || l.BehaviorBool || l.AcceptBool || l.QualifiedBool ||
+                l.ConditionType != 0 || l.ConditionValue != 0 || l.Behavior != 0 ||
+                !actors.TryAdd(l.Listener, l.ActorDespawnSeq)) return false;
+        }
+        if (actors.Count != sites.Length || sites.Select(s => s.BaseId).Distinct().Count() != sites.Length ||
+            sites.Any(s => !slot.TryGetValue(s.LevelId, out var i) ||
+                !actors.TryGetValue(s.BaseId, out var j) || i != j)) return false;
+        HashSet<uint> aliases = [];
+        foreach (var p in row.QuestParams)
+        {
+            if (!actors.ContainsKey(p.ScriptArg)) continue;
+            var key = p.ScriptInstruction.ToString();
+            if (key.StartsWith("ACTOR", StringComparison.Ordinal) && key.Length > 5 &&
+                key.AsSpan(5).IndexOfAnyExceptInRange('0', '9') < 0 && !aliases.Add(p.ScriptArg))
+                return false;
+        }
+        return aliases.Count == actors.Count;
     }
 }
