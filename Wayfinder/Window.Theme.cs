@@ -1,5 +1,6 @@
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using LocalToolkit.Styling;
 
 namespace Wayfinder;
 
@@ -10,11 +11,11 @@ public sealed partial class Plugin
 
     private static readonly (ImGuiCol Slot, Vector4 Value)[] Palette =
     [
-        (ImGuiCol.WindowBg, new(.038f,.033f,.053f,.85f)),
-        (ImGuiCol.TitleBg, new(.037f,.038f,.055f,1)),
-        (ImGuiCol.TitleBgActive, new(.055f,.054f,.080f,1)),
-        (ImGuiCol.ChildBg, new(.098f,.088f,.122f,.66f)),
-        (ImGuiCol.PopupBg, new(.050f,.049f,.066f,.998f)),
+        (ImGuiCol.WindowBg, new(.012f,.012f,.016f,.985f)),
+        (ImGuiCol.TitleBg, new(.031f,.031f,.035f,.98f)),
+        (ImGuiCol.TitleBgActive, new(.036f,.036f,.040f,1)),
+        (ImGuiCol.ChildBg, new(.040f,.040f,.047f,.97f)),
+        (ImGuiCol.PopupBg, new(.047f,.047f,.055f,.995f)),
         (ImGuiCol.Text, new(.910f,.903f,.955f,1)),
         (ImGuiCol.TextDisabled, new(.50f,.51f,.62f,1)),
         (ImGuiCol.Border, new(.30f,.28f,.39f,.56f)),
@@ -22,10 +23,10 @@ public sealed partial class Plugin
         (ImGuiCol.Header, new(.28f,.20f,.42f,.74f)),
         (ImGuiCol.HeaderHovered, new(.32f,.23f,.48f,.85f)),
         (ImGuiCol.HeaderActive, new(.39f,.26f,.60f,.93f)),
-        (ImGuiCol.Button, new(.124f,.115f,.169f,1)),
+        (ImGuiCol.Button, new(.107f,.102f,.137f,1)),
         (ImGuiCol.ButtonHovered, new(.30f,.22f,.45f,1)),
         (ImGuiCol.ButtonActive, new(.42f,.27f,.67f,1)),
-        (ImGuiCol.FrameBg, new(.149f,.133f,.179f,.88f)),
+        (ImGuiCol.FrameBg, new(.112f,.107f,.132f,.94f)),
         (ImGuiCol.FrameBgHovered, new(.23f,.18f,.35f,1)),
         (ImGuiCol.FrameBgActive, new(.31f,.21f,.51f,1)),
         (ImGuiCol.CheckMark, new(.76f,.63f,1,1)),
@@ -44,10 +45,11 @@ public sealed partial class Plugin
         (ImGuiCol.NavHighlight, new(.77f,.66f,1,1)),
     ];
 
-    private const uint AccentInk = 0xFFFFAABF;
-    private const uint MutedInk = 0xFFC9BBBA;
-    private const uint LightInk = 0xFFF8F0F1;
-    private const uint RuleInk = 0x6F857090;
+    private static uint AccentInk => UiPaint.Ink(UiPart.Accent, 0xFFFFAABF);
+    private static uint TitleInk => UiPaint.Ink(UiPart.Title, 0xFFF8F0F1);
+    private static uint MutedInk => UiPaint.Ink(UiPart.Muted, 0xFFC9BBBA);
+    private static uint LightInk => UiPaint.Ink(UiPart.Text, 0xFFF8F0F1);
+    private static uint RuleInk => UiPaint.Ink(UiPart.Border, 0x6F857090);
 
     private static readonly (View Page, string Label, string Caption, string Number)[] Pages =
     [
@@ -139,7 +141,7 @@ public sealed partial class Plugin
         }
         d.AddCircle(center, side * .43f, AccentInk, 36, 1.3f);
         Diamond(center, side * .32f, AccentInk);
-        Diamond(center, side * .20f, 0xFF422E3E);
+        Diamond(center, side * .20f, UiPaint.Ink(UiPart.Rail, 0xFF090909));
     }
 
     private static void Section(string text, string? help = null)
@@ -180,12 +182,15 @@ public sealed partial class Plugin
         var r = em * .54f;
         var top = start + new Vector2(0, height * .5f - r);
         var end = top + new Vector2(2.05f * em, 2 * r);
-        d.AddRectFilled(top, end, ImGui.GetColorU32(value ? new Vector4(.57f,.37f,.91f,1) :
-            new Vector4(.18f,.17f,.22f,1)), r);
-        d.AddRect(top, end, ImGui.GetColorU32(hover ? Violet : value ? new Vector4(.76f,.60f,1,.7f) :
-            new Vector4(.40f,.39f,.47f,.74f)), r);
+        var track = value ? UiPaint.Color(UiPart.ToggleOn, new(.57f,.37f,.91f,1)) :
+            UiPaint.Color(UiPart.ToggleOff, new(.15f,.15f,.18f,1));
+        var rim = hover ? UiPaint.Color(UiPart.Hover, new(.78f,.69f,1f,1)) :
+            UiPaint.Color(UiPart.Border, value ? new(.76f,.60f,1,.7f) : new(.40f,.39f,.47f,.74f));
+        d.AddRectFilled(top, end, ImGui.GetColorU32(track), r);
+        d.AddRect(top, end, ImGui.GetColorU32(rim), r);
         d.AddCircleFilled(new(value ? end.X - r : top.X + r, top.Y + r),
-            r * .70f, ImGui.GetColorU32(value || hover ? Gold : Quiet), 20);
+            r * .70f, ImGui.GetColorU32(UiPaint.Color(UiPart.Knob, value || hover ?
+                new(.92f,.88f,.99f,1) : new(.71f,.70f,.79f,1))), 20);
         var after = ImGui.GetCursorScreenPos();
         ImGui.SetCursorScreenPos(Pixel(start + new Vector2(2.65f * em, (height - size.Y) * .5f)));
         ImGui.TextUnformatted(label);

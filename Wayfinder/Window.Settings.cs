@@ -25,6 +25,9 @@ public sealed partial class Plugin
             Persist(updated);
         }
         Help("默认每秒 8 字。日常对话、接取剧情和任务对白共用这个速度。按当前页正文计时，标点算字，名字、空白和换行不计。调整后当前页立即生效，不影响快速跳过和过场自动播放。");
+        if (ImGui.GetContentRegionAvail().X >= 30 * em)
+            ImGui.SameLine(ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X - 7 * em);
+        (colorEditor ??= new()).Draw(options.UiColors, 0, SaveUiColors);
         ImGui.TextWrapped($"按当前速度，20 字约需 {QuestInteraction.ReadingTime(20, options.ReadingSpeed) / 1000.0:0.#} 秒，" +
             $"40 字约需 {QuestInteraction.ReadingTime(40, options.ReadingSpeed) / 1000.0:0.#} 秒。");
         if (Executing) ImGui.TextColored(Warning, "任务执行中，停止后可调整其他设置。");
@@ -52,6 +55,14 @@ public sealed partial class Plugin
             }
         }
         finally { ImGui.EndDisabled(); }
+    }
+
+    // Appearance edits do not change the running quest or dialogue state.
+    private void SaveUiColors(Dictionary<string, uint> colors)
+    {
+        var updated = options.Copy();
+        updated.UiColors = new(colors);
+        Persist(updated);
     }
 
     private static readonly string[] AnswerStyles = ["仅唯一选项", "优先剧本首项", "优先剧本末项"];

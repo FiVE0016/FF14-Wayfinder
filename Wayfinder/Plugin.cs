@@ -19,7 +19,13 @@ public sealed class Settings : IPluginConfiguration
     public bool PreferFlight { get; set; } = true;
     public int Fare { get; set; } = (int)FareMode.FreeOnly;
     internal FareMode Strategy => Enum.IsDefined((FareMode)Fare) ? (FareMode)Fare : FareMode.FreeOnly;
-    internal Settings Copy() => (Settings)MemberwiseClone();
+    public Dictionary<string, uint> UiColors { get; set; } = [];
+    internal Settings Copy()
+    {
+        var result = (Settings)MemberwiseClone();
+        result.UiColors = new(UiColors);
+        return result;
+    }
     public uint MountId { get; set; }
     public bool UseRoulette { get; set; }
     public bool AutoHandleScenes { get; set; } = true;
@@ -48,6 +54,7 @@ public sealed class Settings : IPluginConfiguration
     public int AnswerStyle { get; set; }
     internal void Upgrade()
     {
+        UiColors ??= [];
         if (Version < 3) SelectOptions = Advance;
         if (Version < 4) AutoUnlockDuties = FreeChoices;
         Version = Math.Max(4, Version);

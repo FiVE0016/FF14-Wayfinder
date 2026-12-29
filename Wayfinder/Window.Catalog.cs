@@ -1,5 +1,6 @@
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using LocalToolkit.Styling;
 using Dalamud.Game.ClientState.Conditions;
 
 namespace Wayfinder;
@@ -136,7 +137,7 @@ public sealed partial class Plugin
         view.Load(catalog, local ? catalogArea : (ushort)0);
         var total = view.Source.Length;
         var ratio = total == 0 ? 0 : (float)view.Done / total;
-        ImGui.PushStyleColor(ImGuiCol.PlotHistogram, new Vector4(.34f, .25f, .56f, 1));
+        ImGui.PushStyleColor(ImGuiCol.PlotHistogram, UiPaint.Color(UiPart.Accent, new(.34f, .25f, .56f, 1)));
         try { ImGui.ProgressBar(ratio, new Vector2(-1, (compact ? 1.2f : 1.42f) * em), $"{view.Done:N0} / {total:N0}    {ratio:P1}"); }
         finally { ImGui.PopStyleColor(); }
         var summary = $"未完成 {total - view.Done:N0}    已接 {view.Active:N0}    可接 {view.Offered:N0}";

@@ -1,5 +1,6 @@
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using LocalToolkit.Styling;
 
 namespace Wayfinder;
 
@@ -52,7 +53,7 @@ public sealed partial class Plugin
             var pen = ImGui.GetWindowDrawList();
             pen.AddLine(new(left, bottom), new(left + extent, bottom), RuleInk);
             var mid = bottom + foot * .5f;
-            Diamond(new(row.X + .33f * em, mid), .23f * em, Executing ? 0xFFE7D98D : AccentInk);
+            Diamond(new(row.X + .33f * em, mid), .23f * em, Executing ? UiPaint.Ink(UiPart.Accent, 0xFFE7D98D) : AccentInk);
             var text = $"已接 {journal.Length} 项";
             Caption(new(row.X + 1.1f * em, mid), text, MutedInk);
             var region = catalogArea == 0 ? "" : Region(catalogArea);
@@ -74,15 +75,16 @@ public sealed partial class Plugin
         var right = bottom.X - em * .65f;
         var brand = Math.Clamp(size.Y * .117f, 3.6f * em, 5.3f * em);
         var mid = pos.Y + .5f * brand;
-        draw.AddRectFilled(pos, bottom, 0xEC211A1B);
-        draw.AddRectFilledMultiColor(pos, pos + new Vector2(size.X, brand), 0x506E3F69, 0x274A2C40, 0, 0);
+        draw.AddRectFilled(pos, bottom, UiPaint.Ink(UiPart.Rail, 0xFA090909));
+        draw.AddRectFilledMultiColor(pos, pos + new Vector2(size.X, brand),
+            UiPaint.Ink(UiPart.Decoration, 0x286E3F69), UiPaint.Ink(UiPart.Decoration, 0x164A2C40), 0, 0);
         draw.AddLine(new(bottom.X - 1, pos.Y), bottom - Vector2.UnitX, RuleInk);
         draw.AddLine(new(left, pos.Y + brand), new(right, pos.Y + brand), RuleInk);
         var iconSize = Math.Min(brand * .69f, size.X * .23f);
         var mark = new Vector2(left + .5f * iconSize, mid);
         Compass(mark, iconSize);
         var start = left + iconSize + .56f * em;
-        Caption(new(start, mid - .62f * em), "WAYFINDER", LightInk);
+        Caption(new(start, mid - .62f * em), "WAYFINDER", TitleInk);
         Caption(new(start, mid + .65f * em), "任务导航", MutedInk);
         var cursor = pos.Y + brand + .35f * em;
         var section = Math.Clamp(size.Y * .045f, 1.62f * em, 2.25f * em);
@@ -104,12 +106,13 @@ public sealed partial class Plugin
             var hover = ImGui.IsItemHovered() || ImGui.IsItemFocused();
             var active = page == target;
             if (active || hover)
-                draw.AddRectFilled(lo, hi, active ? 0xE766394D : 0xA1533949, .23f * em);
+                draw.AddRectFilled(lo, hi, active ? UiPaint.Ink(UiPart.Selected, 0xE766394D) :
+                    UiPaint.Ink(UiPart.Hover, 0xA1533949), .23f * em);
             if (active) draw.AddRectFilled(lo + new Vector2(0,.46f * em),
                 new(lo.X + Math.Max(2, .17f * em), hi.Y - .46f * em), AccentInk);
             var center = (lo.Y + hi.Y) * .5f;
             Mark(target, new(left + 1.31f * em, center), 1.13f * em, active ? AccentInk : LightInk);
-            Caption(new(left + 2.6f * em, center), label, active || hover ? LightInk : 0xFFE3DDDF);
+            Caption(new(left + 2.6f * em, center), label, active || hover ? LightInk : UiPaint.Ink(UiPart.Text, 0xFFE3DDDF));
             Caption(new(right - .6f * em, center), number, active ? LightInk : MutedInk, 1);
             cursor += slot;
         }
@@ -128,7 +131,8 @@ public sealed partial class Plugin
             ImGui.SetCursorScreenPos(lo);
             if (ImGui.InvisibleButton("##view" + number, hi - lo)) page = target;
             var active = page == target;
-            if (active || ImGui.IsItemHovered()) draw.AddRectFilled(lo, hi, 0xA1533949, .2f * em);
+            if (active || ImGui.IsItemHovered())
+                draw.AddRectFilled(lo, hi, UiPaint.Ink(active ? UiPart.Selected : UiPart.Hover, 0xA1533949), .2f * em);
             Caption((lo + hi) * .5f, label, active ? AccentInk : LightInk, .5f);
             if (active) draw.AddLine(new(lo.X, hi.Y), hi, AccentInk, 2);
         }
@@ -142,17 +146,18 @@ public sealed partial class Plugin
         var mid = top.Y + height * .5f;
         var left = top.X + inset;
         var right = top.X + extent - inset;
+        draw.AddRectFilled(top, top + new Vector2(extent, height), UiPaint.Ink(UiPart.Header, 0xFA090808));
         draw.AddLine(new(top.X, top.Y + height), top + new Vector2(extent, height), RuleInk);
         if (rail)
         {
             var badge = new Vector2(left + em * .90f, mid);
-            draw.AddRectFilled(badge - new Vector2(.9f * em), badge + new Vector2(.9f * em), 0xCE60324C, .32f * em);
+            draw.AddRectFilled(badge - new Vector2(.9f * em), badge + new Vector2(.9f * em), UiPaint.Ink(UiPart.Selected, 0xCE60324C), .32f * em);
             Mark(page, badge, 1.06f * em, AccentInk);
         }
         else Compass(new(left + .92f * em, mid), em * 1.88f);
         left += 2.35f * em;
         var state = StatusLabel;
-        Caption(new(left, mid), state, Executing ? 0xFFE7D98D : LightInk);
+        Caption(new(left, mid), state, Executing ? UiPaint.Ink(UiPart.Accent, 0xFFE7D98D) : LightInk);
         left += ImGui.CalcTextSize(state).X + .75f * em;
         var close = new Vector2(right - .75f * em, mid);
         ImGui.SetCursorScreenPos(Pixel(close - new Vector2(.87f * em)));
@@ -221,7 +226,7 @@ public sealed partial class Plugin
         var d = ImGui.GetWindowDrawList();
         var mid = pos.Y + height * .5f;
         var (_, title, subtitle, _) = Pages[(int)page];
-        Caption(new(pos.X, mid), title, LightInk);
+        Caption(new(pos.X, mid), title, TitleInk);
         var dot = pos.X + ImGui.CalcTextSize(title).X + .81f * em;
         Diamond(new(dot, mid), .14f * em, AccentInk);
         Caption(new(dot + .69f * em, mid), subtitle, MutedInk);
@@ -240,7 +245,7 @@ public sealed partial class Plugin
                 float t = j / 42f;
                 var point = new Vector2(origin + t * span,
                     mid + (.36f * MathF.Sin(t * 8 - .31f * line) + .17f * (line - 3.5f)) * em * t);
-                d.AddLine(prev, point, 0x00F99DBFu | ((uint)(13 + 70 * t) << 24));
+                d.AddLine(prev, point, UiPaint.Ink(UiPart.Decoration, 0x00F99DBFu | ((uint)(13 + 70 * t) << 24)));
                 prev = point;
             }
         }

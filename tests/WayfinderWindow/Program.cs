@@ -49,6 +49,15 @@ internal static unsafe class Program
         void Write(object setting, string name, object value) => setting.GetType().GetProperty(name, all)!.SetValue(setting, value);
         void Upgrade(object setting) => T("Settings").GetMethod("Upgrade", all)!.Invoke(setting, null);
         object Copy(object setting) => T("Settings").GetMethod("Copy", all)!.Invoke(setting, null)!;
+        Dictionary<string, uint> Colors(object setting) => (Dictionary<string, uint>)Read(setting, "UiColors");
+        var previous = Copy(options);
+        Write(previous, "UiColors", null!);
+        Upgrade(previous);
+        Check(Colors(previous).Count == 0, "旧设置没有界面配色时保留默认主题");
+        Colors(previous).Add("0.Panel", 0);
+        var colorsCopy = Copy(previous);
+        Colors(colorsCopy)["0.Panel"] = 0x78432156;
+        Check(Colors(previous)["0.Panel"] == 0 && Colors(options).Count == 0, "界面配色深拷贝并保留全透明");
         string[] catalogOptions = ["AllScroll", "MapScroll", "AllSortById", "MapSortById"];
         Check(catalogOptions.All(key => Read(options, key) is false), "两个任务目录默认分页、按等级排序");
         for (int mask = 0; mask < 16; ++mask)
@@ -522,6 +531,37 @@ internal static unsafe class Program
                 [activeQuest, 1UL, (ushort)132, modes.GetValue(0), 1000L, true]);
             command("/wf", "settings");
             Render(840);
+            var saveColors = T("Plugin").GetMethod("SaveUiColors", all)!
+                .CreateDelegate<Action<Dictionary<string, uint>>>(plugin);
+            Dictionary<string, uint> palette = new()
+            {
+                ["0.Window"] = 0xA1234511, ["0.Rail"] = 0xB2678912, ["0.Header"] = 0xC325F213,
+                ["0.Panel"] = 0xD45A5614, ["0.Title"] = 0xE5382615, ["0.Accent"] = 0xF6592716,
+                ["0.Decoration"] = 0x47935017, ["0.Selected"] = 0x58995018, ["0.Border"] = 0x69980219,
+            };
+            static bool HasInk(ImGuiWindowPtr window, uint ink)
+            {
+                foreach (var v in window.DrawList.VtxBuffer.AsSpan())
+                    if (v.Col == ink) return true;
+                return false;
+            }
+            var defaultFrame = Render(840);
+            Check(HasInk(defaultFrame, 0xFA090909) && HasInk(defaultFrame, 0xFA090808),
+                "默认侧栏和顶栏使用近黑色");
+            var prior = Get("options");
+            saveColors(palette);
+            Check(config.Saved == Get("options") && Colors(prior).Count == 0 &&
+                !ReferenceEquals(Colors(Get("options")), palette) && Colors(Get("options")).Count == palette.Count &&
+                T("Expedition").GetProperty("Active",all)!.GetValue(expedition) is true,
+                "任务执行中保存自定义配色，新值独立持久化且任务继续");
+            var coloredWindow = Render(840);
+            foreach (var (key, ink) in palette)
+                Check(HasInk(coloredWindow, ink) || HasInk(coloredWindow.DC.ChildWindows[0], ink),
+                    "窗口实际呈现自定义颜色和透明度 " + key);
+            saveColors([]);
+            var resetWindow = Render(840);
+            Check(HasInk(resetWindow, 0xFA090909) && !HasInk(resetWindow, palette["0.Rail"]) &&
+                Colors(config.Saved!).Count == 0, "清除覆盖后恢复原主题并保存");
             var beforeSpeed = Get("options");
             var speedControl = Render(840).DC.ChildWindows[0].DC.CursorStartPos + new Vector2(8, .55f) * ImGui.GetFontSize();
             io.AddMousePosEvent(speedControl.X, speedControl.Y); Render(840); Render(840);

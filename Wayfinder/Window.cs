@@ -1,16 +1,17 @@
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using LocalToolkit.Styling;
 using Lumina.Excel.Sheets;
 
 namespace Wayfinder;
 
 public sealed partial class Plugin
 {
-    private static readonly Vector4 Gold = new(.92f, .88f, .99f, 1);
-    private static readonly Vector4 Teal = new(.54f, .84f, .89f, 1);
-    private static readonly Vector4 Violet = new(.78f, .69f, 1f, 1);
-    private static readonly Vector4 Quiet = new(.71f, .70f, .79f, 1);
-    private static readonly Vector4 Warning = new(1, .68f, .51f, 1);
+    private static Vector4 Gold => UiPaint.Color(UiPart.Title, new(.92f, .88f, .99f, 1));
+    private static Vector4 Teal => UiPaint.Color(UiPart.Accent, new(.54f, .84f, .89f, 1));
+    private static Vector4 Violet => UiPaint.Color(UiPart.Accent, new(.78f, .69f, 1f, 1));
+    private static Vector4 Quiet => UiPaint.Color(UiPart.Muted, new(.71f, .70f, .79f, 1));
+    private static Vector4 Warning => UiPaint.Color(UiPart.Text, new(1, .68f, .51f, 1));
     private static string ModeName(RouteMode m) => m switch
     { RouteMode.Continuous => "连续执行", RouteMode.OneStep => "单步执行", _ => "仅带路" };
     private static string Kind(GoalKind k) => k switch
@@ -39,7 +40,7 @@ public sealed partial class Plugin
         var pos = ImGui.GetCursorScreenPos();
         var size = new Vector2(em * 1.38f, em * 1.04f);
         var draw = ImGui.GetWindowDrawList();
-        draw.AddRectFilled(pos, pos + size, 0x86473642, em * .16f);
+        draw.AddRectFilled(pos, pos + size, UiPaint.Ink(UiPart.Button, 0xCC372C34), em * .16f);
         Caption(pos + size * .5f, "?", LightInk, .5f);
         ImGui.Dummy(size);
         if (!ImGui.IsItemHovered()) return;
@@ -49,6 +50,7 @@ public sealed partial class Plugin
         finally { ImGui.PopTextWrapPos(); ImGui.EndTooltip(); }
     }
 
+    private UiColorEditor? colorEditor;
     private bool captured;
     private long hintUntil;
     private string hint = "";
@@ -65,7 +67,8 @@ public sealed partial class Plugin
         var em = ImGui.GetFontSize();
         ImGui.SetNextWindowSize(new Vector2(68 * em, 43 * em), ImGuiCond.FirstUseEver);
         ImGui.SetNextWindowSizeConstraints(new Vector2(24 * em, 24 * em), new Vector2(10000));
-        foreach (var (slot, color) in Palette) ImGui.PushStyleColor(slot, color);
+        using var appearance = new UiPaint.Scope(options.UiColors, 0, colorEditor);
+        foreach (var (slot, color) in Palette) ImGui.PushStyleColor(slot, UiPaint.Tint(slot, color));
         ImGui.PushStyleVar(ImGuiStyleVar.WindowRounding, 0f);
         ImGui.PushStyleVar(ImGuiStyleVar.ChildRounding, em * .27f);
         ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(.52f * em, .41f * em));
@@ -178,7 +181,7 @@ public sealed partial class Plugin
             ImGui.SameLine();
             RunButton(RouteMode.OneStep, width, em);
             ImGui.SameLine();
-            ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(.32f,.21f,.54f,1));
+            ImGui.PushStyleColor(ImGuiCol.Button, UiPaint.Color(UiPart.Button, new(.32f,.21f,.54f,1)));
             try { RunButton(RouteMode.Continuous, -1, em); }
             finally { ImGui.PopStyleColor(); }
 
@@ -275,7 +278,7 @@ public sealed partial class Plugin
                     {
                         var min = ImGui.GetItemRectMin();
                         var max = ImGui.GetItemRectMax();
-                        ImGui.GetWindowDrawList().AddLine(min, new(min.X, max.Y), 0xFFFEB3C3, 3);
+                        ImGui.GetWindowDrawList().AddLine(min, new(min.X, max.Y), UiPaint.Ink(UiPart.Accent, 0xFFFEB3C3), 3);
                     }
                     if (ImGui.IsItemHovered()) ImGui.SetTooltip($"{q.Name}  ·  {q.Id}");
                 }
@@ -339,7 +342,7 @@ public sealed partial class Plugin
 
     private void StopButton(float em)
     {
-        ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(.45f,.16f,.24f,1));
+        ImGui.PushStyleColor(ImGuiCol.Button, UiPaint.Color(UiPart.Button, new(.45f,.16f,.24f,1)));
         try { if (ImGui.Button("停止执行  /wf stop", new Vector2(-1, 2.1f * em))) Stop("手动停止。"); }
         finally { ImGui.PopStyleColor(); }
     }
