@@ -1,0 +1,317 @@
+using Dalamud.Game.ClientState.Conditions;
+using Dalamud.Memory;
+using Dalamud.Plugin.Services;
+using FFXIVClientStructs.FFXIV.Client.Game.Event;
+using FFXIVClientStructs.FFXIV.Client.System.Scheduler;
+using FFXIVClientStructs.FFXIV.Client.UI;
+using FFXIVClientStructs.FFXIV.Client.UI.Agent;
+using FFXIVClientStructs.FFXIV.Component.GUI;
+using Lumina.Text.ReadOnly;
+
+namespace Wayfinder;
+
+internal enum CutsceneResult { None, Waiting, Dialog, Blocked, Ended }
+internal enum MovieSource { Unknown, Native, Interaction, Conflict }
+
+// A skip callback is observed, never created. Its address is only an identity
+// token between frames. The live pointer always comes from UIInputModule.
+internal readonly record struct MovieKey(uint Quest, short Scene, uint Movie, nint Callback);
+
+internal sealed class CutsceneGate
+{
+    internal const string Prompt = "要跳过这段过场动画吗？";
+    internal MovieKey Key { get; private set; }
+    internal bool Requested { get; private set; }
+    internal bool Answered { get; private set; }
+    internal bool Refused { get; private set; }
+    internal bool Pending => Requested && !Answered && !Refused;
+    private long since, questionAt;
+    private uint dialog;
+    private int choice;
+
+    internal static MovieSource Source(uint quest, uint first, uint second, bool interaction)
+    {
+        static bool Other(uint id, uint expected) => id is > 0x10000 and < 0x20000 && id != expected;
+        if (quest is <= 0x10000 or >= 0x20000 || Other(first, quest) || Other(second, quest))
+            return MovieSource.Conflict;
+        if (quest == first || quest == second) return MovieSource.Native;
+        return interaction ? MovieSource.Interaction : MovieSource.Unknown;
+    }
+
+    internal static bool Owns(uint quest, uint first, uint second)
+        => Source(quest, first, second, false) == MovieSource.Native;
+
+    // A verified interaction can request the game's skip prompt. It is not
+    // permission to answer a story question or submit a reward window.
+    internal static bool TrustedDialog(MovieSource source, bool reward)
+        => source == MovieSource.Native && !reward;
+
+    internal static int Yes(string prompt, string first, string second)
+    {
+        if (prompt.Trim() != Prompt) return -1;
+        return (first.Trim(), second.Trim()) switch { ("是", "否") => 0, ("否", "是") => 1, _ => -1 };
+    }
+
+    internal void Reset()
+    {
+        Key = default;
+        Requested = Answered = Refused = false;
+        dialog = 0;
+        since = questionAt = 0;
+        choice = -1;
+    }
+
+    internal bool TryRequest(MovieKey current, bool enabled, long now, bool defer = false)
+    {
+        if (!enabled || current.Callback == 0 || current.Quest is <= 0x10000 or >= 0x20000) return false;
+        if (Key != current)
+        {
+            if (Pending) return false;
+            Reset();
+            Key = current;
+            since = now;
+            return false;
+        }
+        if (Requested || now - since < (defer ? 1600 : 350)) return false;
+        Requested = true;
+        since = now;
+        return true;
+    }
+
+    internal void Refuse()
+    {
+        if (Pending) Refused = true;
+    }
+
+    internal void LostEntry()
+    {
+        // Require a fresh stability window, but never resubmit a request.
+        if (!Requested) Reset();
+    }
+
+    internal bool SameMovie(uint movie) => movie == 0 || Key.Movie == 0 || Key.Movie == movie;
+
+    internal bool TimedOut(long now) => Pending && now - since > 3500;
+
+    internal bool Match(uint quest, short scene, nint callback, uint agentId, uint visibleId, int index)
+        => Pending && quest == Key.Quest && scene == Key.Scene &&
+           callback == Key.Callback && callback != 0 && agentId != 0 && agentId == visibleId &&
+           index is 0 or 1 && (dialog == 0 || dialog == agentId && choice == index);
+
+    internal bool TryAnswer(uint quest, short scene, nint callback, uint agentId, uint visibleId, int index, long now)
+    {
+        if (TimedOut(now) || !Match(quest, scene, callback, agentId, visibleId, index)) return false;
+        if (dialog == 0)
+        {
+            dialog = agentId;
+            choice = index;
+            questionAt = now;
+            return false;
+        }
+        if (now - questionAt < 350) return false;
+        Answered = true;
+        return true;
+    }
+}
+
+// Poll exclusively while verifying an interaction that Wayfinder initiated.
+// The game alone decides if a callback is available and opens the dialog.
+// Never send Escape, confirm SelectYesno or replace an existing selection.
+internal sealed unsafe class QuestCutscene(IGameGui gui, ICondition flags, IPluginLog log)
+{
+    private readonly CutsceneGate gate = new();
+    private readonly DailyDialogGate daily = new();
+    private bool defer;
+    internal Func<string, bool>? DailyEnabled { get; set; }
+    internal Func<uint, long, bool>? OwnsInteraction { get; init; }
+    internal bool TrustedDialog { get; private set; }
+    private uint task;
+    private long started, next, answeredAt;
+    private (MovieSource Source, bool Entry)? reported;
+    private bool diagnostics;
+    internal string Status { get; private set; } = "";
+
+    internal void Reset()
+    {
+        gate.Reset();
+        daily.Reset();
+        defer = false;
+        task = 0;
+        started = next = answeredAt = 0;
+        TrustedDialog = false;
+        reported = null;
+        Status = "";
+    }
+
+    private CutsceneResult Report(string reason, CutsceneResult state = CutsceneResult.Waiting)
+    {
+        if (Status != reason && diagnostics)
+            log.Information("[寻迹者] 任务 {Quest} 过场 · {Status}", task, reason);
+        Status = reason;
+        return state;
+    }
+
+    private CutsceneResult Block(string reason) => Report(reason, CutsceneResult.Blocked);
+
+    private CutsceneResult Dialog(MovieSource source, bool reward = false)
+    {
+        gate.LostEntry();
+        TrustedDialog = CutsceneGate.TrustedDialog(source, reward);
+        return CutsceneResult.Dialog;
+    }
+
+    private static uint MovieId()
+    {
+        var scheduler = ScheduleManagement.StaticAddressPointers.ppInstance != null ? ScheduleManagement.Instance() : null;
+        return scheduler == null || scheduler->CutSceneController == null ? 0 : scheduler->CutSceneController->CutsceneId;
+    }
+
+    private AtkUnitBase* Find(string name)
+    {
+        var ui = gui.GetAddonByName(name);
+        return ui.IsNull || !ui.IsVisible || ui.Name != name ? null : (AtkUnitBase*)ui.Address;
+    }
+
+    private static string Heading(AtkUnitBase* box)
+    {
+        var node = box->GetTextNodeById(2);
+        if (node == null) return "";
+        var text = node->NodeText.AsSpan();
+        return text.Length is > 0 and <= 512 ? new ReadOnlySeStringSpan(text).ToString().Trim() : "";
+    }
+
+    private static int ReadChoice(AtkUnitBase* box, string heading)
+    {
+        var menu = &((AddonSelectString*)box)->PopupMenu.PopupMenu;
+        if (menu->EntryCount != 2 || menu->List == null || menu->List->GetItemCount() != 2 ||
+            menu->EntryNames == null || menu->EntryNames[0].Value == null || menu->EntryNames[1].Value == null) return -1;
+        var index = CutsceneGate.Yes(heading,
+            MemoryHelper.ReadSeStringNullTerminated((nint)menu->EntryNames[0].Value).TextValue,
+            MemoryHelper.ReadSeStringNullTerminated((nint)menu->EntryNames[1].Value).TextValue);
+        return index >= 0 && !menu->List->GetItemDisabledState(0) && !menu->List->GetItemDisabledState(1)
+            ? index : -1;
+    }
+
+    internal CutsceneResult Poll(uint quest, long now, bool diagnosticLog, bool skipEnabled = true)
+    {
+        diagnostics = diagnosticLog;
+        if (!flags[ConditionFlag.WatchingCutscene] && !flags[ConditionFlag.WatchingCutscene78] &&
+            !flags[ConditionFlag.OccupiedInCutSceneEvent])
+        {
+            if (task == 0) return CutsceneResult.None;
+            Report("游戏已退出过场，等待任务界面恢复。");
+            Reset();
+            Status = "已退出过场，重新核对任务进度。";
+            return CutsceneResult.Ended;
+        }
+        if (task == 0) { task = quest; started = now; }
+        if (task != quest || quest is <= 0x10000 or >= 0x20000 ||
+            flags[ConditionFlag.BetweenAreas] || flags[ConditionFlag.BetweenAreas51] ||
+            flags[ConditionFlag.InCombat] || flags[ConditionFlag.Unconscious] || flags[ConditionFlag.LoggingOut])
+            return Block("过场期间角色或任务状态改变，已交还操作。");
+        if (now - started > 180000) return Block("过场等待超时，已交还操作。");
+        if (now < next) return CutsceneResult.Waiting;
+        next = now + 100;
+
+        var fw = EventFramework.Instance();
+        uint first = fw == null ? 0 : fw->EventState1.EventId.Id;
+        uint second = fw == null ? 0 : fw->EventState2.EventId.Id;
+        // Observe the hand-off even while the native event slots are still
+        // populated. The slots can clear before the skip entry becomes ready.
+        var source = CutsceneGate.Source(quest, first, second, fw != null && OwnsInteraction?.Invoke(quest, now) == true);
+        var agent = AgentCutscene.Instance();
+        var ui = UIModule.Instance();
+        var input = ui == null ? null : ui->GetUIInputModule();
+        var entry = input == null ? null : input->CutsceneSkipCallback;
+        var canRequest = agent != null && AgentCutscene.MemberFunctionPointers.OpenSkipDialog != null && entry != null;
+        if (diagnostics && reported != (source, canRequest))
+        {
+            reported = (source, canRequest);
+            log.Information("[寻迹者] 任务 {Quest} 过场归属 {Source}，事件 {First}/{Second}，场景 {Scene}，片段 {Movie}，原生跳过入口 {Entry}，自动跳过 {Enabled}。",
+                quest, source, first, second, fw == null ? -1 : fw->Scene, MovieId(), canRequest, skipEnabled);
+        }
+        if (source == MovieSource.Conflict) return Block("检测到其他任务事件，未操作当前过场。");
+        if (Find("SelectYesno") != null || Find("SelectOk") != null || Find("SelectYesNo") != null)
+            return Block("过场中出现其他确认窗口，已交还操作。");
+        var modal = Find("Request") != null ? "Request" : Find("RequestItem") != null ? "RequestItem" :
+            Find("JournalAccept") != null ? "JournalAccept" : null;
+        if (modal != null)
+            return daily.Wait(modal, 0, now, DailyEnabled) ? Report("等待 Daily Routines 处理任务窗口。") :
+                Block("过场中出现其他确认窗口，已交还操作。");
+
+        var box = Find("SelectString");
+        var options = Find("CutSceneSelectString") != null || Find("SelectIconString") != null;
+        var reward = Find("JournalResult") != null;
+        if (gate.TimedOut(now))
+        {
+            if (box != null || agent != null && agent->SkipDialogAddonId != 0)
+                return Block("没有核实跳过提示，未重复请求。");
+            gate.Refuse();
+            Report("未出现跳过提示，保留对白并等待自然播放。");
+        }
+        var pending = gate.Pending;
+        if (reward)
+        {
+            if (box != null || options || pending || agent != null && agent->SkipDialogAddonId != 0)
+                return Block("过场跳过或选项窗口与任务结算重叠，未操作。");
+            return Dialog(source, true);
+        }
+        if (box != null)
+        {
+            if (!box->IsReady || box->RootNode == null || box->Alpha == 0 || box->UiFlagsHideCount != 0)
+                return CutsceneResult.Waiting;
+            var heading = Heading(box);
+            if (!pending && (heading is CutsceneGate.Prompt or "确定要跳过动画吗？") &&
+                daily.Wait("SkipPrompt", box->Id, now, DailyEnabled))
+                return Report("已有跳过提示，等待 Daily Routines 处理，寻迹者不代为确认。");
+            if (heading == "确定要跳过动画吗？") return Block("出现其他动画提示，未确认。");
+            if (heading != CutsceneGate.Prompt && !pending && (agent == null || agent->SkipDialogAddonId == 0))
+                return source == MovieSource.Native ? Dialog(source) : Block("未核实过场选项所属任务，请手动选择。");
+            if (gate.Answered && now - answeredAt < 1500) return CutsceneResult.Waiting;
+            if (!skipEnabled || !pending || agent == null || options || fw == null ||
+                source == MovieSource.Unknown || !gate.SameMovie(MovieId()))
+                return Block("已有其他选项或过场归属改变，未代为确认。");
+            var callback = (nint)agent->SkipCallback;
+            var index = ReadChoice(box, heading);
+            if (!gate.Match(quest, fw->Scene, callback, agent->SkipDialogAddonId, box->Id, index))
+            {
+                if (diagnostics)
+                    log.Information("[寻迹者] 任务 {Quest} 跳过核验未通过，场景一致 {Scene}，入口一致 {Entry}，原生窗口 {Expected}，当前窗口 {Visible}，标题一致 {Heading}，确认项 {Index}。",
+                        quest, fw->Scene == gate.Key.Scene, callback == gate.Key.Callback, agent->SkipDialogAddonId,
+                        box->Id, heading == CutsceneGate.Prompt, index);
+                return Block("跳过窗口的来源、标题或选项不匹配，未确认。");
+            }
+            if (!gate.TryAnswer(quest, fw->Scene, callback, agent->SkipDialogAddonId, box->Id, index, now))
+                return Report("已核实跳过提示，等待窗口稳定。");
+            answeredAt = now;
+            AtkValue value = new() { Type = AtkValueType.Int, Int = index };
+            box->FireCallback(1, &value, true);
+            return Report("已请求确认跳过一次，等待游戏退出过场。");
+        }
+        if (pending) return Report("已请求游戏显示跳过提示，等待确认窗口。");
+        if (agent != null && agent->SkipDialogAddonId != 0) return Report("游戏正在处理过场窗口。");
+        if (gate.Answered && now - answeredAt < 800) return CutsceneResult.Waiting;
+        if (options)
+            return source == MovieSource.Native ? Dialog(source) : Block("未核实过场选项所属任务，请手动选择。");
+        if (skipEnabled && canRequest && source != MovieSource.Unknown && fw != null)
+        {
+            var key = new MovieKey(quest, fw->Scene, MovieId(), (nint)entry);
+            if (gate.Key != key) defer = DailyEnabled?.Invoke("AutoCutsceneSkip") == true;
+            if (gate.TryRequest(key, true, now, defer))
+            {
+                if (!agent->OpenSkipDialog(entry))
+                {
+                    gate.Refuse();
+                    return Report("游戏未接受跳过请求，保留剧情对白，等待自然播放。");
+                }
+                return Report("已请求游戏显示跳过提示，等待确认窗口。");
+            }
+            if (!gate.Answered && !gate.Refused) return Report(defer ?
+                "等待 Daily Routines 跳过当前过场，未推进时将复核游戏入口。" : "已发现游戏提供的跳过入口，等待过场稳定。");
+        }
+        else gate.LostEntry();
+        if (Find("Talk") != null) return Dialog(source);
+        if (source == MovieSource.Unknown) return Report("等待核实过场归属，保留任务对白和结算检查。");
+        return Report(skipEnabled ? "等待可跳过片段或剧情自然结束。" : "已关闭自动跳过，等待剧情对白或过场结束。");
+    }
+}

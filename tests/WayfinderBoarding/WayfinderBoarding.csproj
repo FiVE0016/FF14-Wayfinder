@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <OutputType>Exe</OutputType>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="Lumina" HintPath="$(DALAMUD_HOME)/Lumina.dll" />
+    <Reference Include="Lumina.Excel" HintPath="$(DALAMUD_HOME)/Lumina.Excel.dll" />
+    <Compile Include="../../Wayfinder/BoardingEvidence.cs;../../Wayfinder/FerryPolicy.cs" />
+  </ItemGroup>
+  <Target Name="CheckDalamudHome" BeforeTargets="ResolveAssemblyReferences">
+    <Error Condition="!Exists('$(DALAMUD_HOME)/Dalamud.dll')" Text="请指定国服卫月 API 15 的 DALAMUD_HOME。" />
+  </Target>
+</Project>

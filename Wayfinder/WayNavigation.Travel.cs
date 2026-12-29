@@ -1,0 +1,114 @@
+using LocalToolkit;
+using System.Numerics;
+using Dalamud.Plugin.Ipc;
+using MeshStatus = (uint Territory, bool Ground, bool Flight, bool Jumps, bool Building, float Progress);
+
+namespace Wayfinder;
+
+internal sealed partial class WayNavigation
+{
+    private TravelGraph? world;
+    private ICallGateSubscriber<MeshStatus>? waterMesh;
+    private NavigationChannel? waterChannel;
+    internal WaterLayer Layer(uint zone, Vector3 target, long now)
+    {
+        if (disposed || zone == 0 || Territory?.Invoke() != zone) return WaterLayer.Unknown;
+        try
+        {
+            Scan(now);
+            if (mtr == null) return WaterLayer.Unknown;
+            waterMesh ??= pi.GetIpcSubscriber<MeshStatus>("MappingTheRealm.GetMeshStatus");
+            waterChannel ??= new(waterMesh);
+            if (waterChannel.Handler is not Func<MeshStatus> handler || !waterChannel.Matches(mtr)) return WaterLayer.Unknown;
+            var mesh = waterMesh.InvokeFunc();
+            if (!ReferenceEquals(handler, waterChannel.Handler)) return WaterLayer.Unknown;
+            return WaterRouting.Probe(mtr, handler, zone, mesh.Territory, mesh.Ground || mesh.Flight, target);
+        }
+        catch (Exception) { return WaterLayer.Unknown; }
+    }
+
+    internal uint MountId { get; set; }
+    internal bool AutoPayFares { get; set; } = true;
+    internal bool Roulette { get; set; }
+
+    // The route handle and the identity of the supplying assembly are kept in
+    // the same lease as a local MoveTo. Release() can cancel only our caller.
+    internal bool Inspect(long now, out bool realmReady, out bool groundReady, out NavigationSnapshot state)
+    {
+        realmReady = groundReady = false;
+        state = default;
+        if (disposed || Running || Stopping) return false;
+        state = Snapshot(now);
+        if (state.Yield) return false;
+        groundReady = state.CanSubmit(NavigationEngine.Vnav) && state.Realm.State == NavigationState.Missing;
+        if (mtr == null) return state.Realm.State == NavigationState.Missing;
+        world ??= new(pi);
+        realmReady = world.Available(mtr) && mineChannel.Matches(mtr) && stopChannel.Matches(mtr)
+            && mineChannel.Handler is Func<bool> && stopChannel.Handler is Func<Task>;
+        return realmReady;
+    }
+
+    internal bool Launch(Objective target, bool localOnly, FareMode fare, bool mount,
+        bool flight, bool teleport, long now, bool afterFerry = false, bool swim = false)
+    {
+        if (!Inspect(now, out var ready, out _, out _) || !ready || mtr == null || world == null || ManualMovement())
+            return false;
+        if (swim && (!localOnly || afterFerry || target.Territory != Territory?.Invoke() ||
+            Layer(target.Territory, target.Position, now) != WaterLayer.Open)) return false;
+        var provider = mtr;
+        if (provider == null) return false;
+        var request = swim ? world.Swim(provider, target.Territory, target.Position) :
+            world.Start(provider, target.Territory, target.Position, fare, mount,
+            flight && mount, localOnly, teleport, Expedition.Tolerance(target), afterFerry, MountId, Roulette, AutoPayFares);
+        selected = NavigationEngine.Realm;
+        issuedBy = provider;
+        local = request;
+        Observe(local);
+        return true;
+    }
+
+    internal bool MissingFloor => local is { IsFaulted: true } &&
+        local.Exception?.GetBaseException().Message.StartsWith("Could not reach ground within ", StringComparison.Ordinal) == true;
+
+    internal bool AvailableForTransfer(long now) => !disposed && !Running && !Stopping && !Snapshot(now).Yield;
+
+    internal bool TryFailure(out string report, out string message)
+    {
+        report = message = "";
+        if (disposed || selected != NavigationEngine.Realm || local is not { IsFaulted: true } ||
+            issuedBy == null || issuedBy != mtr || !mineChannel.Matches(issuedBy)) return false;
+        var ipc = pi.GetIpcSubscriber<(string Code, string Message, string Report)>("MappingTheRealm.GetLastRouteFailure");
+        var channel = new NavigationChannel(ipc);
+        if (!channel.Matches(issuedBy) || channel.Handler is not Func<(string, string, string)>) return false;
+        var value = ipc.InvokeFunc();
+        if (string.IsNullOrEmpty(value.Report) || string.IsNullOrEmpty(value.Message) ||
+            local.Exception?.GetBaseException().Message != value.Message) return false;
+        report = value.Report;
+        message = value.Message;
+        return true;
+    }
+
+    internal TravelState CheckRoute(long now, out string reason)
+    {
+        reason = "跨区导航已失去所有权，未重试。";
+        if (selected != NavigationEngine.Realm || local == null || issuedBy == null) return TravelState.Blocked;
+        if (local.IsCompleted)
+        {
+            if (local.IsCompletedSuccessfully) { reason = ""; return TravelState.Arrived; }
+            var error = local.Exception?.GetBaseException();
+            var code = error?.Data["MappingTheRealm.Code"] as string;
+            reason = local.IsCanceled ? "MTR 行程已取消，不会自动重开。" :
+                $"MTR 未能完成行程（{code ?? error?.GetType().Name ?? "无可用路线"}），未重复发起传送。";
+            return TravelState.Blocked;
+        }
+        Scan(now);
+        if (issuedBy != mtr || !mineChannel.Matches(issuedBy) || !mine.InvokeFunc())
+            return local.IsCompletedSuccessfully ? TravelState.Arrived : TravelState.Blocked;
+        if (navex.Read(nx).Yield || vnav.Read(vnm).Yield)
+        {
+            reason = "检测到其他导航服务已占用移动，停止本次路线。";
+            return TravelState.Blocked;
+        }
+        return TravelState.Moving;
+    }
+}

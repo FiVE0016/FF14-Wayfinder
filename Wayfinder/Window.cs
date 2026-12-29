@@ -1,0 +1,383 @@
+using System.Numerics;
+using Dalamud.Bindings.ImGui;
+using Lumina.Excel.Sheets;
+
+namespace Wayfinder;
+
+public sealed partial class Plugin
+{
+    private static readonly Vector4 Gold = new(.92f, .88f, .99f, 1);
+    private static readonly Vector4 Teal = new(.54f, .84f, .89f, 1);
+    private static readonly Vector4 Violet = new(.78f, .69f, 1f, 1);
+    private static readonly Vector4 Quiet = new(.71f, .70f, .79f, 1);
+    private static readonly Vector4 Warning = new(1, .68f, .51f, 1);
+    private static string ModeName(RouteMode m) => m switch
+    { RouteMode.Continuous => "连续执行", RouteMode.OneStep => "单步执行", _ => "仅带路" };
+    private static string Kind(GoalKind k) => k switch
+    {
+        GoalKind.Talk => "对话", GoalKind.Interact => "调查", GoalKind.TurnIn => "交付",
+        GoalKind.Fight => "战斗", GoalKind.Visit => "到达", GoalKind.Special => "特殊", _ => "待确认",
+    };
+    private static string Stage(Journey j) => j switch
+    {
+        Journey.Travelling => "寻路中", Journey.Verifying => "核对进度", Journey.Planning => "规划中",
+        Journey.Complete => "已完成", Journey.Paused => "已暂停", _ => "仅分析",
+    };
+
+    private string Region(ushort id)
+    {
+        if (id == 0) return "未知区域";
+        if (places.TryGetValue(id, out var region)) return region;
+        var text = data.GetExcelSheet<TerritoryType>().GetRowOrDefault(id)?.PlaceName.ValueNullable?.Name.ToString();
+        return places[id] = string.IsNullOrWhiteSpace(text) ? $"区域 {id}" : text;
+    }
+
+    private static void Help(string text)
+    {
+        ImGui.SameLine();
+        ImGui.TextColored(Violet, "(?)");
+        if (!ImGui.IsItemHovered()) return;
+        ImGui.BeginTooltip();
+        ImGui.PushTextWrapPos(20 * ImGui.GetFontSize());
+        try { ImGui.TextUnformatted(text); }
+        finally { ImGui.PopTextWrapPos(); ImGui.EndTooltip(); }
+    }
+
+    private bool captured;
+    private long hintUntil;
+    private string hint = "";
+
+    private void Draw()
+    {
+        if (!open || disposed) return;
+        var em = ImGui.GetFontSize();
+        ImGui.SetNextWindowSize(new Vector2(49 * em, 34 * em), ImGuiCond.FirstUseEver);
+        ImGui.SetNextWindowSizeConstraints(new Vector2(24 * em, 24 * em), new Vector2(10000));
+        foreach (var (slot, color) in Palette) ImGui.PushStyleColor(slot, color);
+        ImGui.PushStyleVar(ImGuiStyleVar.ChildRounding, em * .22f);
+        ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(.52f * em, .41f * em));
+        ImGui.PushStyleVar(ImGuiStyleVar.FrameRounding, em * .17f);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(.76f * em, .66f * em));
+        try
+        {
+            var visible = ImGui.Begin("WAYFINDER  /  寻迹者###Wayfinder.Main", ref open, ImGuiWindowFlags.NoCollapse);
+            try
+            {
+                if (visible) Contents(em);
+            }
+            finally
+            {
+                try
+                {
+                    if (WindowCapture.Finish() && !captured)
+                    {
+                        captured = true;
+                        if (options.Diagnostics) log.Information("[寻迹者] 已首次接管窗口鼠标，阻止本帧点击传到游戏界面。");
+                    }
+                }
+                finally { ImGui.End(); }
+            }
+        }
+        catch (Exception error)
+        {
+            open = false;
+            Stop("设置界面异常，已停止。");
+            log.Warning("[寻迹者] 窗口已关闭。{Type}", error.GetType().Name);
+        }
+        finally { ImGui.PopStyleVar(4); ImGui.PopStyleColor(Palette.Length); }
+        if (!open && run.Active) Stop("已关闭窗口，本次操作停止。");
+    }
+
+    private void Contents(float em)
+    {
+        var wide = ImGui.GetContentRegionAvail().X > 36 * em;
+        Masthead(em);
+        var reserve = run.Active ? 2.75f * em : page == View.Quests ? 4.35f * em : 0;
+        var h = Math.Max(em * 6, ImGui.GetContentRegionAvail().Y - reserve);
+        if (page != View.Quests)
+        {
+            ImGui.BeginChild(page == View.Settings ? "##settings" : "##records", new Vector2(0,h), true);
+            try
+            {
+                if (page == View.Settings) SettingsPage(em);
+                else Records();
+            }
+            finally { ImGui.EndChild(); }
+            if (run.Active) StopButton(em);
+            return;
+        }
+        if (wide)
+        {
+            ImGui.BeginChild("##journey", new Vector2(15 * em, h), true);
+            try { Journal(); } finally { ImGui.EndChild(); }
+            ImGui.SameLine();
+        }
+        ImGui.BeginChild("##details", new Vector2(0,h), true);
+        try
+        {
+            if (!wide)
+            {
+                ImGui.SetNextItemWidth(-1);
+                if (ImGui.BeginCombo("##quest", selected?.Name ?? "选择已接任务"))
+                {
+                    try { Journal(); } finally { ImGui.EndCombo(); }
+                }
+            }
+            Details();
+        }
+        finally { ImGui.EndChild(); }
+        if (run.Active) StopButton(em);
+        else
+        {
+            var reason = Footer(wide);
+            var max = ImGui.GetContentRegionAvail().X;
+            var label = reason;
+            if (ImGui.CalcTextSize(label).X > max)
+            {
+                var len = Math.Clamp((int)(max / em) - 1, 1, label.Length);
+                label = label[..len] + "…";
+            }
+            ImGui.TextColored(selected == null || context != "" ? Gold : Quiet, label);
+            if (ImGui.IsItemHovered()) ImGui.SetTooltip(reason);
+
+            var width = (max - 2 * ImGui.GetStyle().ItemSpacing.X) / 3;
+            RunButton(RouteMode.Lead, width, em);
+            ImGui.SameLine();
+            RunButton(RouteMode.OneStep, width, em);
+            ImGui.SameLine();
+            ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(.32f,.21f,.54f,1));
+            try { RunButton(RouteMode.Continuous, -1, em); }
+            finally { ImGui.PopStyleColor(); }
+
+            ImGui.SetNextWindowSizeConstraints(new Vector2(15 * em, 5 * em), new Vector2(23 * em, 17 * em));
+            if (ImGui.BeginPopup("##pickQuest"))
+            {
+                try
+                {
+                    ImGui.TextColored(Teal, "选好任务后，再点执行");
+                    Journal();
+                }
+                finally { ImGui.EndPopup(); }
+            }
+        }
+    }
+
+    private string Footer(bool wide)
+    {
+        if (hintUntil > Environment.TickCount64) return hint;
+        if (selected == null)
+        {
+            if (journal.Length == 0) return context != "" ? context : "暂无可选的已接任务。";
+            return wide ? "先在左侧选择任务，或点击下方按钮选任务。" : "点击下方按钮选择任务。";
+        }
+        if (context.Length != 0) return context;
+        if (run.Preview(goals, zone, position) == null)
+            return run.Reason(RouteMode.Continuous, goals, zone, position);
+        return $"已选 · {selected.Name}    {run.Status}";
+    }
+
+    private void RunButton(RouteMode mode, float width, float em)
+    {
+        if (ImGui.Button(ModeName(mode), new Vector2(width, 2.1f * em)))
+        {
+            if (selected == null || chosen == 0 || !Matches(selected))
+            {
+                ImGui.OpenPopup("##pickQuest");
+                Note("请先选择任务，选择后需再次点击执行。");
+                return;
+            }
+            hintUntil = 0;
+            Start(mode);
+            if (!run.Active)
+            {
+                hint = run.Status;
+                hintUntil = Environment.TickCount64 + 5000;
+            }
+        }
+        if (!ImGui.IsItemHovered()) return;
+        var message = selected == null ? "打开任务选择。选择本身不会启动行程。" :
+            context != "" ? context :
+            run.ForMode(mode, goals, zone, position) == null ? run.Reason(mode, goals, zone, position) :
+            mode switch
+            {
+                RouteMode.Lead => "只到达目标附近，不点击对象。进入触发区可能推进任务。",
+                RouteMode.OneStep => "确认一次任务进度变化后停止。",
+                _ => "在所选任务内逐步执行。遇到未知条件时停止。",
+            };
+        ImGui.SetTooltip(message);
+    }
+
+    private void Journal()
+    {
+        ImGui.TextColored(Violet, "已接任务");
+        Help("只读取当前角色已接取的普通任务。选择任务只更新预览，不会启动角色。执行期间先停止再切换。");
+        ImGui.SetNextItemWidth(-1);
+        var count = 0;
+        ImGui.BeginDisabled(run.Active);
+        try
+        {
+            var term = filter;
+            if (ImGui.InputTextWithHint("##filter", "任务名或编号", ref term, 96)) Filter(term);
+            foreach (var q in journal)
+            {
+                if (!Matches(q)) continue;
+                count++;
+                ImGui.PushID((int)q.Id);
+                try
+                {
+                    if (ImGui.Selectable(q.Name, chosen == q.Id, ImGuiSelectableFlags.None, new Vector2(0, ImGui.GetFontSize() * 1.37f))) Select(q.Id);
+                    if (chosen == q.Id)
+                    {
+                        var min = ImGui.GetItemRectMin();
+                        var max = ImGui.GetItemRectMax();
+                        ImGui.GetWindowDrawList().AddLine(min, new(min.X, max.Y), 0xFFFEB3C3, 3);
+                    }
+                    if (ImGui.IsItemHovered()) ImGui.SetTooltip($"{q.Name}  ·  {q.Id}");
+                }
+                finally { ImGui.PopID(); }
+            }
+        }
+        finally { ImGui.EndDisabled(); }
+        if (count == 0) ImGui.TextWrapped(journal.Length == 0 ? "暂无可读取的普通任务。" : "没有匹配的任务。");
+    }
+
+    private void Details()
+    {
+        if (context != "") ImGui.TextColored(Warning, context);
+        if (selected is { } quest)
+        {
+            ImGui.TextColored(Gold, quest.Name);
+            ImGui.TextColored(Quiet, $"#{quest.Id}     阶段 {quest.Sequence}     已确认变化 {run.Steps} 次");
+        }
+        ImGui.TextWrapped(run.Status);
+        if (run.State == Journey.Idle && context == "" && selected != null && navigationHint != null)
+        {
+            ImGui.PushStyleColor(ImGuiCol.Text, Warning);
+            try { ImGui.TextWrapped(navigationHint); }
+            finally { ImGui.PopStyleColor(); }
+        }
+        if (run.Active && lastEvent.Length > 0 && lastEvent != run.Status) ImGui.TextWrapped(lastEvent);
+        Section("下一步");
+        Help("仅带路到目标附近。单步执行到首次确认进度变化。连续执行只处理所选任务。传送和换区不消耗单步次数。按移动键、取消或关窗可停止后续操作，已被游戏接受的传送可能仍会完成。");
+        var standard = run.Preview(goals, zone, position);
+        var best = run.Locked ?? standard ?? run.ForMode(RouteMode.Lead, goals, zone, position);
+        if (!run.Active && standard == null && best != null)
+            ImGui.TextColored(Gold, "仅可带路 · 到达后手动处理");
+        if (selected != null && goals.Length == 0) ImGui.TextWrapped("未找到本阶段的可靠地点，请对照游戏任务说明。");
+        if (best == null && goals.Length > 0) ImGui.TextWrapped("目前仅提示。请核对自动换区开关、多个候选地点或特殊任务条件。");
+        if (best != null && best.Territory != zone)
+        {
+            ImGui.TextColored(Gold, $"{Region(zone)} → {Region(best.Territory)}");
+            ImGui.TextWrapped(!options.Teleport ? "只用免费换区通道，不发起大水晶传送。" :
+                options.Strategy == FareMode.FreeOnly ? "仅允许零金币路线，找不到时暂停。" :
+                $"{FareName(options.Strategy)} · 启动后可能自动消耗金币。");
+        }
+        foreach (var g in goals)
+        {
+            var pick = best != null && Expedition.Same(best, g);
+            var distance = g.Territory == zone ? $"  ·  {Vector3.Distance(position,g.Position):F0} 米" : "";
+            ImGui.TextColored(pick ? Teal : Quiet, $"{(pick ? "◆" : "◇")} {Kind(g.Kind)}  ·  {g.Name}");
+            ImGui.TextWrapped($"{Region(g.Territory)}{distance}  ·  {g.Evidence}");
+        }
+        Section("当前行程");
+        ImGui.TextColored(Quiet, !options.CrossZones ? "仅本区" : !options.Teleport ?
+            "免费通道" : FareName(options.Strategy));
+        ImGui.SameLine();
+        ImGui.TextColored(Violet, options.Mount ? MountLabel() : "步行");
+        ImGui.TextWrapped(options.SkipDialogue ? "快速跳过对白" :
+            options.Advance ? "自动进行对话" : "手动翻页");
+        if (ImGui.Button("调整设置", new Vector2(7 * ImGui.GetFontSize(),0))) page = View.Settings;
+    }
+
+    private void StopButton(float em)
+    {
+        ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(.45f,.16f,.24f,1));
+        try { if (ImGui.Button("停止执行     /wayfinder stop", new Vector2(-1, 2.1f * em))) Stop("手动停止。"); }
+        finally { ImGui.PopStyleColor(); }
+    }
+
+    private void Records()
+    {
+        Section("执行记录");
+        if (history.Count == 0) ImGui.TextDisabled("尚未开始。");
+        foreach (var item in history.Reverse()) ImGui.TextWrapped(item);
+        Section("使用说明");
+        ImGui.TextWrapped("选择一项已接任务，查看地点和判断依据。「仅带路」到达后停止，「单步执行」推进一次任务进度，「连续执行」仅继续已选任务。");
+        ImGui.TextWrapped("查看任务或在目标旁交互无需寻路插件。自动带路请在卫月插件安装器搜索 MappingTheRealm（MTR）或 vnavmesh。尚未安装时任选一个下载安装，已安装时检查启用和加载状态。");
+        ImGui.TextWrapped("飞行、水域、骑着坐骑出发和完整跨区需要 MTR。仅用 vnavmesh 时可在地面步行或长途骑乘，跨区需有符合费用策略的直达水晶。");
+        ImGui.TextWrapped("进度以游戏任务日志为准。战斗、任务道具、奖励或不能确认的分支需要手动处理。按移动键、取消或关闭窗口可停止，已提交的操作仍可能完成。");
+        ImGui.TextWrapped(alias ? "/wf 打开任务，/wf settings 打开设置，/wf stop 停止。" : "请使用 /wayfinder、/wayfinder settings 或 /wayfinder stop。");
+    }
+
+    private void TravelSettings()
+    {
+        Section("传送与换区");
+        var prefs = options.Copy();
+        var zones = prefs.CrossZones;
+        if (ImGui.Checkbox("自动换区并续接", ref zones)) { prefs.CrossZones = zones; Save(prefs); }
+        Help("仅在目标可靠且需要换区时启用。优先本区，远处有多个不明确的候选时不出发。抵达后复核角色、任务和目标，单步模式仍只推进一步。");
+        ImGui.BeginDisabled(!zones);
+        try
+        {
+            var tp = prefs.Teleport;
+            if (ImGui.Checkbox("允许传送和付费交通", ref tp)) { prefs.Teleport = tp; Save(prefs); }
+            Help("大水晶、渡船或陆行鸟驿站仍受下方费用策略限制。关闭后仅允许步行、骑乘飞行、地图出入口及免费城内水晶。");
+            ImGui.BeginDisabled(!tp);
+            try
+            {
+                var fare = prefs.AutoPayFares;
+                if (ImGui.Checkbox("自动支付船费与驿站费", ref fare)) { prefs.AutoPayFares = fare; Save(prefs); }
+                Help("默认开启。只用于当前任务路线的渡船、NPC 交通和陆行鸟驿站，仍遵守费用策略和金币保留额度。关闭时不规划这类交通，仍可使用大水晶。不会代点其他付款窗口。");
+                ImGui.BeginDisabled(!fare || prefs.Strategy == FareMode.FreeOnly);
+                try
+                {
+                    var ferryEnabled = prefs.FerryFallback;
+                    if (ImGui.Checkbox("渡船异常自动接续", ref ferryEnabled)) { prefs.FerryFallback = ferryEnabled; Save(prefs); }
+                    Help("仅限允许付费的本次跨区行程。MTR 未认出船票时，接续本次新弹出的原票。登船超时或停滞时，等导航释放后再联系船员。核对航线、船员、目的地、票价和余额，每张票最多确认一次。旧窗口、手动操作或报价变化时不付款。");
+                }
+                finally { ImGui.EndDisabled(); }
+                ImGui.SetNextItemWidth(ImGui.GetFontSize() * 8);
+                if (ImGui.BeginCombo("费用策略", FareName(prefs.Strategy)))
+                {
+                    try
+                    {
+                        foreach (var mode in Enum.GetValues<FareMode>())
+                            if (ImGui.Selectable(FareName(mode), prefs.Strategy == mode))
+                            { prefs.Fare = (int)mode; Save(prefs); }
+                    }
+                    finally { ImGui.EndCombo(); }
+                }
+                Help("最短耗时按 MTR 的时间估算选路。最低费用优先免费，可支付时再比较费用。禁止付费只用零金币直达水晶或免费通道，禁用付费驿站和渡船。前两项可能直接扣费。");
+            }
+            finally { ImGui.EndDisabled(); }
+        }
+        finally { ImGui.EndDisabled(); }
+        Section("坐骑与飞行");
+        var mount = prefs.Mount;
+        if (ImGui.Checkbox("长途自动骑乘", ref mount)) { prefs.Mount = mount; Save(prefs); }
+        Help("同图至少 50 米或跨区时允许自动上马。可以骑着自己的坐骑启动，允许飞行时也可以在空中启动。MTR 会沿用当前坐骑，抵达时负责降落，下次召唤才按下方设置选择。");
+        ImGui.BeginDisabled(!mount);
+        try
+        {
+            MountPicker();
+            var flight = prefs.Flight;
+            if (ImGui.Checkbox("允许飞行", ref flight)) { prefs.Flight = flight; Save(prefs); }
+            Help("自动飞行需要 MappingTheRealm（MTR）和当前区域的飞行权限。可在卫月插件安装器搜索插件名，检查安装和启用状态。仅用 vnavmesh 时仍走地面。手动停止后不会在空中强制下马。");
+        }
+        finally { ImGui.EndDisabled(); }
+    }
+
+    private void Save(Settings updated)
+    {
+        if (run.Active) return;
+        updated.Upgrade();
+        try
+        {
+            pi.SavePluginConfig(updated);
+            options = updated;
+            run.CrossZones = options.CrossZones;
+            saveIssue = "";
+        }
+        catch (Exception) { saveIssue = "保存失败，已保留原设置。"; }
+    }
+}

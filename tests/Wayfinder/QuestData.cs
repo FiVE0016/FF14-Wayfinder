@@ -1,0 +1,170 @@
+using Lumina;
+using Lumina.Excel;
+using Lumina.Excel.Sheets;
+
+namespace Wayfinder.OfflineTests;
+
+internal static partial class Program
+{
+    private static void CheckSheets(string path)
+    {
+        using var game = new GameData(path, new LuminaOptions
+        {
+            DefaultExcelLanguage = Lumina.Data.Language.ChineseSimplified,
+        });
+        var levels = game.Excel.GetSheet<Level>();
+        var quests = game.Excel.GetSheet<Quest>();
+        Examples(quests, levels);
+        DialogueSheets(game, quests);
+        StoryScenes(game, quests);
+        CheckHints(QuestReader.Resolve(quests.GetRow(65542), 1, levels).Single());
+
+        var total = 0;
+        var stages = 0;
+        var located = 0;
+        var trusted = 0;
+        var hasTrustedStage = 0;
+        var visits = 0;
+        var byKind = new Dictionary<GoalKind, int>();
+        var empty = new QuestReader.Hints();
+        foreach (var quest in quests)
+        {
+            if (quest.Name.IsEmpty || quest.RowId < 65536) continue;
+            ++total;
+            var sequences = new HashSet<byte>();
+            foreach (var todo in quest.TodoParams)
+                if (todo.ToDoCompleteSeq != 0) sequences.Add(todo.ToDoCompleteSeq);
+
+            var before = trusted;
+            foreach (var sequence in sequences)
+            {
+                ++stages;
+                var context = $"任务 {quest.RowId} 阶段 {sequence}";
+                var sites = QuestReader.Resolve(quest, sequence, levels);
+                var selected = QuestReader.Select(sites, empty);
+                if (selected.Length > 0) ++located;
+                Check(selected.Select(s => s.LevelId).Distinct().Count() == selected.Length, $"{context} 有重复地点");
+                foreach (var site in selected)
+                {
+                    Check(site.LevelId > 0 && site.Territory > 0 && QuestReader.Valid(site.Position), $"{context} 无效坐标");
+                    if (site.Kind == GoalKind.Visit)
+                    {
+                        ++visits;
+                        var live = new QuestReader.Hints();
+                        live.Map.Add(site.LevelId);
+                        var confirmed = QuestReader.Select(sites, live).Single();
+                        Check(site.Confidence < 80 && confirmed.LevelId == site.LevelId && confirmed.Confidence >= 80,
+                            $"{context} 到访必须依赖当前标记确认");
+                    }
+                    if (site.Confidence < 80) continue;
+                    Check(selected.Length == 1 && site.Kind is GoalKind.Talk or GoalKind.TurnIn or GoalKind.Interact,
+                        $"{context} 静态数据不足以独立确定交互");
+                    if (site.Kind == GoalKind.TurnIn)
+                        Check(sequence == byte.MaxValue && site.BaseId == quest.TargetEnd.RowId, $"{context} 错误交付对象");
+                    ++trusted;
+                    byKind[site.Kind] = byKind.GetValueOrDefault(site.Kind) + 1;
+                }
+            }
+            if (trusted > before) ++hasTrustedStage;
+        }
+        Check(visits > 0, "未检出任何有效到访区域");
+        Console.WriteLine($"国服 {total:N0} 个任务，{stages:N0} 个阶段，{located:N0} 个阶段含地点。");
+        Console.WriteLine($"{hasTrustedStage:N0} 个任务至少有一个阶段存在唯一可信静态目标，共 {trusted:N0} 个阶段。");
+        Console.WriteLine($"对话 {byKind[GoalKind.Talk]:N0}，调查 {byKind[GoalKind.Interact]:N0}，" +
+                          $"交付 {byKind[GoalKind.TurnIn]:N0}。另有 {visits} 个到访候选需要实时标记。");
+    }
+
+    private static void DialogueSheets(GameData game, ExcelSheet<Quest> quests)
+    {
+        QuestAnswers Load(uint id, params string[] required)
+        {
+            var quest = quests.GetRow(id);
+            var lines = game.Excel.GetSheet<RawRow>(null, $"quest/{(ushort)id / 100:000}/{quest.Id}");
+            var answers = new QuestAnswers();
+            var bodies = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var line in lines)
+            {
+                var text = QuestInteraction.Normalize(line.ReadStringColumn(1).ToString());
+                answers.Read(line.ReadStringColumn(0).ToString(), text);
+                bodies.Add(text);
+            }
+            Check(lines.Count is > 0 and <= 2000 && required.All(bodies.Contains), $"国服任务 {id} 的原始脚本和样例");
+            return answers;
+        }
+
+        const string prompt = "如何作答？";
+        var beasts = Load(68551, "要离开醴泉神社吗？", "要前往醴泉神社吗？");
+        string[] opening = ["真拿你们没办法", "愿意帮忙"];
+        Check(beasts.Match(opening, prompt, 1) == 1 && beasts.Match(opening, "", 2) == 0,
+            "四圣兽传说按完整答复文本识别普通和剧情菜单");
+        Check(beasts.Match(["别担心", "一定会成功镇魂的"], "要对白虎说什么？", 2) == 0,
+            "对白虎的第二个回答可映射到第一行");
+        Check(beasts.Match(["别担心", "一定会成功镇魂的"], "要对玄武说什么？", 1) == -1 &&
+            beasts.Match(["愿意帮忙", "别担心"], "", 1) == -1,
+            "不能交叉拼接不同人物或不同题目的答案");
+        Check(beasts.Match(["是", "否"], "要前往醴泉神社吗？", 1) == -1,
+            "区域传送问句没有对应剧情答复，禁止代选");
+        var tortoise = Load(68552, "和醴泉神社的玄武对话");
+        Check(tortoise.Match(opening, prompt, 1) == -1, "穿越时空的龟不复用前置任务的剧本");
+
+        var repeated = Load(68556, "要付多少金币？", "用900000金币买下", "还是算了");
+        string[] clues = ["……", "画像先扔一边，去收集情报吧", "我明白犯人的特征了，去收集情报吧"];
+        Check(repeated.Match(clues, prompt, 1) == 1 && repeated.Match(clues, prompt, 2) == 0,
+            "同一任务反复出现 Q1，仅识别紧随该题的三个答案");
+        Check(repeated.Match(["用900000金币买下", "还是算了"], "", 1) == -1,
+            "相同 Q1 后面的高额交易不得自动确认");
+        string[] travel = ["准备好了，向黎铎拉纳大灯塔出发！", "抱歉，还有点事。请稍等一会！"];
+        var lighthouse = Load(68627, travel);
+        Check(lighthouse.Match(travel, prompt, 1) == -1 && lighthouse.Match(travel, "", 2) == -1,
+            "即使标题是如何作答，也不得自动决定出发");
+        var departure = Load(68015, "要出发吗？", "拜托了", "稍等一下");
+        Check(departure.Match(["拜托了", "稍等一下"], "", 1) == -1,
+            "无标题且标签看似普通，也应排除脚本中的出发询问");
+    }
+
+    private static void Examples(ExcelSheet<Quest> quests, ExcelSheet<Level> levels)
+    {
+        // 固定示例只作回归对照。运行中的寻迹者不会加载此目录或根据任务编号决定路线。
+        void Expect(uint id, byte seq, GoalKind kind, uint target, bool trusted)
+        {
+            var site = QuestReader.Resolve(quests.GetRow(id), seq, levels).Single();
+            Check(site.Kind == kind && site.BaseId == target && (site.Confidence >= 80) == trusted,
+                $"任务 {id} 阶段 {seq} 应为 {kind}，目标 {target}，实际 {site}");
+        }
+
+        Check(QuestReader.Resolve(quests.GetRow(68309), 0, levels).Length == 0, "未接受任务没有目标");
+        Expect(68309, 1, GoalKind.Talk, 1022480, true);
+        Expect(68309, 2, GoalKind.Interact, 2008528, true);
+        Expect(68309, 3, GoalKind.Talk, 1022481, true);
+        Expect(68309, 4, GoalKind.Interact, 2008529, true);
+        Expect(68309, 5, GoalKind.Talk, 1022482, true);
+        Expect(68309, 6, GoalKind.Interact, 2008530, true);
+        Expect(68309, 255, GoalKind.TurnIn, 1022479, true);
+        Expect(65542, 1, GoalKind.Talk, 1000239, true);
+        Expect(65542, 2, GoalKind.Special, 1000239, false);
+        Expect(67398, 1, GoalKind.Fight, 0, false);
+        Expect(67398, 2, GoalKind.Unknown, 0, false);
+    }
+
+    private static void CheckHints(QuestReader.Site first)
+    {
+        var other = first with { LevelId = first.LevelId + 1 };
+        QuestReader.Site[] sites = [first, other];
+        var hints = new QuestReader.Hints();
+        Check(QuestReader.Select(sites, hints).All(s => s.Confidence < 80), "多个候选默认不执行");
+        hints.Active.Add(first.LevelId);
+        hints.Map.Add(other.LevelId);
+        Check(QuestReader.Select(sites, hints).All(s => s.Confidence < 80), "任务栏与地图冲突");
+        hints.Map.Clear();
+        hints.Map.Add(first.LevelId);
+        Check(QuestReader.Select(sites, hints).Single() == first, "任务栏与地图一致");
+        hints.Active.Clear();
+        hints.Map.Clear();
+        hints.Done.Add(first.LevelId);
+        Check(QuestReader.Select(sites, hints).Single() == other, "排除已完成目标");
+        hints.Done.Add(other.LevelId);
+        Check(QuestReader.Select(sites, hints).Length == 0, "本阶段无剩余目标");
+        Check(QuestReader.Progress(1, [1, 2]) != QuestReader.Progress(1, [1, 3]), "同一阶段的进度变量变化");
+        Check(QuestReader.Progress(1, [1, 2]) != QuestReader.Progress(2, [1, 2]), "不同阶段使用相同变量");
+    }
+}

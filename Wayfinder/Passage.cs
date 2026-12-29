@@ -1,0 +1,107 @@
+using System.Numerics;
+
+namespace Wayfinder;
+
+internal enum Transport { Realm, Direct, Ride }
+
+// A transfer is a lease on one quest step, never a general permission to change
+// maps. Loading screens can temporarily erase both the actor and the journal.
+internal sealed class Passage(Transport mode, ulong character, ushort origin, Objective destination, long now)
+{
+    private readonly ushort startArea = origin;
+    private readonly long started = now;
+    internal Transport Mode { get; } = mode;
+    internal Objective Target { get; } = destination;
+    internal ushort LastArea { get; private set; } = origin;
+    internal bool CrossZone => startArea != Target.Territory;
+    internal int Changes { get; private set; }
+    internal bool FerryUsed { get; set; }
+    internal bool FerryActive { get; set; }
+    internal bool FerryPolling { get; set; }
+    internal bool SeenMount { get; set; }
+    internal long FerrySince { get; set; }
+    internal long TicketShownAt { get; set; }
+    internal nint TicketWindow { get; set; }
+    internal bool TicketRetired { get; set; }
+    internal ushort TicketArea { get; set; }
+    internal bool Riding { get; set; }
+    internal bool Arrived { get; set; }
+    internal bool OwnRide => Mode == Transport.Ride && Riding;
+    internal long FinishedAt { get; set; }
+    internal long AuditAt { get; set; }
+    private long stableSince = now, lastChange = now, loadingSince;
+    private Vector3? lastPosition;
+    private bool leftOrigin;
+    private ulong changedStamp;
+    private long changedAt;
+
+    internal bool ProgressConfirmed(ulong stamp, long tick)
+    {
+        if (stamp == 0 || stamp != changedStamp)
+        {
+            changedStamp = stamp;
+            changedAt = tick;
+            return false;
+        }
+        return tick - changedAt >= 400;
+    }
+    internal string Detail { get; private set; } = "";
+
+    private TravelState Refuse(string reason)
+    {
+        Detail = reason;
+        return TravelState.Blocked;
+    }
+
+    internal TravelState Observe(ulong identity, ushort area, bool loading, Vector3 point, long tick)
+    {
+        if (tick - started > 600_000) return Refuse("单段行程超过 10 分钟，已停止。");
+        if (character == 0 || identity != 0 && character != identity) return Refuse("角色身份发生变化。");
+        if (loading || area == 0 || identity == 0 || !Expedition.Valid(point))
+        {
+            if (loadingSince == 0) loadingSince = tick;
+            if (tick - loadingSince > 90_000) return Refuse("等待换区数据超时，未重复传送。");
+            Detail = "正在换区，等待角色和任务日志恢复。";
+            stableSince = lastChange = tick;
+            changedStamp = 0;
+            return TravelState.Waiting;
+        }
+        if (loadingSince != 0)
+        {
+            stableSince = lastChange = tick;
+            loadingSince = 0;
+        }
+        if (area != LastArea)
+        {
+            if (!CrossZone || Mode != Transport.Realm && area != Target.Territory)
+                return Refuse("到达了行程之外的地图，未继续。");
+            if (LastArea == Target.Territory || leftOrigin && area == startArea || ++Changes > 10)
+                return Refuse("换区路线出现回绕或经过地图过多，已停止。");
+            leftOrigin = true;
+            LastArea = area;
+            changedStamp = 0;
+            stableSince = lastChange = tick;
+        }
+        if (lastPosition is not { } p || Vector3.DistanceSquared(p, point) >= 1)
+        {
+            lastPosition = point;
+            lastChange = tick;
+        }
+        if (tick - lastChange > 90_000) return Refuse("行程连续 90 秒没有进展，已停止。");
+        if (Mode == Transport.Direct && area != Target.Territory && tick - started > 30_000)
+            return Refuse("未确认传送成功，保留手动处理，不重复扣费。");
+        if (tick - stableSince < 1100)
+        {
+            Detail = "等待区域状态稳定。";
+            return TravelState.Waiting;
+        }
+        return TravelState.Moving;
+    }
+
+    internal bool MayFinishLanding(ushort area, Vector3 player) =>
+        (Mode == Transport.Realm || OwnRide) && CanResume(area, player);
+
+    internal bool CanResume(ushort area, Vector3 player) =>
+        area == Target.Territory && LastArea == area && Expedition.Valid(player) &&
+        (Mode == Transport.Direct || Vector3.Distance(player, Target.Position) <= Expedition.Tolerance(Target) + 1f);
+}

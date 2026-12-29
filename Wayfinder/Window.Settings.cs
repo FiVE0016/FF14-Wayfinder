@@ -1,0 +1,156 @@
+using System.Numerics;
+using Dalamud.Bindings.ImGui;
+using MountRow = Lumina.Excel.Sheets.Mount;
+
+namespace Wayfinder;
+
+public sealed partial class Plugin
+{
+    private (uint Id, string Name)[] mounts = [];
+    private uint mountOwner;
+    private long refreshMounts;
+    private string mountFilter = "";
+
+    private void SettingsPage(float em)
+    {
+        if (run.Active) ImGui.TextColored(Warning, "任务执行中，停止后可调整设置。");
+        if (saveIssue.Length != 0) ImGui.TextColored(Warning, saveIssue);
+        ImGui.BeginDisabled(run.Active);
+        try
+        {
+            var columns = ImGui.GetContentRegionAvail().X >= 39 * em;
+            if (columns && ImGui.BeginTable("##preferences", 2, ImGuiTableFlags.SizingStretchSame |
+                ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.PadOuterX))
+            {
+                try
+                {
+                    ImGui.TableNextColumn();
+                    DialogueSettings(em);
+                    ImGui.TableNextColumn();
+                    TravelSettings();
+                }
+                finally { ImGui.EndTable(); }
+            }
+            else if (!columns)
+            {
+                DialogueSettings(em);
+                TravelSettings();
+            }
+        }
+        finally { ImGui.EndDisabled(); }
+    }
+
+    private static readonly string[] AnswerStyles = ["仅唯一选项", "优先剧本首项", "优先剧本末项"];
+
+    private void DialogueSettings(float em)
+    {
+        void Toggle(string name, bool value, Action<Settings, bool> apply, string help)
+        {
+            if (ImGui.Checkbox(name, ref value))
+            {
+                var fresh = options.Copy();
+                apply(fresh, value);
+                Save(fresh);
+            }
+            Help(help);
+        }
+        Section("对话与剧情");
+        Toggle("自动进行对话", options.Advance, static (s,v) => s.Advance = v,
+            "执行任务时，按正常节奏推进已核实的对白。关闭后仍会与目标互动。想自己翻页，请同时关闭快速跳过。");
+        Toggle("自动跳过所有对话", options.SkipDialogue, static (s,v) => s.SkipDialogue = v,
+            "快速翻过当前任务的所有可核实对白，包括过场中的文字。开启后优先于正常节奏，不代选选项、奖励或确认付款。");
+        Toggle("自动跳过所有动画 CG", options.SkipCutscenes, static (s,v) => s.SkipCutscenes = v,
+            "包含首次观看的剧情。只跳过当前任务中游戏允许跳过的片段，不可跳过时等待自然播放。不会处理已有的跳过窗口。");
+        Toggle("自动选择选项", options.SelectOptions, static (s,v) => s.SelectOptions = v,
+            "选择唯一同名任务，或依据下方偏好选择已核对的剧情回答。无法判断、付费、交通或奖励相关选项请手动操作。");
+        ImGui.BeginDisabled(!options.SelectOptions);
+        try
+        {
+            ImGui.SetNextItemWidth(em * 8.7f);
+            if (ImGui.BeginCombo("回复偏好", AnswerStyles[options.AnswerStyle]))
+            {
+                try
+                {
+                    for (var i = 0; i < AnswerStyles.Length; ++i)
+                    {
+                        if (!ImGui.Selectable(AnswerStyles[i], options.AnswerStyle == i)) continue;
+                        var fresh = options.Copy();
+                        fresh.AnswerStyle = i;
+                        Save(fresh);
+                    }
+                }
+                finally { ImGui.EndCombo(); }
+            }
+            Help("默认仅处理唯一选项。多项剧情回答可选择按国服任务文本中的顺序取第一项或最后一项。此偏好不判断谜题的正确答案。");
+        }
+        finally { ImGui.EndDisabled(); }
+
+        Section("交付与记录");
+        Toggle("交付无可选奖励的任务", options.HandIn, static (s,v) => s.HandIn = v,
+            "只在当前任务的交付界面尝试一次。需要选择奖励、提交物品或额外确认时暂停。");
+        Section("插件协作");
+        Toggle("自动适配 Daily Routines", options.CoordinateDaily, static (s,v) => s.CoordinateDaily = v,
+            "按运行中的模块分别处理交互、对话、过场、接交任务、物品、传送、船票和骑乘。先等待对方处理，超时再按本任务规则复核。不会开关 Daily 模块或替你确认其他消费。");
+        ImGui.TextWrapped(daily?.Status ?? "等待 Daily 状态。");
+        Toggle("记录步骤诊断", options.Diagnostics, static (s,v) => s.Diagnostics = v,
+            "记录任务编号、步骤、交互和等待原因。不写入角色名、完整对白和账号。");
+        ImGui.Spacing();
+        ImGui.PushStyleColor(ImGuiCol.Text, Quiet);
+        try { ImGui.TextWrapped("这些选项只用于当前任务。仅带路时不会自动对话、选项或跳过剧情。"); }
+        finally { ImGui.PopStyleColor(); }
+    }
+
+    private string MountLabel()
+    {
+        if (options.MountId == 0) return options.UseRoulette ? "随机坐骑" : "跟随导航设置";
+        return data.GetExcelSheet<MountRow>().GetRowOrDefault(options.MountId)?.Singular.ToString()
+            ?? $"坐骑 #{options.MountId}";
+    }
+
+    private void MountPicker()
+    {
+        ImGui.SetNextItemWidth(Math.Min(ImGui.GetFontSize() * 14, ImGui.GetContentRegionAvail().X - ImGui.GetFontSize() * 4.8f));
+        if (ImGui.BeginCombo("坐骑", MountLabel(), ImGuiComboFlags.HeightLarge))
+        {
+            try
+            {
+                var now = Environment.TickCount64;
+                if (owner != mountOwner || now >= refreshMounts)
+                {
+                    refreshMounts = now + 5000;
+                    mountOwner = owner;
+                    mounts = owner == 0 ? [] : data.GetExcelSheet<MountRow>()
+                        .Where(m => m.RowId > 0 && RideController.Unlocked(m.RowId))
+                        .Select(m => (Id: m.RowId, Name: m.Singular.ToString()))
+                        .Where(m => !string.IsNullOrWhiteSpace(m.Name))
+                        .OrderBy(m => m.Name, StringComparer.CurrentCulture).ThenBy(m => m.Id).ToArray();
+                }
+                ImGui.SetNextItemWidth(-1);
+                ImGui.InputTextWithHint("##mountFilter", "坐骑名称或编号", ref mountFilter, 80);
+                void Pick(string label, uint id, bool roulette)
+                {
+                    if (!ImGui.Selectable(label, options.MountId == id && options.UseRoulette == roulette)) return;
+                    var updated = options.Copy();
+                    updated.MountId = id;
+                    updated.UseRoulette = roulette;
+                    Save(updated);
+                    mountFilter = "";
+                }
+                Pick("跟随导航设置", 0, false);
+                Pick("随机坐骑", 0, true);
+                ImGui.Separator();
+                int matches = 0;
+                foreach (var (id, name) in mounts)
+                {
+                    if (!name.Contains(mountFilter, StringComparison.OrdinalIgnoreCase) &&
+                        !id.ToString().Contains(mountFilter)) continue;
+                    Pick($"{name}    #{id}", id, false);
+                    matches++;
+                }
+                if (matches == 0) ImGui.TextDisabled("没有匹配的已解锁坐骑。");
+            }
+            finally { ImGui.EndCombo(); }
+        }
+        Help("仅影响寻迹者发起的骑乘。可搜索当前角色已解锁坐骑。默认沿用 MTR 偏好，地面后备使用随机坐骑。换角后如未解锁指定坐骑，本次使用随机坐骑。");
+    }
+}

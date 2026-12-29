@@ -1,0 +1,731 @@
+using System.Numerics;
+using System.Text;
+using Dalamud.Game.ClientState.Conditions;
+using Dalamud.Game.ClientState.Objects.Enums;
+using Dalamud.Memory;
+using Lumina.Excel;
+using Lumina.Text.Expressions;
+using Lumina.Text.Payloads;
+using Lumina.Text.ReadOnly;
+using Dalamud.Plugin.Services;
+using FFXIVClientStructs.FFXIV.Client.Game;
+using FFXIVClientStructs.FFXIV.Client.Game.Control;
+using FFXIVClientStructs.FFXIV.Client.Game.Event;
+using FFXIVClientStructs.FFXIV.Client.UI;
+using FFXIVClientStructs.FFXIV.Client.System.Input;
+using FFXIVClientStructs.FFXIV.Component.GUI;
+using GameObject = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject;
+using QuestRow = Lumina.Excel.Sheets.Quest;
+
+namespace Wayfinder;
+
+// A short-lived lease on one interaction. All native objects and UI nodes are
+// resolved again on the game thread. No clicks on a pre-existing conversation.
+internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects, IPluginLog log)
+{
+    private static readonly string[] Protected =
+    [
+        "SelectYesno", "SelectOk", "SelectYesNo", "Request", "RequestItem", "InputString", "InputNumeric",
+        "JournalAccept", "Shop", "SelectString2", "SelectIconString2",
+        "ContentsFinderConfirm", "HousingSelectBlock", "RetainerList", "TripleTriad", "Trade",
+    ];
+
+    private QuestEntry? active;
+    private Objective? selected;
+    private long started, changed, submitted, closed;
+    private int pages;
+    private long unverified;
+    private Proof verified;
+    private HashSet<string>? script;
+    private bool seen, completeSent;
+    private readonly HashSet<int> menus = [];
+    private QuestAnswers? answers;
+    private QuestDialogue? dialogue;
+    private MovieLink? movie;
+    private bool resumed;
+    private readonly DailyDialogGate daily = new();
+    private (int Hash, string First, string Second)? observedTalk;
+    private long observedAt;
+    internal Func<string, bool>? DailyEnabled { get; set; }
+    private (string Name, int Hash)? candidate, last;
+    internal Func<bool>? Diagnostics { get; init; }
+    internal IDataManager? Data { get; init; }
+    internal ICondition? Conditions { get; init; }
+    internal long LastSubmit => submitted;
+    internal long LastProgress => Math.Max(submitted, observedAt);
+    internal string Status { get; private set; } = "等待任务交互。";
+
+    internal void Reset()
+    {
+        active = null;
+        selected = null;
+        started = changed = submitted = closed = 0;
+        candidate = last = null;
+        seen = completeSent = false;
+        menus.Clear();
+        answers = null;
+        dialogue = null;
+        movie = null;
+        resumed = false;
+        daily.Reset();
+        observedTalk = null;
+        observedAt = 0;
+        pages = 0;
+        verified = Proof.None;
+        unverified = 0;
+        script = null;
+        Status = "等待任务交互。";
+    }
+
+    private bool Refuse(string reason)
+    {
+        Reset();
+        Status = reason;
+        return false;
+    }
+
+    private DialogState End(string reason, bool blocked)
+    {
+        Refuse(reason);
+        return blocked ? DialogState.NeedsUser : DialogState.Finished;
+    }
+
+    internal static bool ManualInput()
+    {
+        var input = UIInputData.Instance();
+        if (input == null) return true;
+        const MouseButtonFlags mouse = MouseButtonFlags.LBUTTON | MouseButtonFlags.RBUTTON;
+        return (input->CursorInputs.MouseButtonHeldFlags & mouse) != 0 ||
+            input->IsInputIdDownIgnoreGamepadModifier(InputId.PAD_OK);
+    }
+
+    private bool UnsafeScene(bool cinematic = false) => !cinematic && gui.GameUiHidden || Conditions is { } c &&
+        (c[ConditionFlag.BetweenAreas] || c[ConditionFlag.BetweenAreas51] || c[ConditionFlag.LoggingOut] ||
+         !cinematic && (c[ConditionFlag.WatchingCutscene] || c[ConditionFlag.WatchingCutscene78] ||
+         c[ConditionFlag.OccupiedInCutSceneEvent]) || c[ConditionFlag.InCombat]);
+
+    private AtkUnitBase* Find(string name)
+    {
+        var ui = gui.GetAddonByName(name);
+        return ui.IsNull || !ui.IsVisible || ui.Name != name ? null : (AtkUnitBase*)ui.Address;
+    }
+
+    private string? Blocker()
+    {
+        foreach (var name in Protected)
+            if (Find(name) != null) return name;
+        return null;
+    }
+
+    private static bool Current(QuestEntry quest)
+    {
+        if (quest.Id is <= 0x10000 or > 0x1FFFF || quest.Sequence == 0) return false;
+        var journal = QuestManager.Instance();
+        if (journal == null) return false;
+        foreach (ref readonly var item in journal->NormalQuests)
+            if (item.QuestId == (ushort)quest.Id) return item.Sequence == quest.Sequence;
+        return false;
+    }
+
+    internal static bool Eligible(GoalKind kind, int confidence, ObjectKind type, float range) =>
+        confidence is >= 80 and <= 100 && range is >= 0 and <= 3.5f &&
+        ((kind is GoalKind.Talk or GoalKind.TurnIn && type == ObjectKind.EventNpc) ||
+         (kind == GoalKind.Interact && type == ObjectKind.EventObj));
+
+    internal bool Begin(QuestEntry quest, Objective goal, long now)
+    {
+        if (active != null) return false;
+        if (ManualInput()) return Refuse("检测到手动确认或鼠标操作，未发起交互。");
+        if (UnsafeScene() || !Current(quest)) return Refuse("任务阶段或场景已变化，请重新核对。");
+        if (Blocker() != null || Find("CutSceneSelectString") != null || Find("Talk") != null || Find("JournalResult") != null ||
+            Find("SelectString") != null || Find("SelectIconString") != null)
+            return Refuse("已有对话或选择窗口，未接管。");
+        if (goal.Territory == 0 || goal.ObjectId is 0 or 0xE0000000 or ulong.MaxValue || goal.DataId == 0 ||
+            objects.LocalPlayer is not { } me || me.Address == 0 || me.IsDead || me.IsCasting ||
+            objects.SearchById(goal.ObjectId) is not { } obj || obj.Address == 0 ||
+            obj.GameObjectId != goal.ObjectId || obj.BaseId != goal.DataId || !obj.IsTargetable ||
+            !Eligible(goal.Kind, goal.Confidence, obj.ObjectKind, Vector3.Distance(me.Position, obj.Position)))
+            return Refuse("目标已变化、不可交互或不在 3.5 米内。");
+        var native = (GameObject*)obj.Address;
+        var target = TargetSystem.Instance();
+        if (target == null || TargetSystem.MemberFunctionPointers.InteractWithObject == null ||
+            native->GetGameObjectId().Id != goal.ObjectId || !native->GetIsTargetable())
+            return Refuse("原生交互入口或目标不可用。");
+
+        active = quest;
+        selected = goal with { Position = obj.Position };
+        movie = new(now, !InEvent);
+        started = changed = submitted = now;
+        Status = "已请求交互，等待游戏界面或任务进度变化。";
+        // The return value is not a quest acknowledgement.
+        target->InteractWithObject(native, false);
+        if (Diagnostics?.Invoke() != false) log.Information("[寻迹者] 交互请求 任务 {Quest} 阶段 {Seq} 目标表号 {Base}。", quest.Id, quest.Sequence, goal.DataId);
+        return true;
+    }
+
+    internal static bool OwnsScene(uint quest, ulong target, uint eventId, ulong owner, ulong scene) =>
+        quest != 0 && quest == eventId && target is not (0 or 0xE0000000 or ulong.MaxValue) &&
+        (owner == target || (owner is 0 or 0xE0000000 && scene == target));
+
+    internal enum Proof { None, Native, Handler, Menu, Script, Cinematic, Continuation }
+
+    internal static bool DifferentQuest(uint quest, uint id) =>
+        (id >> 16) == 1 && (id & 0xffff) != 0 && id != quest;
+
+    internal static Proof Verify(bool conflict, bool handler, bool menu,
+        bool target, bool talkOnly, bool close, bool occupied, bool speaker, bool exactText)
+    {
+        if (conflict) return Proof.None;
+        if (handler && close) return Proof.Handler;
+        if (menu && target && close) return Proof.Menu;
+        // Lack of event metadata can only be compensated for on Talk. Never
+        // select an option or submit a quest just because a sentence matches.
+        return talkOnly && !menu && close && occupied && exactText && (target || speaker)
+            ? Proof.Script : Proof.None;
+    }
+
+    internal static string Normalize(string value) => value.Replace("\n", "").Replace("\r", "").Trim();
+
+    // The CN quest sheet uses <string(gstr1)> for the current character.
+    // ToString() drops that token, although the name is present in Talk.
+    // Substitute only the actual local name, never a wildcard.
+    internal static string ScriptBody(ReadOnlySeStringSpan text, string player)
+    {
+        StringBuilder? expanded = null;
+        var offset = 0;
+        var start = 0;
+        foreach (var token in text)
+        {
+            if (token.MacroCode == MacroCode.String)
+            {
+                if (player.Length == 0 || token.ExpressionCount != 1 || !token.TryGetExpression(out var value) ||
+                    !value.TryGetParameterExpression(out var kind, out var slot) || kind != ExpressionType.GlobalString ||
+                    !slot.TryGetUInt(out var index) || index != 1) return "";
+                expanded ??= new();
+                expanded.Append(new ReadOnlySeStringSpan(text.Data[start..offset]).ToString()).Append(player);
+                start = offset + token.EnvelopeByteLength;
+            }
+            offset += token.EnvelopeByteLength;
+        }
+        return Normalize(expanded == null ? text.ToString() :
+            expanded.Append(new ReadOnlySeStringSpan(text.Data[start..]).ToString()).ToString());
+    }
+
+    internal static bool ScriptLine(string key, string text) =>
+        key.StartsWith("TEXT_", StringComparison.Ordinal) &&
+        !key.Contains("_SEQ_", StringComparison.Ordinal) && !key.Contains("_TODO_", StringComparison.Ordinal) &&
+        text.Length is >= 8 and <= 2048;
+
+    private bool MatchesText(QuestEntry quest, string text)
+    {
+        if (text.Length is < 8 or > 2048) return false;
+        LoadText(quest);
+        return script?.Contains(text) == true;
+    }
+
+    private void LoadText(QuestEntry quest)
+    {
+        if (Data == null) return;
+        if (script == null)
+        {
+            script = new(StringComparer.Ordinal);
+            answers = new();
+            dialogue = new();
+            try
+            {
+                if (Data.GetExcelSheet<QuestRow>().GetRowOrDefault(quest.Id) is not { } row) return;
+                var name = $"quest/{(ushort)quest.Id / 100:000}/{row.Id}";
+                var lines = Data.GetExcelSheet<RawRow>(null, name);
+                if (lines.Count > 2000) return;
+                var player = objects.LocalPlayer?.Name.TextValue ?? "";
+                foreach (var line in lines)
+                {
+                    var key = line.ReadStringColumn(0).ToString();
+                    var body = ScriptBody(line.ReadStringColumn(1).AsSpan(), player);
+                    answers.Read(key, body);
+                    dialogue.Read(key, body);
+                    if (ScriptLine(key, body)) script.Add(body);
+                }
+            }
+            catch (Exception e)
+            {
+                script.Clear();
+                answers = null;
+                dialogue = null;
+                if (Diagnostics?.Invoke() != false)
+                    log.Information("[寻迹者] 任务 {Quest} 文本不可用 {Type}，仅使用原生事件核验。", quest.Id, e.GetType().Name);
+            }
+        }
+    }
+
+    private static string NodeText(AtkTextNode* node)
+    {
+        if (node == null) return "";
+        var span = node->NodeText.AsSpan();
+        if (span.Length is < 1 or > 4096) return "";
+        return Normalize(new ReadOnlySeStringSpan(span).ToString());
+    }
+
+    private bool OtherActor(ulong id, ulong target)
+    {
+        if (id is 0 or 0xE0000000 or ulong.MaxValue || id == target) return false;
+        return objects.SearchById(id)?.ObjectKind is ObjectKind.EventNpc or ObjectKind.EventObj;
+    }
+
+    private bool InEvent => Conditions is { } c && (c[ConditionFlag.OccupiedInQuestEvent] ||
+        c[ConditionFlag.OccupiedInEvent] || c[ConditionFlag.Occupied] || c[ConditionFlag.WatchingCutscene] ||
+        c[ConditionFlag.WatchingCutscene78] || c[ConditionFlag.OccupiedInCutSceneEvent]);
+
+    // Created only after checking a live, nearby quest objective in Begin.
+    // Visiting a marker or finding a pre-existing cutscene cannot issue a link.
+    internal sealed class MovieLink(long start, bool idle)
+    {
+        private short? scene;
+        private bool revoked;
+        private long lastTalk;
+        internal void ObserveTalk(long now) => lastTalk = now;
+        internal void Exit() { scene = null; lastTalk = 0; idle = false; }
+        internal bool Bound(short id) => !revoked && scene == id;
+        internal bool Check(long now, short id, bool conflict, bool close, bool linked)
+        {
+            if (conflict || now - start is < 0 or > 180000) revoked = true;
+            if (revoked) return false;
+            if (Bound(id)) return true;
+            // The first cutscene flag can precede a usable native scene ID.
+            // Allow that initial transition, never a later unrelated scene.
+            var direct = now - start <= 1500 && (idle && scene == null || scene is <= 0 && id > 0);
+            var continuation = lastTalk != 0 && now - lastTalk is >= 0 and <= 1500;
+            scene = null;
+            if (!close || !(linked || direct || continuation)) return false;
+            scene = id;
+            idle = false;
+            lastTalk = 0;
+            return true;
+        }
+    }
+
+    private bool Nearby(Objective goal, bool hiddenAllowed, out nint address, out bool replaced)
+    {
+        address = 0;
+        replaced = false;
+        if (objects.LocalPlayer is not { IsDead: false } player) return false;
+        var actor = objects.SearchById(goal.ObjectId);
+        if (actor == null || actor.Address == 0)
+            return hiddenAllowed && Vector3.DistanceSquared(player.Position, goal.Position) <= 3.5f * 3.5f;
+        replaced = actor.GameObjectId != goal.ObjectId || actor.BaseId != goal.DataId;
+        if (replaced || !Eligible(goal.Kind, goal.Confidence, actor.ObjectKind, Vector3.Distance(player.Position, actor.Position)))
+            return false;
+        address = actor.Address;
+        return true;
+    }
+
+    private bool Handler(EventFramework* fw, uint quest, nint address, bool targetMatch)
+    {
+        if (address == 0 || EventFramework.MemberFunctionPointers.GetEventHandlerById == null) return false;
+        // Compare live pointers without dereferencing a stale event object.
+        var handler = fw->GetEventHandlerById(quest);
+        var live = (GameObject*)address;
+        return handler != null && handler->Info.EventId.Id == quest &&
+            (handler->SceneGameObject == live || handler->EventGameObject == live) &&
+            (targetMatch || fw->EventState1.EventId.Id == quest || fw->EventState2.EventId.Id == quest ||
+                InEvent && handler->SceneGameObject == live && handler->Scene == fw->Scene);
+    }
+
+    internal bool OwnsMovie(uint questId, long now)
+    {
+        if (movie == null || active is not { } quest || selected is not { } goal ||
+            quest.Id != questId || !Current(quest) || !InEvent) return false;
+        var fw = EventFramework.Instance();
+        if (fw == null) return false;
+        var a = fw->EventState1;
+        var b = fw->EventState2;
+        var target = goal.ObjectId;
+        var scene = fw->SceneGameObjectId.Id;
+        var close = Nearby(goal, true, out var address, out var replaced);
+        var conflict = replaced || DifferentQuest(quest.Id, a.EventId.Id) || DifferentQuest(quest.Id, b.EventId.Id) ||
+            OtherActor(scene, target) || OtherActor(a.ObjectId.Id, target) || OtherActor(b.ObjectId.Id, target);
+        var wasBound = movie.Bound(fw->Scene);
+        var targetMatch = a.ObjectId.Id == target || b.ObjectId.Id == target || scene == target;
+        var linked = targetMatch || !conflict && !wasBound && Handler(fw, questId, address, false);
+        var bound = movie.Check(now, fw->Scene, conflict, close, linked);
+        if (bound != wasBound && Diagnostics?.Invoke() != false)
+            log.Information("[寻迹者] 任务 {Quest} 阶段 {Seq} 交互过场关联 {Bound}，场景 {Scene}，距交互 {Age} 毫秒，目标关联 {Link}，现场对象 {Live}，冲突 {Conflict}。",
+                quest.Id, quest.Sequence, bound, fw->Scene, now - started, linked, address != 0, conflict);
+        return bound;
+    }
+
+    private Proof Scene(QuestEntry quest, Objective goal, bool menu, AddonTalk* box, out string evidence)
+    {
+        evidence = "原生事件未就绪";
+        var fw = EventFramework.Instance();
+        if (fw == null) return Proof.None;
+        var a = fw->EventState1;
+        var b = fw->EventState2;
+        var scene = fw->SceneGameObjectId.Id;
+        var target = goal.ObjectId;
+        if (DifferentQuest(quest.Id, a.EventId.Id) || DifferentQuest(quest.Id, b.EventId.Id))
+        {
+            evidence = $"其他任务事件 {a.EventId.Id}/{b.EventId.Id}";
+            return Proof.None;
+        }
+        if (OwnsScene(quest.Id, target, a.EventId.Id, a.ObjectId.Id, scene) ||
+            OwnsScene(quest.Id, target, b.EventId.Id, b.ObjectId.Id, scene)) return Proof.Native;
+
+        var conflict = OtherActor(scene, target) || a.EventId.Id == quest.Id && OtherActor(a.ObjectId.Id, target) ||
+            b.EventId.Id == quest.Id && OtherActor(b.ObjectId.Id, target);
+        var linkedMovie = box != null && movie?.Bound(fw->Scene) == true;
+        var close = Nearby(goal, linkedMovie, out var address, out _);
+        var targetMatch = a.ObjectId.Id == target || b.ObjectId.Id == target || scene == target;
+        var occupied = InEvent;
+        var bound = !conflict && close && Handler(fw, quest.Id, address, targetMatch);
+        var speaker = false;
+        var exact = false;
+        if (!conflict && !bound && box != null && occupied && close)
+        {
+            var first = NodeText(box->AtkTextNode220);
+            var second = NodeText(box->AtkTextNode228);
+            if (dialogue?.Follows(first, second, close, occupied, conflict) == true)
+                return Proof.Continuation;
+            var npc = goal.Name.Trim();
+            speaker = npc.Length > 0 && (first == npc || second == npc);
+            if (targetMatch || speaker)
+                exact = first != npc && MatchesText(quest, first) || second != npc && MatchesText(quest, second);
+        }
+        var proof = Verify(conflict, bound, menu, targetMatch, box != null, close, occupied, speaker, exact);
+        if (proof == Proof.None && Diagnostics?.Invoke() != false)
+            evidence = $"事件 {a.EventId.Id}/{b.EventId.Id}，冲突 {conflict}，对象 {targetMatch}，近距 {close}，事件占用 {occupied}，演员 {speaker}，正文 {exact}";
+        return proof;
+    }
+
+    internal bool Active => active != null;
+    // Used only for a quest-owned movie triggered by reaching its marked spot.
+    internal void BindMovie(QuestEntry quest, Objective visit, long now)
+    {
+        Reset();
+        active = quest;
+        selected = visit;
+        started = changed = submitted = now;
+    }
+    internal void ResumeAfterScene(long now)
+    {
+        if (!Active) return;
+        movie?.Exit();
+        resumed = true;
+        // The last movie line can remain visible as the cutscene flags drop.
+        // Preserve its fingerprint and the verified adjacent script line.
+        candidate = null;
+        if (last is not { Name: "Talk" }) dialogue?.Break();
+        daily.Reset();
+        observedTalk = null;
+        closed = unverified = 0;
+        changed = submitted = now;
+        seen = true;
+        Status = "过场已结束，等待对话或任务进度。";
+    }
+
+    internal static bool Enabled(bool talk, bool menu, bool skip, bool advance, bool choose, bool handIn) =>
+        menu ? choose : talk ? skip || advance : handIn;
+
+    internal static bool Stable(bool rapid, long stable, long cooldown) =>
+        rapid ? stable >= 110 && cooldown >= 180 : stable >= 850 && cooldown >= 1000;
+
+    internal DialogState Poll(long now, bool advance, bool handIn, bool skip, bool choose, int preference,
+        bool cinematic, bool trustedCinematic = false)
+    {
+        if (active is not { } quest || selected is not { } goal) return DialogState.Finished;
+        if (ManualInput()) return End("手动确认或鼠标操作优先，已交还对话。", true);
+        if (UnsafeScene(cinematic)) return End("进入剧情、转场或战斗，停止自动交互。", true);
+        var trusted = cinematic && trustedCinematic;
+        if (!trusted && !Current(quest)) return End("任务阶段已变化，重新核对任务日志。", cinematic);
+        if (Blocker() is { } name)
+        {
+            if (!daily.Wait(name, 0, now, DailyEnabled)) return End($"请手动处理当前窗口（{name}）。", true);
+            Status = $"等待 Daily Routines 处理 {name}，寻迹者不代点此窗口。";
+            return DialogState.Waiting;
+        }
+        var results = Find("JournalResult");
+        var sceneList = Find("CutSceneSelectString");
+        var icon = Find("SelectIconString");
+        var text = Find("SelectString");
+        var talk = Find("Talk");
+        if (results == null && icon == null && text == null && talk == null && sceneList == null)
+        {
+            candidate = null;
+            unverified = 0;
+            var afterTalk = resumed || (last is { Name: "Talk" } || observedTalk != null) && verified != Proof.None;
+            if (closed == 0)
+            {
+                closed = now;
+                if (afterTalk)
+                {
+                    Status = "对白暂时收起，等待动作结束和下一页，继续核对任务进度。";
+                    if (Diagnostics?.Invoke() != false)
+                        log.Information("[寻迹者] 任务 {Quest} 对白暂时收起，事件占用 {Occupied}，本轮已提交 {Count} 次。", quest.Id, InEvent, pages);
+                }
+            }
+            if (seen && !QuestDialogue.AwaitNext(afterTalk, InEvent, now - closed))
+                return End("交互窗口已关闭，等待核对任务进度。", false);
+            return !seen && now - started > 12000 ? End("未收到交互反馈，请确认目标或手动处理。", true) : DialogState.Waiting;
+        }
+
+        if (closed != 0 && (last is { Name: "Talk" } || observedTalk != null) && Diagnostics?.Invoke() != false)
+            log.Information("[寻迹者] 任务 {Quest} 经过 {Gap} 毫秒再次出现交互窗口，重新核验归属。", quest.Id, now - closed);
+        closed = 0;
+        resumed = false;
+        seen = true;
+        if (icon != null && text != null || sceneList != null && (icon != null || text != null) ||
+            results != null && (icon != null || text != null || sceneList != null || trusted))
+            return End("有多个任务窗口，暂停以避免误选。", true);
+        var menu = icon != null || text != null || sceneList != null;
+        if (cinematic && !trusted && menu) return End("未核实过场选项所属任务，请手动选择。", true);
+        var unit = results != null ? results : sceneList != null ? sceneList : icon != null ? icon : text != null ? text : talk;
+        if (!unit->IsReady || unit->RootNode == null || unit->UiFlagsHideCount != 0 || unit->Alpha == 0)
+            return DialogState.Waiting;
+        if (!Enabled(results == null, menu, skip, advance, choose, handIn))
+            return End(menu ? "自动选择选项已关闭，请手动选择。" :
+                results != null ? "请手动确认交付。" : "请手动进行对话。", true);
+        var changedExternally = false;
+        if (menu || results != null)
+        {
+            observedTalk = null;
+            dialogue?.Break();
+        }
+        else if (observedTalk is { } old && PageHash((AddonTalk*)talk) is not 0 and var currentHash &&
+            currentHash != old.Hash)
+        {
+            // The old page changed before our click. Do not attribute this to
+            // a particular plugin, and do not dispatch an event for the old page.
+            dialogue?.Observed(old.First, old.Second);
+            observedTalk = null;
+            changedExternally = true;
+        }
+        var evidence = "";
+        // A direct interaction may explain a cutscene flag, but only native
+        // quest evidence can authorize its choices. Verify Talk separately.
+        var proof = trusted ? Proof.Cinematic :
+            Scene(quest, goal, menu, !menu && results == null ? (AddonTalk*)talk : null, out evidence);
+        if (proof == Proof.None)
+        {
+            candidate = null;
+            if (unverified == 0) unverified = now;
+            if (now - unverified < 3500) return DialogState.Waiting;
+            if (Diagnostics?.Invoke() != false)
+                log.Information("[寻迹者] 任务 {Quest} 阶段 {Seq} 对话归属拒绝 {Window} · {Evidence}。",
+                    quest.Id, quest.Sequence, unit->NameString, evidence);
+            return End("无法确认当前对话属于本次任务和对象，已交还操作。", true);
+        }
+        unverified = 0;
+        if (verified != proof && Diagnostics?.Invoke() != false)
+            log.Information("[寻迹者] 任务 {Quest} 阶段 {Seq} 界面 {Window} 归属核验通过 {Proof}。",
+                quest.Id, quest.Sequence, unit->NameString, proof);
+        verified = proof;
+        if (pages >= 360 || now - started > 180000) return End("本次交互超过限制，请手动检查。", true);
+
+        int choice = -1;
+        var title = unit->NameString;
+        int fingerprint;
+        if (menu)
+        {
+            choice = FindChoice(quest, icon, text, sceneList, proof, preference, out fingerprint);
+            if (choice < 0)
+            {
+                if (choice == -2 && now - submitted <= 4000) return DialogState.Waiting;
+                return End("选项无法唯一核实、涉及费用或需要决定剧情，请手动选择。", true);
+            }
+        }
+        else if (results == null)
+        {
+            var box = (AddonTalk*)talk;
+            fingerprint = PageHash(box);
+            if (fingerprint == 0)
+                return now - submitted > 6500 ? End("未读取到有效对话文本，未尝试盲点。", true) : DialogState.Waiting;
+        }
+        else fingerprint = 1;
+
+        var current = (title, fingerprint);
+        var yielding = daily.Wait(title, fingerprint, now, DailyEnabled);
+        if (candidate != current)
+        {
+            candidate = current;
+            changed = now;
+            if (changedExternally)
+            {
+                observedAt = now;
+                movie?.ObserveTalk(now);
+                if (Diagnostics?.Invoke() != false)
+                    log.Information("[寻迹者] 任务 {Quest} 让行时对白已切换，新页已核实，未重复提交旧页。", quest.Id);
+            }
+            if (yielding && !menu && results == null)
+            {
+                LoadText(quest);
+                var box = (AddonTalk*)talk;
+                observedTalk = (fingerprint, NodeText(box->AtkTextNode220), NodeText(box->AtkTextNode228));
+            }
+            Status = yielding ? $"等待 Daily Routines 处理 {title}，若未推进将重新核验。" :
+                "等待当前界面稳定，优先让出其他插件和手动操作。";
+            return DialogState.Progress;
+        }
+        if (yielding || !Stable(skip && !menu && results == null, now - changed, now - submitted)) return DialogState.Waiting;
+        if (last == current || menu && menus.Contains(fingerprint) || results != null && completeSent)
+            return now - submitted > 4500 ? End("界面未变化，已停止重复点击。", true) : DialogState.Waiting;
+
+        last = current;
+        observedTalk = null;
+        submitted = now;
+        pages++;
+        if (menu)
+        {
+            menus.Add(fingerprint);
+            if (sceneList != null)
+            {
+                var list = ((AddonCutSceneSelectString*)sceneList)->OptionList;
+                if (list == null || choice >= list->GetItemCount() || list->GetItemDisabledState(choice))
+                    return End("剧情选项已变化，未提交。", true);
+                list->DispatchItemEvent(choice, AtkEventType.ListItemClick);
+            }
+            else
+            {
+                AtkValue value = new() { Type = AtkValueType.Int, Int = choice };
+                unit->FireCallback(1, &value, true);
+            }
+            Status = $"已提交核实过的第 {choice + 1} 项，等待游戏反馈。";
+        }
+        else if (results != null)
+        {
+            completeSent = true;
+            if (!Complete((AddonJournalResult*)results, quest, goal))
+                return End("可选奖励、交付对象或确认按钮需要手动核对。", true);
+            Status = "已请求提交任务，等待游戏确认。";
+        }
+        else
+        {
+            // ReceiveEvent can immediately retire the addon. Capture the two
+            // visible nodes now and mark this line only after dispatch succeeds.
+            var box = (AddonTalk*)talk;
+            var first = NodeText(box->AtkTextNode220);
+            var second = NodeText(box->AtkTextNode228);
+            if (!Advance(talk, fingerprint)) return End("对话变化或暂不可推进，已交还操作。", true);
+            LoadText(quest);
+            dialogue?.Observed(first, second);
+            movie?.ObserveTalk(now);
+            Status = skip ? "正在快速跳过当前任务对白。" : "已请求推进一页对话。";
+        }
+        if (Diagnostics?.Invoke() != false) log.Information("[寻迹者] 任务 {Quest} 界面 {Window} 第 {Page} 次提交，归属 {Proof}，等待反馈。", quest.Id, title, pages, proof);
+        return DialogState.Progress;
+    }
+
+    internal static int UniqueChoice(string title, string[] labels)
+    {
+        if (string.IsNullOrWhiteSpace(title)) return -1;
+        var match = -1;
+        for (var i = 0; i < labels.Length; ++i)
+        {
+            if (!string.Equals(labels[i].Trim(), title.Trim(), StringComparison.Ordinal)) continue;
+            if (match >= 0) return -1;
+            match = i;
+        }
+        return match;
+    }
+
+    internal static bool CanReply(bool disabled, Proof proof) =>
+        !disabled && proof is Proof.Native or Proof.Handler or Proof.Cinematic;
+
+    private int FindChoice(QuestEntry quest, AtkUnitBase* icon, AtkUnitBase* text, AtkUnitBase* scene,
+        Proof proof, int preference, out int fingerprint)
+    {
+        fingerprint = 0;
+        var popup = scene != null ? null : icon != null ? &((AddonSelectIconString*)icon)->PopupMenu.PopupMenu :
+            &((AddonSelectString*)text)->PopupMenu.PopupMenu;
+        var list = scene != null ? ((AddonCutSceneSelectString*)scene)->OptionList : popup->List;
+        if (list == null || popup != null && popup->EntryNames == null) return -2;
+        var count = list->GetItemCount();
+        if (count is < 1 or > 32 || popup != null && popup->EntryCount != count) return -2;
+        var question = "";
+        if (scene != null && ((AddonCutSceneSelectString*)scene)->TextLabel != null)
+            question = NodeText(((AddonCutSceneSelectString*)scene)->TextLabel->AtkTextNode);
+        var names = new string[count];
+        var hash = new HashCode();
+        hash.Add(question);
+        var disabled = false;
+        for (var i = 0; i < names.Length; ++i)
+        {
+            var value = popup != null ? popup->EntryNames[i] : list->GetItemLabel(i);
+            if (value.Value == null) return -2;
+            names[i] = Normalize(MemoryHelper.ReadSeStringNullTerminated((nint)value.Value).TextValue);
+            if (names[i].Length == 0) return -2;
+            hash.Add(names[i]);
+            disabled |= list->GetItemDisabledState(i);
+        }
+        fingerprint = hash.ToHashCode();
+        if (scene == null && UniqueChoice(quest.Name, names) is >= 0 and var title)
+            return list->GetItemDisabledState(title) ? -1 : title;
+        if (!CanReply(disabled, proof)) return -1;
+        LoadText(quest);
+        return answers?.Match(names, question, preference) ?? -1;
+    }
+
+    private static int PageHash(AddonTalk* talk)
+    {
+        var hash = new HashCode();
+        var length = 0;
+        if (talk->AtkTextNode220 != null)
+        {
+            var speaker = talk->AtkTextNode220->NodeText.AsSpan();
+            if (speaker.Length <= 4096) { hash.AddBytes(speaker); length += speaker.Length; }
+        }
+        if (talk->AtkTextNode228 != null)
+        {
+            var text = talk->AtkTextNode228->NodeText.AsSpan();
+            if (text.Length <= 4096) { hash.AddBytes(text); length += text.Length; }
+        }
+        return length > 0 ? hash.ToHashCode() : 0;
+    }
+
+    private bool SameTalk(AtkUnitBase* box, int expected) =>
+        Find("Talk") == box && box->IsReady && box->RootNode != null && box->UiFlagsHideCount == 0 &&
+        box->Alpha != 0 && PageHash((AddonTalk*)box) == expected;
+
+    private bool Advance(AtkUnitBase* box, int expected)
+    {
+        var stage = AtkStage.Instance();
+        if (stage == null || !SameTalk(box, expected)) return false;
+        AtkEvent click = new()
+        {
+            Listener = (AtkEventListener*)box, Target = &stage->AtkEventTarget,
+            // The host's Talk click sequence uses flags 0x84. Dispatch directly
+            // through ReceiveEvent only; this stack event must never be enqueued.
+            State = new AtkEventState { StateFlags = (AtkEventStateFlags)0x84 },
+        };
+        AtkEventData data = default;
+        box->ReceiveEvent(AtkEventType.MouseDown, 0, &click, &data);
+        // An addon can be reused for another page synchronously inside a
+        // callback. Never send the rest of the old click to the new page.
+        if (SameTalk(box, expected)) box->ReceiveEvent(AtkEventType.MouseClick, 0, &click, &data);
+        if (SameTalk(box, expected)) box->ReceiveEvent(AtkEventType.MouseUp, 0, &click, &data);
+        return true;
+    }
+
+    private bool Complete(AddonJournalResult* result, QuestEntry quest, Objective goal)
+    {
+        if (goal.Kind != GoalKind.TurnIn || quest.Sequence != byte.MaxValue || Data == null ||
+            Data.GetExcelSheet<QuestRow>().GetRowOrDefault(quest.Id) is not { } row ||
+            row.TargetEnd.RowId != goal.DataId || row.Name.ToString() != quest.Name ||
+            !Current(quest) || Scene(quest, goal, false, null, out _) == Proof.None) return false;
+        foreach (var optional in row.OptionalItemReward)
+            if (optional.RowId != 0) return false;
+        foreach (var quantity in row.OptionalItemCountReward)
+            if (quantity != 0) return false;
+        var button = result->CompleteButton;
+        if (button == null || !button->IsEnabled || button->OwnerNode == null ||
+            !button->OwnerNode->AtkResNode.IsVisible()) return false;
+        var ev = button->OwnerNode->AtkResNode.AtkEventManager.Event;
+        for (var i = 0; ev != null && i < 16; i++, ev = ev->NextEvent)
+        {
+            if (ev->Listener != (AtkEventListener*)result ||
+                ev->State.EventType is not (AtkEventType.ButtonClick or AtkEventType.MouseClick)) continue;
+            result->ReceiveEvent(ev->State.EventType, (int)ev->Param, ev, null);
+            return true;
+        }
+        return false;
+    }
+}

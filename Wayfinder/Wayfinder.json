@@ -1,0 +1,10 @@
+{
+  "Author": "FiVE0016",
+  "Name": "WAYFINDER",
+  "InternalName": "Wayfinder",
+  "AssemblyVersion": "1.0.0.12",
+  "Punchline": "寻迹者 · 从任务进度和现场目标规划下一步",
+  "Description": "输入 /wayfinder 或 /wf 打开寻迹者。选择已接任务，按游戏进度推导目标，自动传送、换区、骑乘飞行和续接。交通费用可选最快、最低费用或禁止付费。支持仅分析、单步及连续执行。/wf settings 设置任务对白、过场、剧情选项及坐骑偏好。未知分支、可选奖励和特殊机制交还手动操作。/wf stop 停止。本地解析，独立配置，启动时不自动执行。",
+  "ApplicableVersion": "any",
+  "DalamudApiLevel": 15
+}

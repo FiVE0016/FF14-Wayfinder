@@ -1,0 +1,267 @@
+using System.Numerics;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.Loader;
+using Dalamud.Bindings.ImGui;
+
+internal static unsafe class Program
+{
+    static void Main(string[] args)
+    {
+        var home = Environment.GetEnvironmentVariable("DALAMUD_HOME")!;
+        var loader = AssemblyLoadContext.Default;
+        loader.Resolving += (c, n) => File.Exists(Path.Combine(home, n.Name + ".dll"))
+            ? c.LoadFromAssemblyPath(Path.Combine(home, n.Name + ".dll")) : null;
+        var dal = loader.LoadFromAssemblyPath(Path.Combine(home, "Dalamud.dll"));
+        var assembly = loader.LoadFromAssemblyPath(Path.GetFullPath(args.Single()));
+        const BindingFlags all = BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static;
+        Type T(string name) => assembly.GetType("Wayfinder." + name, true)!;
+        var gate = dal.GetType("Dalamud.Interface.Windowing.WindowSystem", true)!.GetProperty("ShouldInhibitAtkCollisions", all)!;
+        var finish = T("WindowCapture").GetMethod("Finish", all)!.CreateDelegate<Func<bool>>();
+        var plugin = RuntimeHelpers.GetUninitializedObject(T("Plugin"));
+        void Set(string name, object obj) => T("Plugin").GetField(name, all)!.SetValue(plugin, obj);
+        var options = Activator.CreateInstance(T("Settings"))!;
+        T("Settings").GetProperty("Diagnostics", all)!.SetValue(options, false);
+        var expedition = Activator.CreateInstance(T("Expedition"))!;
+        Set("options", options); Set("run", expedition); Set("history", new Queue<string>());
+        Set("filter", ""); Set("journal", Array.CreateInstance(T("QuestEntry"), 0));
+        Set("goals", Array.CreateInstance(T("Objective"), 0)); Set("context", "");
+        var button = T("Plugin").GetMethod("RunButton", all)!;
+        var modes = Enum.GetValues(T("RouteMode"));
+        int checks = 0;
+        void Check(bool value, string message) { if (!value) throw new Exception(message); checks++; }
+        object Get(string name) => T("Plugin").GetField(name, all)!.GetValue(plugin)!;
+        object Read(object setting, string name) => T("Settings").GetProperty(name, all)!.GetValue(setting)!;
+        void Write(object setting, string name, object value) => T("Settings").GetProperty(name, all)!.SetValue(setting, value);
+        void Upgrade(object setting) => T("Settings").GetMethod("Upgrade", all)!.Invoke(setting, null);
+        object Copy(object setting) => T("Settings").GetMethod("Copy", all)!.Invoke(setting, null)!;
+        foreach (var advance in new[] { false, true })
+        {
+            var legacy = Activator.CreateInstance(T("Settings"))!;
+            Write(legacy, "Version", 2);
+            Write(legacy, "Advance", advance);
+            Write(legacy, "SelectOptions", !advance);
+            Write(legacy, "Fare", 1);
+            Write(legacy, "Flight", false);
+            Write(legacy, "Teleport", false);
+            Upgrade(legacy);
+            Check(Read(legacy, "Version") is int v && v >= 3 &&
+                Read(legacy, "Advance").Equals(advance) && Read(legacy, "SelectOptions").Equals(advance),
+                $"旧版自动选择继承原对话状态 {advance}");
+            Check(Read(legacy, "SkipDialogue") is false && Read(legacy, "SkipCutscenes") is false &&
+                Read(legacy, "Fare") is 1 && Read(legacy, "Teleport") is false && Read(legacy, "Flight") is false,
+                "旧版不自动开启跳过，原费用和飞行偏好不变");
+            Check(Read(legacy, "AutoPayFares") is true, "旧版保留自动付费默认，费用策略不变");
+            Write(legacy, "AutoPayFares", false);
+            Write(legacy, "SelectOptions", !advance);
+            Write(legacy, "SkipDialogue", !advance);
+            Write(legacy, "SkipCutscenes", advance);
+            Write(legacy, "AnswerStyle", 2);
+            Upgrade(legacy);
+            var updated = Copy(legacy);
+            Upgrade(updated);
+            Check(Read(updated, "SelectOptions").Equals(!advance) && Read(updated, "Advance").Equals(advance) &&
+                Read(updated, "SkipDialogue").Equals(!advance) && Read(updated, "SkipCutscenes").Equals(advance) &&
+                Read(updated, "AnswerStyle") is 2 && Read(updated, "AutoPayFares") is false, "新版各对话开关与偏好独立持久化");
+            Write(updated, "AnswerStyle", advance ? 3 : -1);
+            Upgrade(updated);
+            Check(Read(updated, "AnswerStyle") is 0 && Read(legacy, "AnswerStyle") is 2,
+                "回复偏好越界回退，不修改原对象");
+        }
+        Upgrade(options);
+        var mount = Copy(options);
+        Check(Read(mount, "MountId") is 0u && Read(mount, "UseRoulette") is false, "默认跟随导航坐骑");
+        Write(mount, "UseRoulette", true);
+        Upgrade(mount);
+        Check(Read(mount, "UseRoulette") is true && Read(mount, "MountId") is 0u, "随机坐骑独立保存");
+        Write(mount, "MountId", 236u);
+        Upgrade(mount);
+        Check(Read(mount, "MountId") is 236u && Read(mount, "UseRoulette") is false &&
+            Read(options, "MountId") is 0u, "指定坐骑优先于随机坐骑，独立于原配置");
+        var ctx = ImGui.CreateContext();
+        try
+        {
+            var io = ImGui.GetIO();
+            io.DisplaySize = new(3440, 1080);
+            io.DeltaTime = 1f/60;
+            io.IniFilename = null;
+            io.Fonts.AddFontDefault();
+            io.Fonts.Build();
+            var centers = new Vector2[3];
+            var popup = false;
+            var close = false;
+            bool Frame(bool another = false)
+            {
+                gate.SetValue(null, another);
+                ImGui.NewFrame();
+                ImGui.SetNextWindowPos(new(5, 5));
+                ImGui.SetNextWindowSize(new(3430, 520));
+                ImGui.Begin("Wayfinder Test");
+                try
+                {
+                    ImGui.BeginChild("journal", new(450, 300), true);
+                    ImGui.BeginChild("inner", new(300, 200));
+                    ImGui.Button("hold", new(220, 120));
+                    ImGui.EndChild();
+                    ImGui.EndChild();
+                    for (int i=0; i<3; i++)
+                    {
+                        if (i > 0) ImGui.SameLine();
+                        button.Invoke(plugin, [modes.GetValue(i), 1100f, ImGui.GetFontSize()]);
+                        centers[i] = (ImGui.GetItemRectMin() + ImGui.GetItemRectMax()) * .5f;
+                    }
+                    ImGui.SetNextWindowPos(new(40, 700), ImGuiCond.Always);
+                    popup = ImGui.BeginPopup("##pickQuest");
+                    if (popup)
+                    {
+                        ImGui.Dummy(new(180, 120));
+                        if (close) ImGui.CloseCurrentPopup();
+                        ImGui.EndPopup();
+                    }
+                    finish();
+                    return (bool)gate.GetValue(null)!;
+                }
+                finally { ImGui.End(); ImGui.EndFrame(); }
+            }
+            io.AddMousePosEvent(90,90);
+            Frame(); Frame();
+            Check(Frame() && io.WantCaptureMouse, "列表及嵌套控件");
+            io.AddMouseButtonEvent(0, true); Frame();
+            io.AddMousePosEvent(2050, 840); Frame();
+            Check(Frame(), "拖出窗口后的按住阶段");
+            io.AddMouseButtonEvent(0, false); Frame(); Frame();
+            Check(!Frame() && Frame(true), "窗口之外和其他插件");
+            io.AddMousePosEvent(2400, 470); Frame();
+            Check(Frame(), "空白区域");
+            foreach (int i in new[] { 0, 1, 2 })
+            {
+                io.AddMousePosEvent(centers[i].X, centers[i].Y); Frame(); Frame();
+                Check(Frame(), "按钮覆盖 "+i);
+                io.AddMouseButtonEvent(0,true); Frame();
+                io.AddMouseButtonEvent(0,false); Frame();
+                Check(popup, "未选任务时打开选择器 "+i);
+                io.AddMousePosEvent(120,760); Frame(); Frame();
+                Check(Frame() && popup, "面板外的下拉列表 "+i);
+                Check(T("Expedition").GetProperty("Active",all)!.GetValue(expedition) is false, "不可自动执行 "+i);
+                close = true; Frame(); close = false; Frame(); Frame();
+            }
+            // Exercise the complete window. Real clicks must change the
+            // visible page, rather than merely modifying a private enum.
+            Set("saveIssue", ""); Set("mountFilter", ""); Set("hint", ""); Set("lastEvent", "");
+            Set("places", new Dictionary<ushort,string>());
+            var draw = T("Plugin").GetMethod("Draw", all)!.CreateDelegate<Action>(plugin);
+            var command = T("Plugin").GetMethod("Command", all)!.CreateDelegate<Action<string,string>>(plugin);
+            var context = ImGui.GetCurrentContext();
+            const string title = "###Wayfinder.Main";
+            var contents = T("Plugin").GetMethod("Contents", all)!.CreateDelegate<Action<float>>(plugin);
+            string Labels(float width)
+            {
+                ImGui.NewFrame();
+                ImGui.SetNextWindowPos(new(1300,50));
+                ImGui.SetNextWindowSize(new(width,790));
+                ImGui.Begin("Offline page text");
+                try
+                {
+                    ImGuiP.LogToBuffer(0);
+                    try
+                    {
+                        contents(ImGui.GetFontSize());
+                        return System.Text.Encoding.UTF8.GetString(context.LogBuffer.Buf.AsSpan());
+                    }
+                    finally { ImGui.LogFinish(); }
+                }
+                finally { ImGui.End(); ImGui.EndFrame(); }
+            }
+            ImGuiWindowPtr Render(float width)
+            {
+                gate.SetValue(null, false);
+                ImGui.NewFrame();
+                try
+                {
+                    if (ImGuiP.FindWindowByName(title).Handle != null)
+                    {
+                        ImGui.SetWindowPos(title, new Vector2(15, 15), ImGuiCond.Always);
+                        ImGui.SetWindowSize(title, new Vector2(width, 790), ImGuiCond.Always);
+                    }
+                    var stacks = (context.StyleVarStack.Size, context.ColorStack.Size);
+                    draw();
+                    if (stacks != (context.StyleVarStack.Size, context.ColorStack.Size))
+                        throw new Exception("切换页面后样式栈泄漏");
+                    return ImGuiP.FindWindowByName(title);
+                }
+                finally { ImGui.EndFrame(); }
+            }
+
+            command("/wf", "");
+            io.AddMousePosEvent(-100,-100);
+            Render(840);
+            foreach (var width in new[] { 840f, 350f })
+            {
+                var wide = width > 600;
+                Render(width);
+                var root = Render(width);
+                Check(root.Handle != null && root.Active && !root.Hidden &&
+                    root.DC.ChildWindows.Size == (wide ? 2 : 1), "任务视图宽窄布局 " + width);
+                var em = ImGui.GetFontSize();
+                var start = root.DC.CursorStartPos;
+                var area = root.ContentRegionRect.Max.X - start.X;
+                var spacing = .52f * em;
+                var tab = wide ? 4.9f * em : (area - spacing * 2) / 3;
+                var first = new Vector2(start.X + (wide ? area - 3 * tab - 2 * spacing : 0) + .5f * tab,
+                    start.Y + (wide ? 1.825f : 3.35f) * em);
+                foreach (var (index, name, marker) in new[]
+                    { (1,"Settings","自动跳过所有对话"), (2,"Records","使用说明"), (0,"Quests","下一步") })
+                {
+                    var point = first + new Vector2(index * (tab + spacing), 0);
+                    io.AddMousePosEvent(point.X, point.Y); Render(width); Render(width);
+                    Check(gate.GetValue(null) is true && io.WantCaptureMouse, $"页签不穿透 {name} {width}");
+                    io.AddMouseButtonEvent(0,true); Render(width);
+                    io.AddMouseButtonEvent(0,false); Render(width);
+                    root = Render(width);
+                    var lastText = Labels(width);
+                    Check(Get("page").ToString() == name && lastText.Contains(marker),
+                        $"页签切换后实际画出指定内容 {name} {width}");
+                    if (name == "Settings")
+                        Check(lastText.Contains("自动进行对话") && lastText.Contains("自动跳过所有动画 CG") &&
+                            lastText.Contains("自动选择选项") && lastText.Contains("传送与换区") &&
+                            lastText.Contains("坐骑与飞行"), $"设置页两组控件均可见 {width}");
+                    if (name == "Records")
+                        Check(lastText.Contains("卫月插件安装器") && lastText.Contains("MappingTheRealm") &&
+                            lastText.Contains("vnavmesh") && lastText.Contains("直达水晶"), $"记录页提供寻路插件指引 {width}");
+                    if (name == "Quests")
+                    {
+                        Set("selected", Activator.CreateInstance(T("QuestEntry"), all, null, [10u, "目标", (byte)1], null)!);
+                        Set("navigationHint", "缺少导航插件模拟提示");
+                        Check(Labels(width).Contains("缺少导航插件模拟提示"), $"任务页显示本次目标的缺失提示 {width}");
+                        Set("selected", null!);
+                        Check(!Labels(width).Contains("缺少导航插件模拟提示"), $"未选任务时不显示旧提示 {width}");
+                        Set("navigationHint", null!);
+                    }
+                    var panes = root.DC.ChildWindows;
+                    Check(panes.Size == (wide && name == "Quests" ? 2 : 1) &&
+                        panes[0].Pos.Y > point.Y && panes[0].Pos.X >= root.Pos.X &&
+                        panes[panes.Size - 1].Pos.X + panes[panes.Size - 1].Size.X <= root.Pos.X + root.Size.X + 1,
+                        $"页面未溢出或遮盖导航 {name} {width}");
+                    io.AddMousePosEvent(panes[0].Pos.X + 12, panes[0].Pos.Y + 15);
+                    Render(width); Render(width);
+                    Check(gate.GetValue(null) is true && io.WantCaptureMouse, $"内容区不穿透 {name} {width}");
+                    Check(T("Expedition").GetProperty("Active", all)!.GetValue(expedition) is false,
+                        $"页面切换不触发自动操作 {name} {width}");
+                }
+                io.AddMousePosEvent(2400,900); Render(width); Render(width);
+                Check(gate.GetValue(null) is false, $"窗外正常交还鼠标 {width}");
+            }
+            foreach (var alias in new[] { "settings", "config", "设置" })
+            {
+                command("/wf", alias);
+                Render(840);
+                Check(Get("page").ToString() == "Settings" && Get("filter") as string == "" &&
+                    Get("open") is true, "命令直达独立设置，不改变任务搜索 " + alias);
+                command("/wf", "");
+                Check(Get("page").ToString() == "Quests", "普通命令返回任务视图");
+            }
+            Console.WriteLine($"PASS WayfinderWindow · {checks} 项，ImGui {ImGui.GetVersion()}");
+        }
+        finally { ImGui.DestroyContext(ctx); }
+    }
+}

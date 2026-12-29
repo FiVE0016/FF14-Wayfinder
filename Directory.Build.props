@@ -1,0 +1,18 @@
+<Project>
+  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'LocalToolkit' Or '$(MSBuildProjectName)' == 'Dredgen' Or '$(MSBuildProjectName)' == 'Wayfinder'">
+    <Authors>FiVE0016</Authors>
+    <Company>$(Authors)</Company>
+  </PropertyGroup>
+  <!-- Map both PDB document names and Source Link roots, including builds from a source archive. -->
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <DeterministicSourcePaths>true</DeterministicSourcePaths>
+    <!-- Private builds must not publish the Git owner URL, PDB source URLs or a previous revision. -->
+    <EnableSourceLink>false</EnableSourceLink>
+    <PublishRepositoryUrl>false</PublishRepositoryUrl>
+    <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(Configuration)' == 'Release'">
+    <SourceRoot Include="$(MSBuildThisFileDirectory)" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../LicenseAcceptance.cs" Link="LicenseAcceptance.cs" />
+    <EmbeddedResource Include="../../LICENSE" LogicalName="Tests.License" WithCulture="false" />
+  </ItemGroup>
+</Project>

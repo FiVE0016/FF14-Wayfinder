@@ -1,0 +1,493 @@
+using System.Numerics;
+using Dalamud.Configuration;
+using Dalamud.Game.ClientState.Conditions;
+using Dalamud.Game.Command;
+using Dalamud.Plugin;
+using Dalamud.Plugin.Services;
+
+namespace Wayfinder;
+
+public sealed class Settings : IPluginConfiguration
+{
+    public int Version { get; set; } = 2;
+    public bool CrossZones { get; set; } = true;
+    public bool Teleport { get; set; } = true;
+    public bool AutoPayFares { get; set; } = true;
+    public bool FerryFallback { get; set; } = true;
+    public bool Mount { get; set; } = true;
+    public bool Flight { get; set; } = true;
+    public int Fare { get; set; } = (int)FareMode.FreeOnly;
+    internal FareMode Strategy => Enum.IsDefined((FareMode)Fare) ? (FareMode)Fare : FareMode.FreeOnly;
+    internal Settings Copy() => (Settings)MemberwiseClone();
+    public uint MountId { get; set; }
+    public bool UseRoulette { get; set; }
+    public bool Advance { get; set; } = true;
+    public bool SkipDialogue { get; set; }
+    public bool SkipCutscenes { get; set; }
+    public bool SelectOptions { get; set; } = true;
+    public int AnswerStyle { get; set; }
+    internal void Upgrade()
+    {
+        if (Version < 3) SelectOptions = Advance;
+        Version = Math.Max(3, Version);
+        if (AnswerStyle is < 0 or > 2) AnswerStyle = 0;
+        if (MountId != 0) UseRoulette = false;
+    }
+    public bool HandIn { get; set; } = true;
+    public bool Diagnostics { get; set; } = true;
+    public bool CoordinateDaily { get; set; } = true;
+}
+
+public sealed partial class Plugin : IDisposable
+{
+    private readonly IDalamudPluginInterface pi;
+    private readonly IFramework framework;
+    private readonly ICommandManager commands;
+    private readonly IClientState client;
+    private readonly IObjectTable objects;
+    private readonly ICondition flags;
+    private readonly IDataManager data;
+    private readonly IPluginLog log;
+    private readonly IGameGui gui;
+    private readonly ITextureProvider textures;
+    private Settings options;
+    private readonly IPlayerState identity;
+    private readonly AetheryteTravel crystals;
+    private readonly RideController ride;
+    private readonly DailyCompatibility daily;
+    private long pendingInteraction, transportConfirm, mountGrace;
+    private Passage? passage;
+    private readonly QuestReader reader;
+    private readonly Expedition run = new();
+    private readonly WayNavigation nav;
+    private readonly QuestInteraction dialog;
+    private readonly QuestCutscene cutscene;
+    private long resumeUi, nextMoviePage;
+    private readonly FerryTransfer ferry;
+    private readonly Queue<string> history = new();
+    private readonly Dictionary<ushort, string> places = [];
+    private QuestEntry[] journal = [];
+    private Objective[] goals = [];
+    private QuestEntry? selected;
+    private uint chosen, owner, initialMount, heldOnStart;
+    private long releaseBy;
+    private ushort zone;
+    private Vector3 position;
+    private long next, warnAt, dialogEnd;
+    private bool open, disposed, main, alias, initialized;
+    private string context = "等待游戏数据", lastEvent = "", filter = "", saveIssue = "";
+    private string? navigationHint;
+
+    public Plugin(IDalamudPluginInterface pi, IFramework framework, ICommandManager commands,
+        IClientState client, IObjectTable objects, ICondition flags, IDataManager data, IGameGui gui, IPluginLog log, ITextureProvider textures, IPlayerState identity,
+        IAddonLifecycle lifecycle)
+    {
+        this.pi = pi;
+        this.framework = framework;
+        this.commands = commands;
+        this.client = client;
+        this.objects = objects;
+        this.flags = flags;
+        this.data = data;
+        this.log = log;
+        this.gui = gui;
+        this.lifecycle = lifecycle;
+        this.textures = textures;
+        options = pi.GetPluginConfig() as Settings ?? new();
+        options.Upgrade();
+        this.identity = identity;
+        daily = new(pi, log);
+        run.CrossZones = options.CrossZones;
+        crystals = new(data, objects, client, flags, gui);
+        ride = new(flags, objects, client, data);
+        ferry = new(data, objects, client, flags, gui, log) { DailyEnabled = daily.Enabled };
+        reader = new(data, objects);
+        dialog = new(gui, objects, log) { Data = data, Conditions = flags, Diagnostics = () => options.Diagnostics, DailyEnabled = daily.Enabled };
+        cutscene = new(gui, flags, log) { DailyEnabled = daily.Enabled, OwnsInteraction = dialog.OwnsMovie };
+        nav = new(pi, log) { Territory = () => client.TerritoryType, Diagnostics = () => options.Diagnostics };
+        try
+        {
+            const string help = "寻迹者 · 打开任务列表，settings 设置，stop 停止，step 单步，lead 仅带路，start 连续执行所选任务。";
+            main = commands.AddHandler("/wayfinder", new CommandInfo(Command) { HelpMessage = help });
+            if (!main) throw new InvalidOperationException("/wayfinder 已被占用");
+            alias = commands.AddHandler("/wf", new CommandInfo(Command) { HelpMessage = help, ShowInHelp = false });
+            WatchDockWindows();
+            framework.Update += Update;
+            if (options.Diagnostics) log.Information("[寻迹者] 窗口鼠标拦截接口可用 {Supported}。", WindowCapture.Supported);
+            pi.UiBuilder.Draw += Draw;
+            pi.UiBuilder.OpenConfigUi += OpenSettings;
+            pi.UiBuilder.OpenMainUi += Open;
+            log.Information("[寻迹者] 启动 · /wayfinder 就绪，/wf 可用 {Alias}，仅分析，未发起移动或交互。", alias);
+        }
+        catch { Dispose(); throw; }
+    }
+
+    private void Open() { page = View.Quests; open = true; next = 0; }
+    private void OpenSettings() { page = View.Settings; open = true; next = 0; }
+
+    private void Command(string _, string text)
+    {
+        var arg = text.Trim();
+        if (disposed) return;
+        switch (arg.ToLowerInvariant())
+        {
+            case "settings": case "config": case "设置": OpenSettings(); return;
+            case "stop": case "pause": case "停止": Stop("已按指令停止。"); return;
+            case "step": Start(RouteMode.OneStep); return;
+            case "lead": Start(RouteMode.Lead); return;
+            case "start": Start(RouteMode.Continuous); return;
+            default:
+                Open();
+                if (arg.Length > 0 && !run.Active) Filter(arg.Length > 80 ? arg[..80] : arg);
+                break;
+        }
+    }
+
+    private bool Matches(QuestEntry q) =>
+        q.Name.Contains(filter, StringComparison.OrdinalIgnoreCase) || q.Id.ToString().Contains(filter);
+
+    private void Filter(string term)
+    {
+        filter = term;
+        if (selected != null && !Matches(selected)) Select(0);
+    }
+
+    private void Select(uint id)
+    {
+        if (run.Active) return;
+        hintUntil = 0;
+        chosen = id;
+        navigationHint = null;
+        selected = journal.FirstOrDefault(q => q.Id == id);
+        goals = [];
+        run.Clear();
+        next = 0;
+    }
+
+    private string? Unsafe(bool interacting, bool travelling = false, bool allowMovie = false)
+    {
+        if (!client.IsLoggedIn || client.TerritoryType == 0 || flags[ConditionFlag.LoggingOut] ||
+            flags[ConditionFlag.BetweenAreas] || flags[ConditionFlag.BetweenAreas51]) return "等待登录或转场完成。";
+        if (client.IsPvP || flags[ConditionFlag.BoundByDuty] || flags[ConditionFlag.BoundByDuty56] ||
+            flags[ConditionFlag.BoundByDuty95] || flags[ConditionFlag.InDeepDungeon]) return "仅在非副本 PvE 地图执行。";
+        if (flags[ConditionFlag.InCombat] || flags[ConditionFlag.Unconscious]) return "战斗或无法行动，已让出控制。";
+        if (!travelling && (ride.Restricted || ride.Transition))
+            return "请等待骑乘切换结束，搭乘或特殊载具不能接续。";
+        if (!travelling && (ride.Mounted || ride.Flying))
+        {
+            if (!RidePolicy.MayCarry(ride.CurrentMount, ride.Stable, run.Active, initialMount))
+                return "骑乘状态已变化，未接管新坐骑。";
+            if (!options.Mount || ride.Flying && !options.Flight)
+                return "骑乘启动需要开启长途自动骑乘，空中还需允许飞行。";
+        }
+        if (!allowMovie && (flags[ConditionFlag.WatchingCutscene] || flags[ConditionFlag.WatchingCutscene78] ||
+            flags[ConditionFlag.OccupiedInCutSceneEvent] || (!travelling && gui.GameUiHidden))) return "过场或界面隐藏，请手动处理。";
+        if (flags[ConditionFlag.Crafting] || flags[ConditionFlag.Gathering] || flags[ConditionFlag.Fishing] ||
+            flags[ConditionFlag.TradeOpen] || flags[ConditionFlag.PlayingMiniGame] || flags[ConditionFlag.CarryingItem] ||
+            flags[ConditionFlag.CarryingObject] || flags[ConditionFlag.RolePlaying] || flags[ConditionFlag.Transformed])
+            return "正在执行其他活动，请先手动完成。";
+        if (!travelling && !interacting && (flags[ConditionFlag.Occupied] || flags[ConditionFlag.OccupiedInEvent] ||
+            flags[ConditionFlag.OccupiedInQuestEvent] || flags[ConditionFlag.Casting] || flags[ConditionFlag.Casting87]))
+            return "请先结束当前交互或读条。";
+        return null;
+    }
+
+    private void Start(RouteMode mode)
+    {
+        Open();
+        if (run.Active || disposed) return;
+        try { StartChecked(mode); }
+        catch (Exception error)
+        {
+            Stop("启动时未能核对游戏数据，已停止。");
+            log.Warning("[寻迹者] 启动检查异常 {Type}。", error.GetType().Name);
+        }
+    }
+
+    private void StartChecked(RouteMode mode)
+    {
+        if (selected == null || chosen == 0 || !Matches(selected)) { Stop("请先选择一项已接任务。"); return; }
+        if (Unsafe(false) is { } blocked) { Stop(blocked); return; }
+        if (objects.LocalPlayer is not { } player || player.EntityId != owner || zone != client.TerritoryType)
+        { Stop("角色或地图已经变化，请重新核对。"); return; }
+        var current = reader.ReadJournal().FirstOrDefault(q => q.Id == chosen);
+        if (current != selected) { Stop("任务阶段已更新，请确认新目标。"); return; }
+        goals = reader.ReadObjectives(current, zone, player.Position);
+        if (run.ForMode(mode, goals, zone, player.Position) is not { } target)
+        { Stop(run.Reason(mode, goals, zone, player.Position)); return; }
+        var mount = options.Mount && options.MountId != 0 && RideController.Unlocked(options.MountId) &&
+            data.GetExcelSheet<Lumina.Excel.Sheets.Mount>().GetRowOrDefault(options.MountId) != null ? options.MountId : 0;
+        initialMount = ride.Stable ? ride.CurrentMount : 0;
+        heldOnStart = initialMount == 0 ? 0 : WayNavigation.Movement();
+        releaseBy = Environment.TickCount64 + 1500;
+        nav.MountId = ride.MountId = mount;
+        nav.AutoPayFares = options.AutoPayFares;
+        nav.Roulette = options.Mount && (options.UseRoulette || mount != options.MountId);
+        if (options.Mount && options.Diagnostics)
+            log.Information("[寻迹者] 本次行程骑乘 · 沿用 {Current}，空中 {Flight}，下次召唤偏好 {Preferred}，已核实坐骑 {Mount}，轮盘 {Roulette}。", initialMount, ride.Flying, options.MountId, mount, nav.Roulette);
+        run.Start(current, reader.ReadProgress(current), zone, mode, Environment.TickCount64);
+        next = 0;
+        Note(run.Active ? $"启动{ModeName(mode)}，阶段 {current.Sequence}，候选 {target.DataId}，{target.Evidence}。" : run.Status);
+    }
+
+    private void Note(string note)
+    {
+        if (note == lastEvent) return;
+        lastEvent = note;
+        while (history.Count >= 10) history.Dequeue();
+        history.Enqueue($"{DateTime.Now:HH:mm:ss}   {note}");
+        if (options.Diagnostics) log.Information("[寻迹者] 任务 {Id}，{Note}", chosen, note);
+    }
+
+    private void Stop(string reason)
+    {
+        ResetInputs();
+        run.Pause(reason);
+        Note(reason);
+        next = 0;
+    }
+
+    private void ResetInputs(bool keepDive = false)
+    {
+        nav.Stop();
+        passage = null;
+        initialMount = keepDive && options.Mount && ride.Diving && ride.Stable ? ride.CurrentMount : 0;
+        heldOnStart = 0;
+        pendingInteraction = transportConfirm = mountGrace = waterWait = 0;
+        swimmingRoute = wasDiving = false;
+        dockWatch.Reset();
+        lastDockInput = 0;
+        ferry.Reset();
+        ride.Reset();
+        dialog.Reset();
+        cutscene.Reset();
+        resumeUi = nextMoviePage = dialogEnd = 0;
+    }
+
+    private bool ReadyAfterStop(long now)
+    {
+        if (!nav.Stopping) return true;
+        var result = nav.AwaitStop(now);
+        if (result == TravelState.Blocked) { Stop(nav.Status); return false; }
+        Note(nav.Status);
+        return result == TravelState.Arrived;
+    }
+
+    private void Interact(QuestEntry quest, Objective goal, long now)
+    {
+        if (!nav.FreeForInteraction(now)) Stop("其他导航占用或状态未明，未接管交互。");
+        else if (!dialog.Begin(quest, goal, now)) Stop(dialog.Status);
+        else Note(dialog.Status);
+    }
+
+    private DialogState Talk(long now, bool cinematic) =>
+        dialog.Poll(now, options.Advance, options.HandIn, options.SkipDialogue,
+            options.SelectOptions, options.AnswerStyle, cinematic, trustedCinematic: !cinematic || cutscene.TrustedDialog);
+
+    private bool Movie(long now)
+    {
+        var prior = cutscene.Status;
+        var cg = cutscene.Poll(chosen, now, options.Diagnostics, options.SkipCutscenes);
+        if (cg == CutsceneResult.None) return now < resumeUi;
+        if (cg == CutsceneResult.Blocked) { Stop(cutscene.Status); return true; }
+        if (nav.Running) nav.Stop();
+        run.DialogProgress(now);
+        if (cg == CutsceneResult.Dialog)
+        {
+            if (now < nextMoviePage) return true;
+            nextMoviePage = now + 120;
+            if (!dialog.Active && selected != null && run.Locked is { Kind: GoalKind.Visit } visit)
+                dialog.BindMovie(selected, visit, now);
+            var outcome = Talk(now, true);
+            if (outcome == DialogState.NeedsUser) Stop(dialog.Status);
+            else Note(dialog.Status);
+        }
+        else if (cg == CutsceneResult.Ended)
+        {
+            resumeUi = next = now + 550;
+            dialogEnd = 0;
+            dialog.ResumeAfterScene(now);
+            if (run.Locked?.Kind == GoalKind.Visit) dialog.Reset();
+            Note(cutscene.Status);
+        }
+        else if (cutscene.Status.Length > 0 && cutscene.Status != prior) Note(cutscene.Status);
+        return true;
+    }
+
+    private void Update(IFramework f)
+    {
+        if (disposed || f.IsFrameworkUnloading) return;
+        var now = Environment.TickCount64;
+        try
+        {
+            if (!initialized || open || run.Active) daily.Poll(now, options.CoordinateDaily, options.Diagnostics);
+            if (run.Active)
+            {
+                if (passage != null) { Follow(passage, now); return; }
+                if (objects.LocalPlayer is not { } actor || actor.EntityId != owner || zone != client.TerritoryType)
+                { Stop("角色不可用或地图已经变化。"); return; }
+                var held = WayNavigation.Movement();
+                if (held != 0)
+                {
+                    if (RidePolicy.AwaitRelease(heldOnStart, held, releaseBy - now) && Unsafe(false) == null)
+                    {
+                        heldOnStart = held;
+                        Note("松开启动时已按住的方向键后将继续，尚未请求导航。");
+                        return;
+                    }
+                    Stop("收到手动移动或取消输入，已停止。");
+                    return;
+                }
+                heldOnStart = 0;
+                if (initialMount != 0 && !ride.Mounted && !ride.Flying && !ride.Transition) initialMount = 0;
+                var interaction = run.State == Journey.Verifying && dialog.Active;
+                var visit = run.Mode != RouteMode.Lead && run.Locked is { Kind: GoalKind.Visit } point &&
+                    point.Territory == zone && Vector3.DistanceSquared(actor.Position, point.Position) <= 25;
+                if ((interaction || visit || nav.Stopping || pendingInteraction != 0) && QuestInteraction.ManualInput())
+                { Stop("收到手动对话输入，已交还操作。"); return; }
+                if ((interaction || visit) && (options.SkipCutscenes || options.Advance || options.SkipDialogue || options.SelectOptions))
+                {
+                    if (Unsafe(true, allowMovie: true) is { } refusal) { Stop(refusal); return; }
+                    if (Movie(now)) return;
+                }
+                if (Unsafe(run.State == Journey.Verifying) is { } blocked) { Stop(blocked); return; }
+            }
+            if (!client.IsLoggedIn || flags[ConditionFlag.LoggingOut])
+            {
+                if (owner != 0)
+                {
+                    owner = chosen = 0;
+                    goals = []; journal = []; selected = null;
+                    history.Clear(); filter = lastEvent = ""; initialized = false; run.Clear();
+                }
+                context = "等待角色登录。";
+                return;
+            }
+            if (now < next || initialized && !open && !run.Active) return;
+            next = now + (run.Active ? 220 : 1100);
+            if (flags[ConditionFlag.BetweenAreas] || flags[ConditionFlag.BetweenAreas51] ||
+                client.TerritoryType == 0 || client.TerritoryType > ushort.MaxValue ||
+                objects.LocalPlayer is not { } player) { context = "正在切换地图。"; return; }
+            if (owner != player.EntityId)
+            {
+                if (run.Active) Stop("角色发生变化。");
+                owner = player.EntityId;
+                chosen = 0; selected = null; goals = [];
+                run.Clear();
+            }
+            zone = (ushort)client.TerritoryType;
+            position = player.Position;
+            journal = reader.ReadJournal();
+            if (!initialized)
+            {
+                initialized = true;
+                if (options.Diagnostics && !client.IsPvP)
+                {
+                    var sample = journal.Take(3).Select(q => reader.ReadObjectives(q, zone, position)).ToArray();
+                    log.Information("[寻迹者] 只读核验 · 已接 {Count}，抽查 {Sample}，有地点 {Mapped}，本区可规划 {Local}。未启动执行。",
+                        journal.Length, sample.Length, sample.Count(a => a.Length != 0),
+                        sample.Count(a => Expedition.Choose(a, zone, position) != null));
+                    try
+                    {
+                        var idle = nav.Inspect(now, out var mtr, out var ground, out _);
+                        log.Information("[寻迹者] 行程自检 · 导航空闲且兼容 {Idle}，MTR 区域寻路 {Mtr}，地面后备 {Backup}，自动换区 {Zones}，费用 {Fare}。未请求路线。",
+                            idle, mtr, ground, options.CrossZones, FareName(options.Strategy));
+                    }
+                    finally { nav.Stop(); }
+                }
+            }
+            context = Unsafe(run.State == Journey.Verifying) ?? "";
+            selected = journal.FirstOrDefault(q => q.Id == chosen);
+            goals = selected != null && !client.IsPvP ? reader.ReadObjectives(selected, zone, position) : [];
+            navigationHint = null;
+            if (!run.Active)
+            {
+                if (open && page == View.Quests && run.State == Journey.Idle && context == "" &&
+                    run.ForMode(RouteMode.Lead, goals, zone, position) is { } preview)
+                    navigationHint = nav.PluginHint(now, NavigationGuide.Need(preview, zone, position,
+                        options.Teleport, ride.Stable, ride.Flying, ride.InWater));
+                return;
+            }
+            if (!ReadyAfterStop(now)) return;
+            var revision = run.Revision;
+            var step = run.Tick(selected, selected == null ? 0 : reader.ReadProgress(selected),
+                selected == null && reader.Completed(chosen), zone, position, goals, now, requireLanding: initialMount != 0 && !ride.InWater);
+            if (revision != run.Revision)
+            {
+                ResetInputs(keepDive: run.Active);
+                Note(run.Status);
+                return;
+            }
+            if (step.Intent != Intent.Travel && run.State == Journey.Travelling)
+            {
+                nav.StopForInteraction(now);
+                if (!ReadyAfterStop(now)) return;
+            }
+            switch (step.Intent)
+            {
+                case Intent.Travel when step.Goal is { } goal:
+                    Travel(goal, now);
+                    break;
+                case Intent.Use when step.Goal is { } live && selected != null:
+                    if (daily.Enabled("FastObjectInteract") || daily.Enabled("OptimizedInteraction"))
+                    {
+                        pendingInteraction = now + 500;
+                        Note("等待 Daily 交互模块和任务进度同步。");
+                    }
+                    else Interact(selected, live, now);
+                    break;
+                case Intent.Watch:
+                    if (pendingInteraction != 0)
+                    {
+                        if (now < pendingInteraction) break;
+                        pendingInteraction = 0;
+                        if (selected == null || step.Goal is not { } waiting || !run.Current(selected, reader.ReadProgress(selected)))
+                            Stop("待交互的任务已变化，未重复操作。");
+                        else Interact(selected, waiting, now);
+                        break;
+                    }
+                    if (dialogEnd != 0)
+                    {
+                        if (now - dialogEnd >= 3500) Stop("交互已结束，没有新的任务进度。未重复提交。");
+                        break;
+                    }
+                    var outcome = Talk(now, false);
+                    if (outcome == DialogState.NeedsUser) Stop(dialog.Status);
+                    else
+                    {
+                        if (outcome == DialogState.Progress && dialog.LastProgress == now) run.DialogProgress(now);
+                        if (outcome == DialogState.Finished) dialogEnd = now;
+                        Note(dialog.Status);
+                    }
+                    break;
+                default: Note(step.Reason); break;
+            }
+        }
+        catch (Exception error)
+        {
+            if (run.Active) Stop("数据读取异常，已停止本次操作。");
+            context = "暂时无法核对游戏数据。";
+            next = now + 5000;
+            if (now >= warnAt)
+            {
+                warnAt = now + 20000;
+                log.Warning("[寻迹者] 游戏状态读取失败 {Type}。", error.GetType().Name);
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        if (disposed) return;
+        disposed = true;
+        framework.Update -= Update;
+        lifecycle.UnregisterListener(OnDockWindow);
+        pi.UiBuilder.Draw -= Draw;
+        pi.UiBuilder.OpenMainUi -= Open;
+        pi.UiBuilder.OpenConfigUi -= OpenSettings;
+        if (main) commands.RemoveHandler("/wayfinder");
+        if (alias) commands.RemoveHandler("/wf");
+        dialog.Reset();
+        nav.Dispose();
+    }
+}

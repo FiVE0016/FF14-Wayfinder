@@ -1,0 +1,406 @@
+using System.Numerics;
+using System.Reflection;
+using Dalamud.Plugin;
+using Dalamud.Plugin.Ipc;
+using Dalamud.Plugin.Services;
+using FFXIVClientStructs.FFXIV.Client.System.Input;
+using FFXIVClientStructs.FFXIV.Client.UI;
+using FFXIVClientStructs.FFXIV.Client.UI.Agent;
+using LocalToolkit;
+
+namespace Wayfinder;
+
+// All provider calls are made on the framework thread. Only the provider's own
+// path calculation runs asynchronously. Stopping a query never stops all paths.
+internal sealed partial class WayNavigation : IDisposable
+{
+    private readonly IDalamudPluginInterface pi;
+    private readonly IPluginLog log;
+    private readonly RealmNavigation realm;
+    private readonly VnavNavigation vnav;
+    private readonly NavexNavigation navex;
+    private readonly ICallGateSubscriber<Vector3, bool, Task> localMove;
+    private readonly ICallGateSubscriber<Task> localStop;
+    private readonly ICallGateSubscriber<bool> mine;
+    private readonly NavigationChannel moveChannel, stopChannel, mineChannel;
+    private Assembly? mtr, vnm, nx, issuedBy;
+    private int dirty = 1;
+    private long nextScan, issuedAt, lastMoved, waitStart, retryAt;
+    private Vector3 goal, lastPosition;
+    private uint zone;
+    private int retries;
+    private NavigationEngine selected;
+    private Task? local;
+    private (Assembly Provider, ArrivalStop Stop)? arrivalStop;
+    private CancellationTokenSource? cancel;
+    private Task<IReadOnlyList<Vector3>>? query;
+    private List<Vector3>? route;
+    private bool disposed;
+
+    internal Func<bool>? Diagnostics { get; init; }
+    internal Func<uint>? Territory { get; init; }
+    internal string Status { get; private set; } = "未发起寻路";
+    internal bool Running => selected != NavigationEngine.None;
+    internal bool Stopping => arrivalStop.HasValue;
+
+    internal WayNavigation(IDalamudPluginInterface pi, IPluginLog log)
+    {
+        this.pi = pi;
+        this.log = log;
+        realm = new(pi) { Territory = () => Territory?.Invoke() ?? 0 };
+        vnav = new(pi);
+        navex = new(pi);
+        // Local MoveTo is scoped to this territory. PathTo is a different IPC
+        // which may travel across zones; it is intentionally never used here.
+        localMove = pi.GetIpcSubscriber<Vector3, bool, Task>("MappingTheRealm.MoveTo");
+        localStop = pi.GetIpcSubscriber<Task>("MappingTheRealm.StopAsync");
+        mine = pi.GetIpcSubscriber<bool>("MappingTheRealm.IsPathingForCaller");
+        moveChannel = new(localMove);
+        stopChannel = new(localStop);
+        mineChannel = new(mine);
+        pi.ActivePluginsChanged += Changed;
+    }
+
+    private void Changed(IActivePluginsChangedEventArgs _) => Interlocked.Exchange(ref dirty, 1);
+
+    private void Scan(long now)
+    {
+        if (Interlocked.Exchange(ref dirty, 0) == 0 && now < nextScan) return;
+        mtr = vnm = nx = null;
+        nextScan = now + 15000;
+        foreach (var a in AppDomain.CurrentDomain.GetAssemblies())
+        {
+            if (a.IsDynamic) continue;
+            var name = a.GetName().Name;
+            if (name is not ("MappingTheRealm" or "vnavmesh" or "Navex") ||
+                pi.GetPlugin(a) is not { IsLoaded: true } provider || provider.InternalName != name) continue;
+            if (name == "MappingTheRealm") Set(ref mtr, a);
+            if (name == "vnavmesh") Set(ref vnm, a);
+            if (name == "Navex") Set(ref nx, a);
+        }
+        foreach (var plugin in pi.InstalledPlugins)
+            if (plugin.IsLoaded && (plugin.InternalName == "MappingTheRealm" && mtr == null ||
+                plugin.InternalName == "vnavmesh" && vnm == null || plugin.InternalName == "Navex" && nx == null))
+                throw new InvalidOperationException("寻路实例正在更换。");
+
+        void Set(ref Assembly? old, Assembly current)
+        {
+            if (old != null) throw new InvalidOperationException("检测到重复的寻路实例。");
+            old = current;
+        }
+    }
+
+    private NavigationSnapshot Snapshot(long now)
+    {
+        Scan(now);
+        var rs = realm.Read(mtr);
+        if (mtr != null && (!moveChannel.Matches(mtr) || moveChannel.Handler is not Func<Vector3, bool, Task>))
+            rs = rs with { CanRoute = false };
+        return new(rs, vnav.Read(vnm), navex.Read(nx));
+    }
+
+    // Preview runs on the framework thread at journal refresh rate. Do not
+    // probe IPC unless a loaded navigator could be busy. Travel already has
+    // an authoritative snapshot and must keep its own provider references.
+    internal string? PluginHint(long now, NavigationNeed need, NavigationSnapshot? current = null)
+    {
+        if (need == NavigationNeed.None || Running || Stopping || disposed) return null;
+        var observe = false;
+        try
+        {
+            bool installedRealm = false, installedVnav = false;
+            foreach (var plugin in pi.InstalledPlugins)
+            {
+                var name = plugin.InternalName;
+                if (name is not ("MappingTheRealm" or "vnavmesh" or "Navex")) continue;
+                if (plugin.IsLoaded)
+                {
+                    if (name == "MappingTheRealm" || name == "vnavmesh" && NavigationGuide.AllowsGround(need))
+                        return null;
+                    observe = true;
+                }
+                else if (name == "MappingTheRealm") installedRealm = true;
+                else if (name == "vnavmesh") installedVnav = true;
+            }
+            var state = current ?? (observe ? Snapshot(now) : default);
+            return NavigationGuide.Missing(state, need, installedRealm, installedVnav);
+        }
+        catch (Exception) { return null; }
+        finally { if (observe && current == null) ForgetProviders(); }
+    }
+
+    private static readonly InputId[] Keys =
+    [
+        InputId.MOVE_FORE, InputId.MOVE_BACK, InputId.MOVE_LEFT, InputId.MOVE_RIGHT,
+        InputId.MOVE_STRIFE_L, InputId.MOVE_STRIFE_R, InputId.MOVE_AND_STEER,
+        InputId.AUTORUN_KEY, InputId.AUTORUN_PAD, InputId.ESC, InputId.PAD_CANCEL, InputId.JUMP,
+    ];
+
+    internal bool FreeForInteraction(long now)
+    {
+        if (Running || Stopping || disposed) return false;
+        try { return !Snapshot(now).Yield; }
+        finally { ForgetProviders(); }
+    }
+
+    private void ForgetProviders()
+    {
+        mtr = vnm = nx = null;
+        Interlocked.Exchange(ref dirty, 1);
+    }
+
+    internal static bool ManualMovement(bool loading = false) => Movement(loading) != 0;
+
+    // Only direction keys already down at Start may be released during
+    // startup. Escape, jump, autorun and new movement always cancel.
+    internal static unsafe uint Movement(bool loading = false)
+    {
+        var input = UIInputData.Instance();
+        if (input == null) return loading ? 0 : uint.MaxValue;
+        uint held = 0;
+        for (var i = 0; i < Keys.Length; i++)
+        {
+            var key = Keys[i];
+            if (!input->IsInputIdDownIgnoreGamepadModifier(key)) continue;
+            if (key is InputId.AUTORUN_KEY or InputId.AUTORUN_PAD or InputId.ESC or InputId.PAD_CANCEL or InputId.JUMP)
+                return uint.MaxValue;
+            held |= 1u << i;
+        }
+        const MouseButtonFlags both = MouseButtonFlags.LBUTTON | MouseButtonFlags.RBUTTON;
+        if ((input->CursorInputs.MouseButtonHeldFlags & both) == both ||
+            !loading && FFXIVClientStructs.FFXIV.Client.Game.Control.InputManager.IsAutoRunning())
+            return uint.MaxValue;
+        ref var pad = ref input->GamepadInputs;
+        if (pad.LeftStickLeft > .15f) held |= 1u << 16;
+        if (pad.LeftStickRight > .15f) held |= 1u << 17;
+        if (pad.LeftStickDown > .15f) held |= 1u << 18;
+        if (pad.LeftStickUp > .15f) held |= 1u << 19;
+        return held;
+    }
+
+    internal TravelState Move(Vector3 player, Vector3 destination, float tolerance, long now)
+    {
+        if (disposed || Stopping) return TravelState.Blocked;
+        try
+        {
+            if (!WayRoute.Valid(player, destination, tolerance)) return Halt("目标坐标或到达距离无效");
+            var current = Territory?.Invoke() ?? 0;
+            if (current == 0 || zone != 0 && current != zone) return Halt("所在区域变化，请重新核对目标");
+            if (ManualMovement()) return Halt("检测到手动移动，已让出控制");
+            if (Vector3.DistanceSquared(player, destination) <= tolerance * tolerance)
+            {
+                Stop();
+                Status = "已进入目标范围";
+                return TravelState.Arrived;
+            }
+            if (zone == 0)
+            {
+                zone = current;
+                goal = destination;
+                waitStart = now;
+            }
+            if (Vector3.DistanceSquared(goal, destination) > 2.25f)
+            {
+                goal = destination;
+                return Retry(now, "目标位置变化");
+            }
+            if (now < retryAt) return TravelState.Waiting;
+            var snapshot = Snapshot(now);
+            if (Running)
+            {
+                if (snapshot.Navex.Yield || (selected == NavigationEngine.Realm ? snapshot.Vnav : snapshot.Realm).Yield)
+                    return Halt("其他寻路服务正在工作，已让出控制");
+                if (selected == NavigationEngine.Realm)
+                {
+                    if (mtr != issuedBy || local == null) return Halt("MTR 实例已更换");
+                    if (local.IsCanceled) return Halt("路线已被取消");
+                    if (local.IsCompleted) return Retry(now, local.IsFaulted ? "MTR 未找到可行路线" : "路线结束，尚未到达目标");
+                    if (!snapshot.Realm.Own) return Halt("MTR 线路已交还其他调用方");
+                }
+                else
+                {
+                    if (vnm != issuedBy || vnm == null) return Halt("vnavmesh 实例已更换");
+                    if (query != null) return FinishQuery(snapshot, player, tolerance, now);
+                    if (route == null || !vnav.Owns(vnm, route)) return Halt("vnavmesh 线路已结束或被接管");
+                }
+                if (Vector3.DistanceSquared(lastPosition, player) >= .36f)
+                {
+                    lastMoved = now;
+                    lastPosition = player;
+                }
+                if (now - lastMoved > 8000) return Retry(now, "连续 8 秒没有位移");
+                Status = selected == NavigationEngine.Realm ? "MTR 正在沿地面导航" : "vnavmesh 正在沿地面导航";
+                return TravelState.Moving;
+            }
+
+            var preferred = WayRoute.Select(snapshot, retries);
+            if (preferred == NavigationEngine.None)
+            {
+                if (snapshot.Yield) return Halt("已有导航、暂停或接口状态不明，未接管移动");
+                if (snapshot.Realm.State == NavigationState.Missing && snapshot.Vnav.State == NavigationState.Missing)
+                    return Halt(PluginHint(now, NavigationNeed.Ground, snapshot) ?? "地面导航状态已变化，请重新核对。");
+                if (now - waitStart > 30000) return Halt("地面网格或导航接口未就绪，等待超时");
+                Status = "等待当前区域的地面导航网格";
+                return TravelState.Waiting;
+            }
+            issuedAt = lastMoved = now;
+            lastPosition = player;
+            selected = preferred;
+            if (preferred == NavigationEngine.Realm)
+            {
+                issuedBy = mtr!;
+                local = localMove.InvokeFunc(goal, false);
+                Observe(local);
+                Status = "MTR 正在规划本区域地面路线";
+            }
+            else
+            {
+                issuedBy = vnm!;
+                cancel = new();
+                query = vnav.Calculate(vnm!, player, goal, cancel.Token);
+                Observe(query);
+                Status = "vnavmesh 正在计算地面路线";
+            }
+            if (Diagnostics?.Invoke() != false) log.Information("[寻路] {Engine} 第 {Attempt} 次规划，距离 {Distance} 米。", preferred, retries + 1, MathF.Round(Vector3.Distance(player, goal), 1));
+            return TravelState.Waiting;
+        }
+        catch (Exception ex)
+        {
+            Interlocked.Exchange(ref dirty, 1);
+            log.Warning("[寻路] 导航检查失败，停止本次任务移动。{Kind}", ex.GetType().Name);
+            return Halt("无法核实导航接口或所有权");
+        }
+    }
+
+    private TravelState FinishQuery(NavigationSnapshot state, Vector3 player, float tolerance, long now)
+    {
+        if (!query!.IsCompleted)
+        {
+            if (state.Vnav.State is not (NavigationState.Calculating or NavigationState.Idle))
+                return Halt("vnavmesh 线路已被接管");
+            if (now - issuedAt > 10000) return Retry(now, "vnavmesh 算路超时");
+            return TravelState.Waiting;
+        }
+        if (query.IsCanceled) return Halt("算路已取消");
+        if (query.IsFaulted) return Retry(now, "vnavmesh 无可行路线");
+        if (!state.CanSubmit(NavigationEngine.Vnav)) return Halt("其他导航任务已开始");
+        if (Vector3.DistanceSquared(lastPosition, player) > 4) return Halt("算路期间角色已移动");
+        var points = query.GetAwaiter().GetResult();
+        if (!WayRoute.ValidPath(points, goal, tolerance)) return Retry(now, "路线无法到达目标范围");
+        cancel!.Dispose();
+        cancel = null;
+        query = null;
+        route = [.. points];
+        lastMoved = now;
+        vnav.Move(vnm!, route).GetAwaiter().GetResult(); // Synchronous MoveTo subscriber.
+        Status = "vnavmesh 正在沿地面导航";
+        return TravelState.Moving;
+    }
+
+    private TravelState Retry(long now, string reason)
+    {
+        Release();
+        if (++retries > 2) return Halt(reason + "，已达到重算上限");
+        waitStart = now;
+        retryAt = now + 900;
+        Status = $"{reason}，准备重算（{retries}/2）";
+        if (Diagnostics?.Invoke() != false) log.Information("[寻路] {Reason}", Status);
+        return TravelState.Waiting;
+    }
+
+    private TravelState Halt(string reason)
+    {
+        Stop();
+        Status = reason;
+        return TravelState.Blocked;
+    }
+
+    private static void Observe(Task task) =>
+        _ = task.ContinueWith(static done => _ = done.Exception, CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+
+    private void Release(long? arrival = null)
+    {
+        try
+        {
+            if (query is { IsCompleted: false }) cancel?.Cancel();
+            if (issuedBy != null && pi.GetPlugin(issuedBy) is { IsLoaded: true } provider)
+            {
+                if (local is { IsCompleted: false } && provider.InternalName == "MappingTheRealm" &&
+                    mineChannel.Matches(issuedBy) && stopChannel.Matches(issuedBy) && mine.InvokeFunc())
+                {
+                    var reply = localStop.InvokeFunc();
+                    Observe(reply);
+                    if (arrival is { } now) arrivalStop = (issuedBy, new(reply, now));
+                }
+                else if (route != null && provider.InternalName == "vnavmesh")
+                    vnav.Stop(issuedBy, route); // Rechecks plan identity and waypoint suffix.
+            }
+        }
+        catch (Exception ex)
+        {
+            log.Warning("[寻路] 已放弃本次路线，未尝试全局停止。{Kind}", ex.GetType().Name);
+            if (arrival.HasValue) throw;
+        }
+        finally
+        {
+            cancel?.Dispose();
+            cancel = null;
+            query = null;
+            route = null;
+            issuedBy = null;
+            selected = NavigationEngine.None;
+            local = null;
+        }
+    }
+
+    internal TravelState AwaitStop(long now)
+    {
+        if (arrivalStop is not { } pending) return TravelState.Arrived;
+        // Do not read occupancy midway through the frame that issued StopAsync.
+        if (now == pending.Stop.Started)
+        {
+            Status = ArrivalStop.WaitMessage;
+            return TravelState.Waiting;
+        }
+        var state = Snapshot(now);
+        var result = pending.Stop.Check(now, state, mtr != null && pending.Provider == mtr &&
+            mineChannel.Matches(mtr) && stopChannel.Matches(mtr), out var detail);
+        Status = detail;
+        if (result != TravelState.Waiting)
+        {
+            arrivalStop = null;
+            ForgetProviders();
+        }
+        return result;
+    }
+
+    internal void Stop()
+    {
+        arrivalStop = null;
+        StopCore(null);
+    }
+
+    internal void StopForInteraction(long now) => StopCore(now);
+
+    private void StopCore(long? arrival)
+    {
+        if (Running) Release(arrival);
+        ForgetProviders();
+        zone = 0;
+        retries = 0;
+        retryAt = waitStart = 0;
+        Status = "未发起寻路";
+    }
+
+    public void Dispose()
+    {
+        if (disposed) return;
+        disposed = true;
+        pi.ActivePluginsChanged -= Changed;
+        Stop();
+        mtr = vnm = nx = null;
+        NavexNavigation.ClearCache();
+        VnavNavigation.ClearCache();
+    }
+}
