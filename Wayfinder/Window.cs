@@ -341,8 +341,8 @@ public sealed partial class Plugin
         Section("使用说明");
         ImGui.TextWrapped("已接任务支持按搜索结果批量执行。「当前地图」按接取地统计，自动执行覆盖整张地图，不受浏览筛选影响。");
         ImGui.TextWrapped("选择一项已接任务，查看地点和判断依据。「仅带路」到达后停止，「单步执行」推进一次任务进度，「连续执行」仅继续已选任务。");
-        ImGui.TextWrapped("查看任务或在目标旁交互无需寻路插件。地面寻路优先 Navex，其次 vnavmesh，最后 MappingTheRealm（MTR）。请在卫月插件安装器中搜索并启用可用的导航插件。");
-        ImGui.TextWrapped("飞行、水域、骑着坐骑出发和完整跨区需要 MTR。没有 MTR 时，跨区需要有符合费用策略的直达水晶。");
+        ImGui.TextWrapped("查看任务或在目标旁交互无需寻路插件。短途步行优先 Navex，其次 vnavmesh，最后 MappingTheRealm（MTR）。50 米及以上地面路线优先 MTR，无法通行时依次尝试 Navex 和 vnavmesh。请在卫月插件安装器中搜索并启用可用的导航插件。");
+        ImGui.TextWrapped("同区地面骑乘可使用任一导航插件。飞行、水域和完整跨区需要 MTR。没有 MTR 时，跨区需要有符合费用策略的直达水晶。");
         ImGui.TextWrapped("进度以游戏任务日志为准。接取后默认自动连续执行，可在设置中关闭。按移动键、取消或输入 /wf stop 可停止，已提交的操作仍可能完成。");
         ImGui.TextWrapped(alias ? "/wf 打开任务，/wf settings 打开设置，/wf stop 停止。" : "请使用 /wayfinder、/wayfinder settings 或 /wayfinder stop。");
     }

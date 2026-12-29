@@ -19,7 +19,7 @@ internal static class NavigationGuide
             return NavigationNeed.None;
         if (flying) return NavigationNeed.Flight;
         if (wet) return NavigationNeed.Water;
-        if (mounted) return NavigationNeed.Riding;
+        if (mounted && remote && !teleport) return NavigationNeed.Riding;
         if (!remote) return NavigationNeed.Ground;
         return teleport ? NavigationNeed.Direct : NavigationNeed.Transfer;
     }
@@ -34,7 +34,7 @@ internal static class NavigationGuide
         var reason = need switch
         {
             NavigationNeed.Flight => "空中出发需要飞行和降落导航。",
-            NavigationNeed.Riding => "骑着坐骑出发需要导航插件负责落地和下马。",
+            NavigationNeed.Riding => "骑着坐骑跨区需要完整行程和落地导航。",
             NavigationNeed.Water => "当前水域需要三维寻路。",
             NavigationNeed.Transfer => "本次行程需要完整跨区寻路。",
             NavigationNeed.Direct => "完整跨区可用 MappingTheRealm。有合规的直达水晶时，也可用 Navex 或 vnavmesh 走地面。",

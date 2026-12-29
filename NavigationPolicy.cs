@@ -7,6 +7,16 @@ internal enum NavigationState { Missing, Loading, Idle, Calculating, Moving, Pau
 internal enum NavigationMode { PreferRealm, RealmOnly, VnavOnly }
 internal enum NavigationEngine { None, Realm, Vnav, Navex }
 
+internal enum NavigationScene { Local, LongWalk, Combat, Transport, Direct }
+
+internal static class NavigationPolicy
+{
+    internal const float LongDistance = 50f;
+
+    internal static NavigationScene Walk(float distance) =>
+        float.IsFinite(distance) && distance >= LongDistance ? NavigationScene.LongWalk : NavigationScene.Local;
+}
+
 internal sealed class NavigationDeclined(string reason) : InvalidOperationException(reason);
 
 internal readonly record struct NavigationStatus(NavigationState State, string? Detail = null, bool CanRoute = false, bool Own = false)
@@ -32,17 +42,38 @@ internal readonly record struct NavigationSnapshot(NavigationStatus Realm, Navig
     // The legacy numeric value zero remains automatic for existing configurations.
     internal NavigationEngine Select(NavigationMode mode) => Select(mode, false, false);
 
-    internal NavigationEngine Select(NavigationMode mode, bool excludeNavex, bool excludeVnav)
+    internal NavigationEngine Select(NavigationMode mode, bool excludeNavex, bool excludeVnav) =>
+        SelectFor(NavigationScene.Local, mode, excludeNavex, excludeVnav);
+
+    internal NavigationEngine SelectFor(NavigationScene scene, NavigationMode mode = NavigationMode.PreferRealm,
+        bool excludeNavex = false, bool excludeVnav = false, bool excludeRealm = false)
     {
         if (Yield) return NavigationEngine.None;
-        if (mode == NavigationMode.PreferRealm && !excludeNavex && CanSubmit(NavigationEngine.Navex))
-            return NavigationEngine.Navex;
-        if (mode is NavigationMode.PreferRealm or NavigationMode.VnavOnly &&
-            !excludeVnav && CanSubmit(NavigationEngine.Vnav)) return NavigationEngine.Vnav;
-        if (mode is NavigationMode.PreferRealm or NavigationMode.RealmOnly &&
-            CanSubmit(NavigationEngine.Realm)) return NavigationEngine.Realm;
-        return NavigationEngine.None;
+        var automatic = mode == NavigationMode.PreferRealm;
+        var realm = (automatic || mode == NavigationMode.RealmOnly) && !excludeRealm && CanSubmit(NavigationEngine.Realm);
+        var vnav = (automatic || mode == NavigationMode.VnavOnly) && !excludeVnav && CanSubmit(NavigationEngine.Vnav);
+        // A free-form segment and a transport itinerary are not interchangeable
+        // with a ground query. Their callers also check the exact IPC contract.
+        if (scene == NavigationScene.Direct) return vnav ? NavigationEngine.Vnav : NavigationEngine.None;
+        if (scene == NavigationScene.Transport) return realm ? NavigationEngine.Realm : NavigationEngine.None;
+        if (scene == NavigationScene.LongWalk && realm) return NavigationEngine.Realm;
+        if (automatic && !excludeNavex && CanSubmit(NavigationEngine.Navex)) return NavigationEngine.Navex;
+        if (vnav) return NavigationEngine.Vnav;
+        return realm ? NavigationEngine.Realm : NavigationEngine.None;
     }
+
+    // World travel uses a separate set of IPCs. Do not mistake a functioning
+    // short-range MTR driver for a compatible flag or aetheryte endpoint.
+    internal NavigationEngine LocalTravel(float distance, bool travelReady, bool preferMount = false)
+    {
+        var scene = preferMount ? NavigationScene.LongWalk : NavigationPolicy.Walk(distance);
+        var travel = this with { Realm = Realm with { CanRoute = travelReady } };
+        return travel.SelectFor(scene);
+    }
+
+    internal bool WaitForGround(bool triedNavex, bool triedVnav) =>
+        !Yield && Select(NavigationMode.PreferRealm, triedNavex, triedVnav) == NavigationEngine.None &&
+        (!triedNavex && Navex.State == NavigationState.Loading || !triedVnav && Vnav.State == NavigationState.Loading);
 
     internal bool CanSubmit(NavigationEngine engine) => !Yield &&
         Get(engine) is { State: NavigationState.Idle, CanRoute: true };

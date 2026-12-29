@@ -134,25 +134,43 @@ namespace Wayfinder
 
         // Exclude only providers that failed on this leg. Provider availability
         // may change between attempts (including loading after a zone change).
-        internal static NavigationEngine Select(NavigationSnapshot snapshot, bool skipNavex, bool skipVnav)
+        internal static NavigationEngine Select(NavigationSnapshot snapshot, bool skipNavex, bool skipVnav,
+            float distance = 0, bool skipRealm = false, bool transportFailed = false)
         {
-            var next = snapshot.Select(NavigationMode.PreferRealm, skipNavex, skipVnav);
-            // Retain bounded retries when there is only one usable navigator.
+            // A rejected flight or city itinerary is distinct from MoveTo.
+            // The local MTR endpoint may still be the only available walk.
+            skipRealm |= transportFailed && (!skipNavex && snapshot.CanSubmit(NavigationEngine.Navex) ||
+                !skipVnav && snapshot.CanSubmit(NavigationEngine.Vnav));
+            var scene = NavigationPolicy.Walk(distance);
+            var next = snapshot.SelectFor(scene, NavigationMode.PreferRealm, skipNavex, skipVnav, skipRealm);
+            // Keep the bounded retry for a lone ground engine. An MTR failure
+            // must not immediately lead back to MTR on the same long walk.
             return next != NavigationEngine.None || !(skipNavex || skipVnav)
-                ? next : snapshot.Select(NavigationMode.PreferRealm);
+                ? next : snapshot.SelectFor(scene, excludeRealm: skipRealm);
         }
 
         internal static bool GroundReady(NavigationSnapshot snapshot) =>
             snapshot.CanSubmit(NavigationEngine.Navex) || snapshot.CanSubmit(NavigationEngine.Vnav);
 
+        internal static bool LocalReady(NavigationSnapshot snapshot) =>
+            GroundReady(snapshot) || snapshot.CanSubmit(NavigationEngine.Realm);
+
+        internal static bool UseGroundRide(bool realm, bool remote, bool wet, bool flying, bool continuingRide, bool stable) =>
+            !realm && !remote && !wet && !flying && continuingRide && stable;
+
+        internal static bool DirectOnGround(bool realm, bool remote, bool ground, bool teleport,
+            bool water, bool flying, bool riding, bool stable) =>
+            !realm && remote && ground && teleport && !water && !flying && (!riding || stable);
+
         internal static bool FlightLeg(float distance, float height, bool mount, bool flight, bool prefer) =>
             prefer && mount && flight && float.IsFinite(distance) && float.IsFinite(height) &&
-            (distance >= 50 || distance >= 8 && MathF.Abs(height) >= 8);
+            (distance >= NavigationPolicy.LongDistance || distance >= 8 && MathF.Abs(height) >= 8);
 
         internal static bool NeedsGraph(bool remote, bool wet, bool continuingRide, bool groundReady, bool fly = false) =>
             remote || wet || continuingRide || fly || !groundReady;
 
-        internal static bool CanSwitchToGround(NavigationSnapshot state) =>
+        internal static bool CanSwitchToGround(NavigationSnapshot state, float remaining = 0) =>
+            float.IsFinite(remaining) && remaining >= 0 && NavigationPolicy.Walk(remaining) == NavigationScene.Local &&
             state.Realm is { State: NavigationState.Moving, Own: true } &&
             GroundReady(state with { Realm = default });
 

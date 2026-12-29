@@ -40,7 +40,7 @@ internal sealed partial class WayNavigation
         if (disposed || Running || Stopping) return false;
         state = Snapshot(now);
         if (state.Yield) return false;
-        groundReady = WayRoute.GroundReady(state);
+        groundReady = WayRoute.LocalReady(state);
         if (mtr == null) return state.Realm.State == NavigationState.Missing;
         world ??= new(pi);
         realmReady = world.Available(mtr) && mineChannel.Matches(mtr) && stopChannel.Matches(mtr)
@@ -51,10 +51,10 @@ internal sealed partial class WayNavigation
     // Stop only an owned cross-zone leg, and only once another provider
     // really can accept its remaining ground section. Let StopAsync finish
     // before permitting any new query or interaction.
-    internal bool TryGroundHandoff(long now)
+    internal bool TryGroundHandoff(long now, float remaining)
     {
         if (selected != NavigationEngine.Realm || Stopping || local is not { IsCompleted: false } ||
-            issuedBy == null || !WayRoute.CanSwitchToGround(Snapshot(now)) || mtr != issuedBy ||
+            issuedBy == null || !WayRoute.CanSwitchToGround(Snapshot(now), remaining) || mtr != issuedBy ||
             !mineChannel.Matches(issuedBy) || !stopChannel.Matches(issuedBy) || !mine.InvokeFunc())
             return false;
         StopForInteraction(now);

@@ -342,6 +342,8 @@ Check(trip.CheckRide(5000, true, true, false, false) == RideLeg.Ground &&
     trip.CheckRide(5400, true, true, true, false) == RideLeg.Wait &&
     trip.CheckRide(5600, true, true, true, false) == RideLeg.Wait &&
     trip.CheckRide(5800, true, true, true, false) == RideLeg.Flight, "途中起飞等待稳定，再切换三维寻路");
+Check(trip.RequestFlightOnce() && !trip.RequestFlightOnce() && !Trip(Transport.Direct).RequestFlightOnce(),
+    "地面途中起飞每段最多提交一次飞行请求，传送期间不启动飞行");
 Check(trip.CheckRide(6100, false, false, true, false) == RideLeg.Wait &&
     trip.CheckRide(6300, true, true, false, false) == RideLeg.Ground, "瞬时丢失骑乘标志不当作下马");
 Check(trip.CheckRide(7000, false, false, false, false) == RideLeg.Wait &&

@@ -31,7 +31,7 @@ internal sealed partial class WayNavigation : IDisposable
     private int retries, approachIndex, standIndex;
     private bool adjusting;
     private GroundLanding landing;
-    private bool skipNavex, skipVnav;
+    private bool skipNavex, skipVnav, skipRealm, transportFailed;
     private NavigationEngine selected;
     private Task? local;
     private (Assembly Provider, ArrivalStop Stop)? arrivalStop;
@@ -46,6 +46,7 @@ internal sealed partial class WayNavigation : IDisposable
     internal bool Running => selected != NavigationEngine.None;
     internal bool Stopping => arrivalStop.HasValue;
     internal bool GroundLeg => zone != 0;
+    internal void AvoidRealmForWalk() => transportFailed = true;
     // Valid for the Blocked result of the last Move. Cancellation, lost
     // ownership and invalid inputs must never authorize automatic switching.
     internal bool Exhausted { get; private set; }
@@ -192,6 +193,7 @@ internal sealed partial class WayNavigation : IDisposable
         return held;
     }
 
+    private bool ordinaryFactoryRoute;
     private FactoryLink? crossing;
     private FactoryLink? settling;
     private long crossedAt, settledAt;
@@ -232,6 +234,15 @@ internal sealed partial class WayNavigation : IDisposable
             settledAt = crossedAt = 0;
         }
         if (FactoryLink.Next(area, player, target) is not { } link) return null;
+        // Without the verified straight-line provider ask a regular mesh
+        // planner for the actual target. Never fabricate a jump or slide.
+        if (ordinaryFactoryRoute) return null;
+        if (!Running && !GroundLeg && !Stopping && !disposed &&
+            Snapshot(now).SelectFor(NavigationScene.Direct) != NavigationEngine.Vnav)
+        {
+            ordinaryFactoryRoute = true;
+            return null;
+        }
         if (!link.AtStart(player))
             return Move(player, link.Start, link.Index == 3 ? .75f : 1.35f, now);
 
@@ -244,10 +255,11 @@ internal sealed partial class WayNavigation : IDisposable
         if (Stopping || disposed || Territory?.Invoke() != 896 || ManualMovement())
             return Halt("区域或移动输入发生变化，未进入通道。");
         var state = Snapshot(now);
-        if (!state.CanSubmit(NavigationEngine.Vnav) || vnm == null)
+        if (state.SelectFor(NavigationScene.Direct) != NavigationEngine.Vnav || vnm == null)
         {
-            Status = "等待 vnavmesh 执行短距离直线路段。";
-            return TravelState.Waiting;
+            if (state.Yield) return Halt("导航已暂停、取消或被接管，停止通道移动。");
+            ordinaryFactoryRoute = true;
+            return null;
         }
         try
         {
@@ -351,10 +363,20 @@ internal sealed partial class WayNavigation : IDisposable
                 return TravelState.Moving;
             }
 
-            var preferred = WayRoute.Select(snapshot, skipNavex, skipVnav);
+            // Select only when submitting a new route. Crossing the distance
+            // threshold during movement does not interrupt a healthy provider.
+            var preferred = WayRoute.Select(snapshot, skipNavex, skipVnav,
+                adjust ? 0 : Vector3.Distance(player, goal), skipRealm, transportFailed);
             if (preferred == NavigationEngine.None)
             {
                 if (snapshot.Yield) return Halt("已有导航、暂停或接口状态不明，未接管移动");
+                if (skipRealm && snapshot.Navex.State != NavigationState.Loading &&
+                    snapshot.Vnav.State != NavigationState.Loading)
+                {
+                    var result = Halt("MTR 未能完成本段路线，暂无其他可用的地面导航。");
+                    Exhausted = true;
+                    return result;
+                }
                 if (snapshot.Realm.State == NavigationState.Missing && snapshot.Vnav.State == NavigationState.Missing &&
                     snapshot.Navex.State == NavigationState.Missing)
                     return Halt(PluginHint(now, NavigationNeed.Ground, snapshot) ?? "地面导航状态已变化，请重新核对。");
@@ -393,7 +415,7 @@ internal sealed partial class WayNavigation : IDisposable
                 Observe(query);
                 Status = $"{GroundName} 正在计算地面路线";
             }
-            if (adjust) Status = $"{GroundName} 正在调整交互站位（{standIndex}）";
+            if (adjust) Status = $"{(preferred == NavigationEngine.Realm ? "MTR" : GroundName)} 正在调整交互站位（{standIndex}）";
             if (Diagnostics?.Invoke() != false) log.Information("[寻路] {Engine} 第 {Attempt} 次规划，距离 {Distance} 米。", preferred, retries + 1, MathF.Round(Vector3.Distance(player, goal), 1));
             return TravelState.Waiting;
         }
@@ -483,8 +505,9 @@ internal sealed partial class WayNavigation : IDisposable
         {
             skipNavex |= selected == NavigationEngine.Navex;
             skipVnav |= selected == NavigationEngine.Vnav;
+            skipRealm |= selected == NavigationEngine.Realm;
         }
-        Release();
+        Release(now);
         standIndex = 0;
         if (++retries > 2)
         {
@@ -580,6 +603,7 @@ internal sealed partial class WayNavigation : IDisposable
     {
         Exhausted = false;
         if (Running) Release(arrival);
+        ordinaryFactoryRoute = false;
         crossing = settling = null;
         crossedAt = settledAt = 0;
         ForgetProviders();
@@ -587,7 +611,7 @@ internal sealed partial class WayNavigation : IDisposable
         retries = standIndex = 0;
         adjusting = false;
         landing = default;
-        skipNavex = skipVnav = false;
+        skipNavex = skipVnav = skipRealm = transportFailed = false;
         retryAt = waitStart = 0;
         Status = "未发起寻路";
     }

@@ -6,7 +6,7 @@ namespace Wayfinder;
 
 public sealed partial class Plugin
 {
-    private const float LongLeg = 50;
+    private const float LongLeg = LocalToolkit.NavigationPolicy.LongDistance;
     private bool swimmingRoute, wasDiving;
     private long waterWait;
     private int cityAttempt = -1;
@@ -59,6 +59,41 @@ public sealed partial class Plugin
             "按当前任务的目的地选择免费区域入口", true, GateTo: gate.To)];
     }
 
+    // Keep the original, character-bound quote throughout dismount. TryTeleport
+    // re-reads its price, unlock and destination just before the only submission.
+    private sealed class CrystalTrip(ulong character, Objective goal, AetheryteQuote quote, FareMode fare,
+        uint mount, long now) : Passage(Transport.Direct, character, quote.Origin, goal, now)
+    {
+        internal AetheryteQuote Quote { get; } = quote;
+        internal FareMode Fare { get; } = fare;
+        internal uint Mount { get; } = mount;
+        internal bool Submitted { get; set; }
+    }
+
+    private void SubmitCrystal(CrystalTrip leg, long now)
+    {
+        if (leg.Submitted) return;
+        var quote = leg.Quote;
+        if (!options.Teleport || !options.CrossZones || options.Strategy != leg.Fare ||
+            zone != quote.Origin || quote.Territory != leg.Target.Territory || owner != quote.Owner ||
+            ride.Flying || ride.InWater || ride.Restricted || crystals.ConfirmPending || ferry.Occupied ||
+            (ride.Mounted && ride.CurrentMount != 0 && ride.CurrentMount != leg.Mount) ||
+            WayNavigation.ManualMovement() || !nav.Inspect(now, out var realm, out var ground, out var snapshot) ||
+            !(realm || ground) || (leg.Fare != FareMode.FreeOnly && snapshot.Realm.State != LocalToolkit.NavigationState.Missing))
+        { Stop("直达水晶、费用策略或角色状态变化，未发起传送。"); return; }
+        if (leg.Mount != 0)
+        {
+            var result = ride.Dismount(now);
+            if (result == TravelState.Blocked) { Stop(ride.Status); return; }
+            if (result != TravelState.Arrived) { Note(ride.Status); return; }
+            ride.Reset();
+        }
+        if (!crystals.TryTeleport(quote, leg.Fare == FareMode.FreeOnly ? 0 : quote.Cost, out var reason))
+        { Stop(reason); return; }
+        leg.Submitted = true;
+        Note($"{FareName(leg.Fare)} · 水晶 {quote.Id} · {reason}");
+    }
+
     private void Travel(Objective goal, long now)
     {
         if (zone == 896 && !ride.Mounted && !ride.InWater && !ride.Flying &&
@@ -101,7 +136,17 @@ public sealed partial class Plugin
             // usable. It must not silently bypass full cross-zone fare comparison.
             if (!realm && remote && state.Realm.State != LocalToolkit.NavigationState.Missing)
             { Stop("MTR 跨区接口不兼容，未发起传送。"); return; }
-            if (!realm && (continuingRide || wet))
+            if (WayRoute.UseGroundRide(realm, remote, wet, ride.Flying, continuingRide, ride.Stable))
+            {
+                // A ground-only provider can carry the initial mount. The
+                // existing ride controller confirms arrival and dismount.
+                passage = new(Transport.Ride, identity.ContentId, zone, goal, now) { Riding = true };
+                Note("沿用当前坐骑，按本区地面路线前往目标。");
+                return;
+            }
+            var groundDirect = WayRoute.DirectOnGround(realm, remote, ground, options.Teleport && options.CrossZones,
+                wet, ride.Flying, continuingRide, ride.Stable);
+            if (!realm && (wet || continuingRide && !groundDirect))
             {
                 var need = ride.Flying ? NavigationNeed.Flight : wet ? NavigationNeed.Water : NavigationNeed.Riding;
                 Stop(nav.PluginHint(now, need, state) ?? "三维导航未就绪，未改用地面路径。");
@@ -115,29 +160,23 @@ public sealed partial class Plugin
                 return;
             }
             waterWait = 0;
-            if (!continuingRide && remote && options.Teleport && (!realm || options.Strategy == FareMode.FreeOnly))
+            if (groundDirect || realm && !continuingRide && remote && options.Teleport && options.Strategy == FareMode.FreeOnly)
             {
                 // With MTR, paid routes always go through its full route comparison.
                 // A zero-gil direct destination also works in strict free mode.
                 var direct = DirectRoute.Select(crystals.Read(), goal, options.Strategy);
                 if (direct != null)
                 {
-                    if (!realm && !ground)
-                    {
-                        Stop(nav.PluginHint(now, NavigationNeed.Ground, state) ??
-                            "地面网格或移动接口未就绪，未发起传送。");
-                        return;
-                    }
-                    if (WayNavigation.ManualMovement()) { Stop("手动操作优先，未传送。"); return; }
-                    if (!crystals.TryTeleport(direct, options.Strategy == FareMode.FreeOnly ? 0 : direct.Cost, out var reason))
-                    { Stop(reason); return; }
-                    passage = new(Transport.Direct, identity.ContentId, zone, goal, now);
-                    Note($"{FareName(options.Strategy)} · 水晶 {direct.Id} · {reason}");
+                    var planned = new CrystalTrip(identity.ContentId, goal, direct, options.Strategy,
+                        continuingRide ? initialMount : 0, now);
+                    passage = planned;
+                    SubmitCrystal(planned, now);
                     return;
                 }
             }
             // Prefer a local 3D trip when flying is actually unlocked here.
-            // Ground-only travel retains the user's ordinary provider order.
+            // Ordinary long walks use local MoveTo below, not a second
+            // transport request. The local call cannot teleport or spend gil.
             var city = realm && cityCandidate;
             if (realm && (city || WayRoute.NeedsGraph(remote, wet, continuingRide, ground, preferFlight)))
             {
@@ -241,7 +280,8 @@ public sealed partial class Plugin
         }
         if (actor != null && actor.IsDead) { Stop("角色无法行动，已停止行程。"); return; }
         var taxi = trip.Mode == Transport.Realm && flags[ConditionFlag.UsingChocoboTaxi];
-        if (actor != null && !taxi && (!options.Mount || trip.Mode == Transport.Direct) &&
+        if (actor != null && !taxi && (!options.Mount || trip.Mode == Transport.Direct &&
+            trip is not CrystalTrip { Submitted: false, Mount: not 0 }) &&
             (ride.Mounted || ride.Flying || ride.Transition))
         { Stop("检测到其他骑乘操作，停止自动行程。"); return; }
         if (state == TravelState.Waiting || actor == null)
@@ -285,6 +325,14 @@ public sealed partial class Plugin
         position = actor.Position;
         owner = actor.EntityId;
         var destination = area == trip.Target.Territory;
+        if (trip is CrystalTrip { Submitted: false } prepared)
+        {
+            var active = reader.ReadJournal().FirstOrDefault(q => q.Id == chosen);
+            if (active == null || !run.Current(active, reader.ReadProgress(active)))
+            { Stop("下马期间任务进度变化，未提交传送。"); return; }
+            SubmitCrystal(prepared, now);
+            return;
+        }
         if (now >= trip.AuditAt || trip.Arrived || trip.FerryPolling)
         {
             trip.AuditAt = now + 900;
@@ -368,6 +416,7 @@ public sealed partial class Plugin
                         {
                             Resume(now);
                             cityAttempt = run.Revision;
+                            nav.AvoidRealmForWalk();
                             Note("城内路线暂不可用，已按实际位置改走地面路线。");
                             return;
                         }
@@ -382,6 +431,7 @@ public sealed partial class Plugin
                         nav.Stop();
                         if (nav.Inspect(now, out _, out var groundReady, out _) && groundReady)
                         {
+                            nav.AvoidRealmForWalk();
                             passage = new(Transport.Ride, identity.ContentId, zone, trip.Target, now)
                                 { Riding = ride.Mounted };
                             Note("同图飞行路径不可达，已在地面，切换地面骑乘。");
@@ -409,7 +459,7 @@ public sealed partial class Plugin
                         run.Current(selected, reader.ReadProgress(selected)) &&
                         (closeInTown || nav.Layer(area, trip.Target.Position, now) == WaterLayer.Dry &&
                             !crystals.FasterNetwork(area, position, trip.Target.Position)) &&
-                        nav.TryGroundHandoff(now))
+                        nav.TryGroundHandoff(now, Vector3.Distance(position, trip.Target.Position)))
                     {
                         Note(closeInTown ? "已到城内目标附近，等待 MTR 释放路线，核对交互位置。" :
                             "已到达目标地图，等待 MTR 释放路线，再核对地面寻路。");
@@ -455,13 +505,20 @@ public sealed partial class Plugin
 
     private bool GroundRide(Passage trip, long now)
     {
-        if (!trip.Riding && ride.Stable)
+        if (!ReadyAfterStop(now)) return false;
+        if (!trip.Riding && !trip.Walking && !ride.Mounted && !ride.Flying && !ride.Transition &&
+            !ride.Pending && !ride.MayMount)
+        {
+            trip.ContinueOnFoot();
+            Note("当前地点无法骑乘，改走地面路线。");
+        }
+        if (!trip.Riding && !trip.Walking && ride.Stable)
         {
             trip.Riding = true;
             ride.Reset();
             Note("已确认当前坐骑，继续本段路线。");
         }
-        if (!trip.Riding)
+        if (!trip.Riding && !trip.Walking)
         {
             if (!nav.FreeForInteraction(now)) { Stop("其他寻路正在运行，未发起骑乘。"); return false; }
             if (daily.Enabled("AutoMount") && !ride.Pending)
@@ -496,16 +553,16 @@ public sealed partial class Plugin
                     Note("当前设置未允许飞行，落地后自动续接地面路线。");
                     return false;
                 }
-                if (!nav.AvailableForTransfer(now))
+                if (!trip.RequestFlightOnce())
                 {
-                    Note("等待原地面路线释放，随后继续飞行。");
+                    Note("当前行程没有可用的飞行路线，落地后自动继续地面寻路。");
                     return false;
                 }
                 // This is the same live goal and the same territory. No
                 // cross-zone journey, ticket or teleport may be resubmitted.
                 if (!nav.Launch(trip.Target, true, FareMode.FreeOnly, true, true, false, now))
                 {
-                    Note("等待 MTR 飞行接口或落地后继续地面路线。");
+                    Note("MTR 飞行接口暂不可用，落地后自动继续地面寻路。");
                     return false;
                 }
                 passage = new(Transport.Realm, journeyOwner, zone, trip.Target, now);

@@ -7,7 +7,7 @@ internal enum RideLeg { Ground, Wait, Walk, Flight }
 
 // A transfer is a lease on one quest step, never a general permission to change
 // maps. Loading screens can temporarily erase both the actor and the journal.
-internal sealed class Passage(Transport mode, ulong character, ushort origin, Objective destination, long now)
+internal class Passage(Transport mode, ulong character, ushort origin, Objective destination, long now)
 {
     private readonly ushort startArea = origin;
     private readonly long started = now;
@@ -33,6 +33,13 @@ internal sealed class Passage(Transport mode, ulong character, ushort origin, Ob
     private long changeAt;
     private RideLeg observed = RideLeg.Ground;
     internal bool Walking { get; private set; }
+    private bool flightRequested;
+    internal bool RequestFlightOnce()
+    {
+        if (flightRequested || Mode != Transport.Ride || observed != RideLeg.Flight) return false;
+        flightRequested = true;
+        return true;
+    }
 
     // A mount flag can disappear for one frame on take-off or landing.
     // Stabilize the replacement state before releasing a ground route.

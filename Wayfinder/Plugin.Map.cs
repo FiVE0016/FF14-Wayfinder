@@ -12,6 +12,7 @@ public sealed partial class Plugin
     private CatalogQuest? seeking;
     private OfferSession? offerSession;
     private bool mapRoute, triedTransport, registeredOffer;
+    private CrystalTrip? mapDirect;
     private long mapTick, mapWait, arrival, idleAfterOffer;
     private int waitVersion = -1;
     private string mapStatus = "";
@@ -34,6 +35,7 @@ public sealed partial class Plugin
         seeking = null;
         offerSession = null;
         mapRoute = triedTransport = registeredOffer = false;
+        mapDirect = null;
         idleAfterOffer = arrival = 0;
     }
 
@@ -99,6 +101,11 @@ public sealed partial class Plugin
             flags[ConditionFlag.BoundByDuty] || flags[ConditionFlag.BoundByDuty56] ||
             flags[ConditionFlag.BoundByDuty95] || flags[ConditionFlag.Unconscious])
         { Stop("角色或活动已改变，停止地图任务。"); return; }
+        if (mapDirect is { } transfer)
+        {
+            FollowMapCrystal(transfer, loading, now);
+            return;
+        }
         if (loading || !plan.SameOwner(identity.ContentId) || catalogArea == 0 ||
             !WayNavigation.InputAvailable || objects.LocalPlayer is not { } player) return;
         if (WayNavigation.ManualMovement() || dialog.ReadInput() == QuestInteraction.InputState.Takeover)
@@ -234,6 +241,21 @@ public sealed partial class Plugin
             if (!local || fly || city || ride.Flying || ride.InWater)
             {
                 if (!nav.FreeForInteraction(now)) return;
+                if (!local && nav.Inspect(now, out var realm, out var ground, out var providers) &&
+                    providers.Realm.State == LocalToolkit.NavigationState.Missing &&
+                    WayRoute.DirectOnGround(realm, true, ground, options.Teleport, ride.InWater, ride.Flying,
+                        ride.Mounted, ride.Stable))
+                {
+                    if (data.GetExcelSheet<Lumina.Excel.Sheets.TerritoryType>().GetRowOrDefault(entry.Territory)
+                        is not { IsPvpZone: false, ContentFinderCondition.RowId: 0 } ||
+                        DirectRoute.Select(crystals.Read(), goal, options.Strategy) is not { } quote)
+                    { FinishMap("没有符合费用策略的直达水晶，未返回接取地。"); return; }
+                    triedTransport = true;
+                    mapDirect = new(identity.ContentId, goal, quote, options.Strategy, ride.CurrentMount, now);
+                    mapStatus = $"直达{Region(entry.Territory)}接取任务";
+                    SubmitCrystal(mapDirect, now);
+                    return;
+                }
                 var preferred = options.MountId;
                 nav.MountId = preferred != 0 && RideController.Unlocked(preferred) ? preferred : 0;
                 nav.Roulette = options.UseRoulette || preferred != nav.MountId;
@@ -249,12 +271,43 @@ public sealed partial class Plugin
                 }
             }
         }
-        if (!local) { FinishMap("返回接取地需要兼容的 MTR，未发起额外传送。"); return; }
+        if (!local) { FinishMap("没有可用的跨区行程或直达水晶，未发起额外传送。"); return; }
         if (ride.Flying || ride.InWater) { Stop("需要可用的三维路线才能前往接取地。"); return; }
         var move = nav.Move(position, goal, now, adjust: live && distance <= 4.5f);
         if (move != TravelState.Blocked) return;
         if (nav.Exhausted) DeferOffer(nav.Status);
         else Stop(nav.Status);
+    }
+
+    private void FollowMapCrystal(CrystalTrip trip, bool loading, long now)
+    {
+        var player = loading ? null : objects.LocalPlayer;
+        var state = trip.Observe(identity.ContentId, catalogArea, loading || player == null, player?.Position ?? default, now);
+        if (state == TravelState.Blocked) { Stop(trip.Detail); return; }
+        if (loading || player == null || identity.ContentId == 0 || catalogArea == 0) return;
+        if (seeking == null || seeking.Territory != trip.Target.Territory || player.IsDead ||
+            flags[ConditionFlag.InCombat] || !WayNavigation.InputAvailable || WayNavigation.ManualMovement() ||
+            dialog.ReadInput() == QuestInteraction.InputState.Takeover)
+        { Stop("接取地或操作状态变化，停止地图任务，已提交的传送仍可能生效。"); return; }
+        if (state == TravelState.Waiting || now < mapTick) return;
+        mapTick = now + 200;
+        if (crystals.ConfirmPending)
+        { Stop("传送需要确认，未代选票券或重复请求。"); return; }
+        zone = catalogArea;
+        position = player.Position;
+        owner = player.EntityId;
+        if (!trip.Submitted)
+        {
+            if (reader.Completed(seeking.Id) || reader.ReadJournal().Any(q => q.Id == seeking.Id) ||
+                InMovie || gui.GameUiHidden || dialog.OpenDialogue || dialog.InEvent || player.IsCasting ||
+                Unsafe(false, travelling: true) != null || dialog.ReadInput() != QuestInteraction.InputState.Clear)
+            { Stop("下马期间接取状态变化，未发起传送。"); return; }
+            SubmitCrystal(trip, now);
+            return;
+        }
+        if (!trip.CanResume(zone, position)) return;
+        mapDirect = null;
+        mapStatus = $"已抵达接取地，重新核实发放人 · {seeking.Name}";
     }
 
     private void FollowIssuer(long now)
@@ -268,6 +321,7 @@ public sealed partial class Plugin
         }
         if (state == TravelState.Blocked && !nav.FailedRoute) { Stop(reason); return; }
         nav.Stop();
+        if (state == TravelState.Blocked) nav.AvoidRealmForWalk();
         mapRoute = false;
         if (seeking.Territory != zone) { FinishMap("未能返回接取地，不重复传送。"); return; }
         mapStatus = $"核实发放人 · {seeking.Name}";
