@@ -66,8 +66,12 @@ namespace Wayfinder
         internal static bool GroundReady(NavigationSnapshot snapshot) =>
             snapshot.CanSubmit(NavigationEngine.Navex) || snapshot.CanSubmit(NavigationEngine.Vnav);
 
-        internal static bool NeedsGraph(bool remote, bool wet, bool continuingRide, bool groundReady) =>
-            remote || wet || continuingRide || !groundReady;
+        internal static bool FlightLeg(float distance, float height, bool mount, bool flight, bool prefer) =>
+            prefer && mount && flight && float.IsFinite(distance) && float.IsFinite(height) &&
+            (distance >= 50 || distance >= 8 && MathF.Abs(height) >= 8);
+
+        internal static bool NeedsGraph(bool remote, bool wet, bool continuingRide, bool groundReady, bool fly = false) =>
+            remote || wet || continuingRide || fly || !groundReady;
 
         internal static bool CanSwitchToGround(NavigationSnapshot state) =>
             state.Realm is { State: NavigationState.Moving, Own: true } &&

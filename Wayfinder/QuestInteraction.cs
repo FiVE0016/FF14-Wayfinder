@@ -21,8 +21,8 @@ using QuestRow = Lumina.Excel.Sheets.Quest;
 namespace Wayfinder;
 
 // A short-lived lease on one interaction. All native objects and UI nodes are
-// resolved again on the game thread. Passive attachment is restricted to a
-// newly confirmed acceptance, never to a journal entry present at startup.
+// resolved again on the game thread. A passive introduction binds only
+// the originating offer and never grants ordinary quest execution.
 internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects, IPluginLog log)
 {
     private static readonly string[] Protected =
@@ -49,6 +49,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
     private MovieLink? movie;
     private bool resumed;
     internal bool Accepting { get; private set; }
+    private bool introduction;
     private readonly DailyDialogGate daily = new();
     private (int Hash, string First, string Second)? observedTalk;
     private long observedAt;
@@ -76,7 +77,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         answers = null;
         dialogue = null;
         movie = null;
-        resumed = Accepting = false;
+        resumed = Accepting = introduction = false;
         daily.Reset();
         observedTalk = null;
         observedAt = 0;
@@ -418,6 +419,25 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         return window == null || window->NameString != "JournalAccept" ? "" : NodeText(window->QuestTitleText);
     }
 
+    internal static uint OfferEvent()
+    {
+        var fw = EventFramework.Instance();
+        if (fw == null) return 0;
+        return AcceptanceWatch.EventQuest(fw->EventState1.EventId.Id, fw->EventState2.EventId.Id);
+    }
+
+    internal string VisibleOffer()
+    {
+        var window = Find("JournalAccept");
+        return window == null ? "" : OfferTitle((nint)window);
+    }
+
+    internal string OfferSpeaker()
+    {
+        var talk = (AddonTalk*)Find("Talk");
+        return ReadyDialogue((AtkUnitBase*)talk) ? NodeText(talk->AtkTextNode220) : "";
+    }
+
     internal string? AcceptanceBlocker() => Find("JournalResult") != null ? "JournalResult" : Blocker();
 
     private bool OtherActor(ulong id, ulong target)
@@ -488,7 +508,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
     internal bool OwnsMovie(uint questId, long now)
     {
         if (movie == null || active is not { } quest || selected is not { } goal ||
-            quest.Id != questId || !Current(quest) || !InEvent) return false;
+            quest.Id != questId || !CurrentDialogue(quest) || !InEvent) return false;
         var fw = EventFramework.Instance();
         if (fw == null) return false;
         var a = fw->EventState1;
@@ -534,6 +554,12 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
             if (!InEvent || target != 0 && (OtherActor(scene, target) || OtherActor(a.ObjectId.Id, target) ||
                 OtherActor(b.ObjectId.Id, target))) return Proof.None;
             if (a.EventId.Id == quest.Id || b.EventId.Id == quest.Id) return Proof.Native;
+            // A verified offer can keep talking before the journal has a row.
+            // Pronouns, item macros and very short lines need not match raw text.
+            if (introduction && !menu && box != null && goal.Name.Length > 0 &&
+                Nearby(goal, true, out _, out var replaced) && !replaced &&
+                (NodeText(box->AtkTextNode220) == goal.Name || NodeText(box->AtkTextNode228) == goal.Name))
+                return Proof.Script;
         }
         if (OwnsScene(quest.Id, target, a.EventId.Id, a.ObjectId.Id, scene) ||
             OwnsScene(quest.Id, target, b.EventId.Id, b.ObjectId.Id, scene)) return Proof.Native;
@@ -609,6 +635,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
     {
         BindMovie(quest, issuer, now);
         Accepting = true;
+        introduction = quest.Sequence == 0;
         movie = new(now, matchedOffer && issuer.ObjectId != 0);
     }
 
@@ -658,6 +685,19 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         Status = "过场已结束，等待对话或任务进度。";
     }
 
+    // A stage-zero interaction comes only from the temporary offer watcher.
+    // It may advance dialogue, never authorize navigation, items or completion.
+    private bool CurrentDialogue(QuestEntry quest) =>
+        Accepting && quest.Sequence == 0 ? InEvent && !OtherQuest(quest.Id) : Current(quest);
+
+    internal bool CommitAcceptance(QuestEntry quest)
+    {
+        if (!Accepting || active is not { Sequence: 0 } intro || intro.Id != quest.Id ||
+            quest.Sequence == 0) return false;
+        active = quest;
+        return true;
+    }
+
     internal static bool MayRecheck(GoalKind kind, bool accepting, bool cinematic, bool received, bool sent) =>
         kind == GoalKind.Talk && !accepting && !cinematic && !received && !sent;
 
@@ -680,7 +720,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         if (UnsafeScene(cinematic, allowHidden)) return End("进入剧情、转场或战斗，停止自动交互。", true);
         var trusted = cinematic && trustedCinematic;
         if (OtherQuest(quest.Id)) return End("出现其他任务事件，交还当前操作。", true);
-        var currentQuest = Current(quest);
+        var currentQuest = CurrentDialogue(quest);
         if (!trusted && !currentQuest) return End("任务阶段已变化，重新核对任务日志。", cinematic);
         if (cinematic || !InEvent) questionRow = -1;
         if (Blocker() is { } name)
@@ -920,7 +960,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
 
     // Level-sync icons are present in Quest.Name but can be omitted by an addon.
     // Keep the original sheet title on the quest, including for reward validation.
-    private static string DisplayTitle(string text) => Normalize(text).TrimStart('\uE0BE').TrimStart();
+    internal static string DisplayTitle(string text) => Normalize(text).TrimStart('\uE0BE').TrimStart();
 
     internal static bool SameTitle(string a, string b) =>
         DisplayTitle(a) is { Length: > 0 } title && title == DisplayTitle(b);
@@ -955,7 +995,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         var question = "";
         if (scene != null && ((AddonCutSceneSelectString*)scene)->TextLabel != null)
             question = NodeText(((AddonCutSceneSelectString*)scene)->TextLabel->AtkTextNode);
-        if (text != null && !Accepting)
+        if (text != null)
         {
             var heading = NodeText(text->GetTextNodeById(2));
             if (QuestAnswers.Sensitive(heading) || QuestAnswers.Operation(heading)) return -1;

@@ -16,6 +16,7 @@ public sealed class Settings : IPluginConfiguration
     public bool FerryFallback { get; set; } = true;
     public bool Mount { get; set; } = true;
     public bool Flight { get; set; } = true;
+    public bool PreferFlight { get; set; } = true;
     public int Fare { get; set; } = (int)FareMode.FreeOnly;
     internal FareMode Strategy => Enum.IsDefined((FareMode)Fare) ? (FareMode)Fare : FareMode.FreeOnly;
     internal Settings Copy() => (Settings)MemberwiseClone();
@@ -261,6 +262,7 @@ public sealed partial class Plugin : IDisposable
         ResetAcceptance();
         journeyOwner = identity.ContentId;
         sceneGrace = 0;
+        emoteStep = default;
         run.Start(current, stamp, zone, mode, Environment.TickCount64);
         next = 0;
         Note(!run.Active ? run.Status : target != null
@@ -514,6 +516,47 @@ public sealed partial class Plugin : IDisposable
         return true;
     }
 
+    private (uint Id, byte Stage) emoteStep;
+    private QuestReader.RequiredEmote? emoteAction;
+    private long emoteNext;
+    private bool emoteSent;
+
+    private bool PerformEmote(QuestEntry quest, Objective goal, long now)
+    {
+        if (emoteStep != (quest.Id, quest.Sequence))
+        {
+            emoteStep = (quest.Id, quest.Sequence);
+            emoteAction = reader.RequestedEmote(quest);
+            emoteNext = now + 350;
+            emoteSent = false;
+        }
+        if (emoteAction is not { } action || action.Target.BaseId != goal.DataId ||
+            action.Target.Territory != zone || action.EmoteId is 0 or > ushort.MaxValue) return false;
+        if (emoteSent || now < emoteNext) return true;
+        emoteNext = now + 1200;
+        if (ride.Mounted || ride.Flying || ride.Transition || dialog.InEvent || !nav.FreeForInteraction(now) ||
+            dialog.AcceptanceBlocker() != null || dialog.ReadInput() != QuestInteraction.InputState.Clear) return true;
+        ulong instance = 0;
+        foreach (var actor in objects)
+        {
+            if (actor.ObjectKind != Dalamud.Game.ClientState.Objects.Enums.ObjectKind.EventNpc ||
+                !actor.IsTargetable || actor.BaseId != goal.DataId ||
+                Vector3.DistanceSquared(actor.Position, action.Target.Position) > 36 ||
+                Vector3.DistanceSquared(actor.Position, position) > 3.5f * 3.5f) continue;
+            if (instance != 0) return true;
+            instance = actor.GameObjectId;
+        }
+        if (instance != 0 && QuestEmote.TrySend(objects, client, flags, data, journeyOwner, identity.ContentId,
+                owner, zone, quest.Id, quest.Sequence, goal.DataId, instance, (ushort)action.EmoteId,
+                WayNavigation.ManualMovement() || Unsafe(false) != null))
+        {
+            emoteSent = true;
+            Note($"已向任务对象 {goal.DataId} 做出「{action.Name}」，等待任务进度确认。");
+        }
+        else Note($"正在核对任务对象与「{action.Name}」动作是否可用。");
+        return true;
+    }
+
     private void Update(IFramework f)
     {
         if (disposed || f.IsFrameworkUnloading) return;
@@ -669,6 +712,9 @@ public sealed partial class Plugin : IDisposable
                 nav.StopForInteraction(now);
                 if (!ReadyAfterStop(now)) return;
             }
+            if (run.State == Journey.AwaitProgress && run.Mode != RouteMode.Lead && selected != null &&
+                step.Intent == Intent.Wait && step.Goal is { Kind: GoalKind.Special } actionTarget &&
+                run.Current(selected, stamp) && PerformEmote(selected, actionTarget, now)) return;
             switch (step.Intent)
             {
                 case Intent.Travel when step.Goal is { } goal:

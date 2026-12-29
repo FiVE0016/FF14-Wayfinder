@@ -17,6 +17,28 @@ internal static partial class Program
             !MayRecheck(GoalKind.Talk, false, true, false, false), "不重发已回应或有副作用的交互");
         Check(!Stalled(false, 500, 900000, 300) && Stalled(false, 1, 900000, 180001) &&
             Stalled(true, 360, 60000, 300), "主动行程按最近推进时间判断停滞，接取监听仍保留上限");
+        var intro = new AcceptanceWatch();
+        Check(!intro.Introduce(69090, 0), "无角色和区域时不处理接取前对白");
+        intro.Observe(7, 814, [new(8, 1)], 100);
+        intro.Offer("图尔和古格", 120);
+        Check(!intro.Introduce(65544, 140) && intro.Introduce(69090, 140) &&
+            intro.Quest == 69090 && intro.Introducing && intro.Stage == 0, "接取窗口关闭后可在日志登记前开始剧情，排除旧任务");
+        for (var step = 1; step <= 12; step++)
+        {
+            var now = 140 + step * 1000;
+            Check(!intro.Observe(7, 814, [new(8, 1)], now) && intro.Occupied(true, now) && intro.Introducing,
+                "日志登记前可连续处理多页对白和动作间隔");
+        }
+        Check(intro.Observe(7, 814, [new(8, 1), new((ushort)(69090 - 65536), 1)], 12400) &&
+            !intro.Introducing && intro.Quest == 69090 && intro.Stage == 1, "对白后提交同一任务，接续已登记阶段");
+        intro.End();
+        Check(intro.Introduce(69083, 12500) && !intro.Occupied(false, 12501) &&
+            !intro.Occupied(false, 13800) && !intro.Active, "取消后不带入下一段剧情");
+        Check(AcceptanceWatch.EventQuest(0, 69090) == 69090 && AcceptanceWatch.EventQuest(69083, 69083) == 69083 &&
+            AcceptanceWatch.EventQuest(69083, 69090) == uint.MaxValue && AcceptanceWatch.EventQuest(0, 0) == 0,
+            "原生事件冲突与空事件分别处理");
+        Check(intro.Introduce(69083, 14000) && !intro.Observe(8, 814, [], 14001) && !intro.Active,
+            "更换角色终止接取前对白");
         var watch = new AcceptanceWatch();
         AcceptanceWatch.Slot old = new(8, 2), fresh = new(9, 1);
         Check(!watch.Active && !watch.Watching && watch.Quest == 0, "未启用时无任务");

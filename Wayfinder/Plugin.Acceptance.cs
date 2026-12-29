@@ -8,7 +8,9 @@ namespace Wayfinder;
 public sealed partial class Plugin
 {
     private readonly AcceptanceWatch acceptance = new();
-    private long nextAcceptance;
+    private long nextAcceptance, offerSeen;
+    private uint offerEvent;
+    private bool offerWindow;
     private ICallGateProvider<int>? optionsApi;
     private ICallGateProvider<string, bool, bool>? optionApi;
 
@@ -76,16 +78,72 @@ public sealed partial class Plugin
         // Other plugins can close the offer before the next framework tick.
         lifecycle.RegisterListener(AddonEvent.PostSetup, "JournalAccept", OnAcceptWindow);
         lifecycle.RegisterListener(AddonEvent.PostShow, "JournalAccept", OnAcceptWindow);
+        lifecycle.RegisterListener(AddonEvent.PostRequestedUpdate, "JournalAccept", OnAcceptWindow);
         lifecycle.RegisterListener(AddonEvent.PreHide, "JournalAccept", OnAcceptWindow);
+        lifecycle.RegisterListener(AddonEvent.PreFinalize, "JournalAccept", OnAcceptWindow);
     }
 
     private void OnAcceptWindow(AddonEvent evt, AddonArgs args)
     {
         if (disposed || run.Active || !options.SkipOnAccept || !acceptance.Watching) return;
-        // Observe the displayed title only. Never inspect or press a button.
-        var live = gui.GetAddonByName("JournalAccept");
-        if (!live.IsNull && live.Address == args.Addon.Address)
-            acceptance.Offer(QuestInteraction.OfferTitle(live.Address), Environment.TickCount64);
+        // Daily can close the window before a framework tick or before the
+        // global addon lookup returns it. Copy values inside the callback.
+        var now = Environment.TickCount64;
+        if (evt == AddonEvent.PostSetup)
+        {
+            ForgetOffer();
+            acceptance.ClearOffer();
+        }
+        CaptureOffer(QuestInteraction.OfferTitle(args.Addon.Address), now);
+    }
+
+    private void CaptureOffer(string title, long now)
+    {
+        if (!offerWindow || now - offerSeen > 10000) offerEvent = 0;
+        offerWindow = true;
+        offerSeen = now;
+        var id = QuestInteraction.OfferEvent();
+        if (id != 0) offerEvent = id;
+        acceptance.Offer(title, now);
+    }
+
+    private void ForgetOffer()
+    {
+        offerWindow = false;
+        offerSeen = 0;
+        offerEvent = 0;
+    }
+
+    private void ObserveIntroduction(ushort area, System.Numerics.Vector3 position, long now)
+    {
+        if (!acceptance.Watching || acceptance.Active || !offerWindow) return;
+        if (now - offerSeen > 10000 || WayNavigation.ManualMovement())
+        { ForgetOffer(); return; }
+        if (!dialog.InEvent)
+        {
+            if (now - offerSeen > 1200) ForgetOffer();
+            return;
+        }
+        if (dialog.AcceptanceBlocker() != null) return;
+        var current = QuestInteraction.OfferEvent();
+        if (current == uint.MaxValue || offerEvent == uint.MaxValue ||
+            current != 0 && offerEvent != 0 && current != offerEvent)
+        { ForgetOffer(); return; }
+        var title = acceptance.RecentTitle(now);
+        var native = current != 0 ? current : offerEvent;
+        if (!InMovie && !dialog.OpenDialogue) return;
+        var speaker = dialog.OfferSpeaker();
+        if (native == 0 && title.Length == 0 && speaker.Length == 0) return;
+        var live = reader.Introduction(native, title, area, position, speaker);
+        if (live is not {} intro) { nextAcceptance = now + 200; return; }
+        if (!acceptance.Introduce(intro.Quest.Id, now)) { ForgetOffer(); return; }
+        ForgetOffer();
+        cutscene.Reset();
+        dialog.BindAcceptance(intro.Quest, intro.Issuer, title.Length != 0, now);
+        daily.Poll(now, options.CoordinateDaily, options.Diagnostics);
+        if (options.Diagnostics)
+            log.Information("[WAYFINDER] 接取剧情 {Quest} 在任务登记前开始，标题 {Title}，事件 {Event}，发放人 {Actor}。",
+                intro.Quest.Id, title.Length != 0, native != 0, intro.Issuer.ObjectId != 0);
     }
 
     private void ResetAcceptance()
@@ -96,11 +154,15 @@ public sealed partial class Plugin
             cutscene.Reset();
         }
         acceptance.Reset();
+        ForgetOffer();
         nextAcceptance = 0;
     }
 
-    private void EndAcceptance()
+    private void EndAcceptance(string? reason = null)
     {
+        if (options.Diagnostics && acceptance.Active && reason != null)
+            log.Information("[WAYFINDER] 接取剧情 {Quest} 结束，{Reason}", acceptance.Quest, reason);
+        ForgetOffer();
         acceptance.End();
         dialog.Reset();
         cutscene.Reset();
@@ -125,25 +187,40 @@ public sealed partial class Plugin
             return;
         }
 
+        var visible = dialog.VisibleOffer();
         if (QuestReader.ObserveAcceptance(acceptance, identity.ContentId, area, now))
         {
             if (reader.Accepted(acceptance, area, player.Position) is not { } live)
             { EndAcceptance(); return; }
-            var matched = acceptance.Matched(live.Quest.Name, now);
-            cutscene.Reset();
-            dialog.BindAcceptance(live.Quest, live.Issuer, matched, now);
+            var continued = dialog.CommitAcceptance(live.Quest);
+            var matched = continued || acceptance.Matched(live.Quest.Name, now);
+            ForgetOffer();
+            if (!continued)
+            {
+                cutscene.Reset();
+                dialog.BindAcceptance(live.Quest, live.Issuer, matched, now);
+            }
             daily.Poll(now, options.CoordinateDaily, options.Diagnostics);
             if (options.Diagnostics)
                 log.Information("[WAYFINDER] 新接任务 {Quest} 阶段 {Stage}，接取窗匹配 {Offer}，现场对象 {Issuer}。仅核对本次剧情。",
                     live.Quest.Id, live.Quest.Sequence, matched, live.Issuer.ObjectId != 0);
         }
-        if (!acceptance.Active)
+        if (!acceptance.Active && dialog.Accepting)
         {
-            if (dialog.Accepting) EndAcceptance();
+            dialog.Reset();
+            cutscene.Reset();
+        }
+        if (visible.Length != 0)
+        {
+            if (acceptance.Active && !acceptance.Introducing && !acceptance.ClosingOffer(now))
+                EndAcceptance("已切换到下一次接取。");
+            CaptureOffer(visible, now);
             return;
         }
+        if (!acceptance.Active) ObserveIntroduction(area, player.Position, now);
+        if (!acceptance.Active) return;
         if (!WayNavigation.InputAvailable) return;
-        if (!dialog.Accepting || WayNavigation.ManualMovement()) { EndAcceptance(); return; }
+        if (!dialog.Accepting || WayNavigation.ManualMovement()) { EndAcceptance("玩家移动或停止。"); return; }
         if (InMovie || gui.GameUiHidden)
         {
             if (!options.AutoHandleScenes) { EndAcceptance(); return; }
@@ -155,13 +232,17 @@ public sealed partial class Plugin
         }
         if (dialog.AcceptanceBlocker() is { } blocked)
         {
-            if (blocked == "JournalAccept" && acceptance.ClosingOffer(now)) return;
-            EndAcceptance();
+            if (blocked == "JournalAccept" && (acceptance.Introducing || acceptance.ClosingOffer(now))) return;
+            EndAcceptance(blocked);
             return;
         }
         if (!acceptance.Occupied(dialog.InEvent, now))
         {
-            if (!acceptance.Active) EndAcceptance();
+            if (!acceptance.Active)
+            {
+                dialog.Reset();
+                cutscene.Reset();
+            }
             return;
         }
         // Allow the initial click to be released and settings to be changed.
@@ -180,6 +261,6 @@ public sealed partial class Plugin
         }
         if (movie == CutsceneResult.None) dialog.ResumeDialogue(now);
         var outcome = Talk(now, movie == CutsceneResult.Dialog);
-        if (outcome is DialogState.Finished or DialogState.NeedsUser) EndAcceptance();
+        if (outcome is DialogState.Finished or DialogState.NeedsUser) EndAcceptance(dialog.Status);
     }
 }

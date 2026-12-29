@@ -386,7 +386,7 @@ public sealed partial class Plugin
         Section("坐骑与飞行");
         var mount = prefs.Mount;
         if (ImGui.Checkbox("长途自动骑乘", ref mount)) { prefs.Mount = mount; Save(prefs); }
-        Help("同图至少 50 米或跨区时允许自动上马。可以骑着自己的坐骑启动，允许飞行时也可以在空中启动。MTR 会沿用当前坐骑，抵达时负责降落，下次召唤才按下方设置选择。");
+        Help("同图长途、跨区或优先飞行越过高差时允许自动上马。可以骑着自己的坐骑启动，允许飞行时也可以在空中启动。MTR 会沿用当前坐骑，抵达时负责降落，下次召唤才按下方设置选择。");
         ImGui.BeginDisabled(!mount);
         try
         {
@@ -394,6 +394,14 @@ public sealed partial class Plugin
             var flight = prefs.Flight;
             if (ImGui.Checkbox("允许飞行", ref flight)) { prefs.Flight = flight; Save(prefs); }
             Help("自动飞行需要 MappingTheRealm（MTR）和当前区域的飞行权限。可在卫月插件安装器搜索插件名，检查安装和启用状态。仅使用 Navex 或 vnavmesh 时仍走地面。手动停止后不会在空中强制下马。");
+            ImGui.BeginDisabled(!flight);
+            try
+            {
+                var preferFlight = prefs.PreferFlight;
+                if (ImGui.Checkbox("优先飞行接近目标", ref preferFlight)) { prefs.PreferFlight = preferFlight; Save(prefs); }
+                Help("默认开启。同图距离至少 50 米或高差至少 8 米时，能飞就优先通过 MTR 骑乘飞行，到目标附近落地下马。近距离平地和禁飞区沿用地面寻路顺序。");
+            }
+            finally { ImGui.EndDisabled(); }
         }
         finally { ImGui.EndDisabled(); }
     }

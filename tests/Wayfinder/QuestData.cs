@@ -326,6 +326,18 @@ internal static partial class Program
     private static void DialogueSheets(GameData game, ExcelSheet<Quest> quests)
     {
         VillagerMenus(game, quests.GetRow(69572));
+        var dwarfTask = quests.GetRow(69090);
+        var levelRows = game.Excel.GetSheet<Level>();
+        string? ActorName(uint id) => game.Excel.GetSheet<ENpcResident>().GetRowOrDefault(id)?.Singular.ToString();
+        ExcelSheet<RawRow> TaskSheet(string name) => game.Excel.GetSheet<RawRow>(null, name);
+        var actionSites = QuestReader.Resolve(dwarfTask, 2, levelRows, TaskSheet, ActorName);
+        var emotes = game.Excel.GetSheet<Emote>();
+        Check(QuestReader.FindEmote(dwarfTask, 2, actionSites, levelRows, TaskSheet, ActorName, emotes) is
+            { EmoteId: 6, Name: "加油", Target.BaseId: 1030817 }, "在正确阶段核对动作表和目标发放人");
+        Check(QuestReader.FindEmote(dwarfTask, 1, actionSites, levelRows, TaskSheet, ActorName, emotes) == null &&
+            QuestReader.EmoteInstruction("对消沉的矮人做“加油”的情感动作", "爱操心的矮人") == null &&
+            QuestReader.EmoteInstruction("在聊天频道说加油", "消沉的矮人") == null,
+            "跨阶段、同地图其他人和聊天任务不能触发情感动作");
         QuestAnswers Load(uint id, params string[] required)
         {
             var quest = quests.GetRow(id);

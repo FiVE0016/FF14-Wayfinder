@@ -39,6 +39,12 @@ internal static partial class Program
         Check(WayRoute.Select(default, false, false) == NavigationEngine.None, "没有提供者不请求移动");
         Check(WayRoute.GroundReady(nav) && WayRoute.GroundReady(navex) &&
               !WayRoute.GroundReady(new(idle, default, default)), "MTR 已加载时同样可以优先使用地面引擎");
+        Check(WayRoute.FlightLeg(50, 0, true, true, true) && WayRoute.FlightLeg(10, -8, true, true, true) &&
+            WayRoute.FlightLeg(10, 8, true, true, true) && WayRoute.NeedsGraph(false, false, false, true, true),
+            "同图长途和有明显高差时飞行优先于已就绪的地面寻路");
+        Check(!WayRoute.FlightLeg(49, 0, true, true, true) && !WayRoute.FlightLeg(200, 0, false, true, true) &&
+            !WayRoute.FlightLeg(200, 0, true, false, true) && !WayRoute.FlightLeg(200, 0, true, true, false) &&
+            !WayRoute.FlightLeg(float.NaN, 8, true, true, true), "普通短途、无效距离和关闭骑乘、飞行或优先选项不强制飞行");
         Check(!WayRoute.NeedsGraph(false, false, false, true) && WayRoute.NeedsGraph(false, false, false, false),
               "同图长途有优先地面引擎时不强制 MTR");
         Check(WayRoute.NeedsGraph(true, false, false, true) && WayRoute.NeedsGraph(false, true, false, true) &&

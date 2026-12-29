@@ -77,7 +77,10 @@ public sealed partial class Plugin
             nav.StopForInteraction(now);
             if (!ReadyAfterStop(now)) return;
         }
-        if (!nav.Running && (continuingRide || remote || wet || !nav.GroundLeg && distance >= LongLeg))
+        var preferFlight = !remote && !wet && !nav.Running && !nav.GroundLeg &&
+            WayRoute.FlightLeg(distance, goal.Position.Y - position.Y, options.Mount, options.Flight, options.PreferFlight) &&
+            ride.MayFly;
+        if (!nav.Running && (continuingRide || remote || wet || preferFlight || !nav.GroundLeg && distance >= LongLeg))
         {
             if (identity.ContentId == 0 || crystals.ConfirmPending ||
                 data.GetExcelSheet<TerritoryType>().GetRowOrDefault(goal.Territory) is not { IsPvpZone: false } terrain ||
@@ -129,16 +132,22 @@ public sealed partial class Plugin
                     return;
                 }
             }
-            // Long distance alone does not require the MTR world graph. Both
-            // short walks and long ground rides use the same local priority.
-            if (realm && WayRoute.NeedsGraph(remote, wet, continuingRide, ground))
+            // Prefer a local 3D trip when flying is actually unlocked here.
+            // Ground-only travel retains the user's ordinary provider order.
+            if (realm && WayRoute.NeedsGraph(remote, wet, continuingRide, ground, preferFlight))
             {
                 var mount = options.Mount && (continuingRide || remote || ride.MayMount);
                 var fly = mount && options.Flight && (continuingRide && ride.Flying || remote || ride.MayFly);
                 swimmingRoute = layer == WaterLayer.Open;
                 if (!nav.Launch(goal, !remote, options.Strategy, mount, fly, options.Teleport, now, swim: swimmingRoute))
                 { Stop("移动输入或接口状态发生变化，未提交 MTR 行程。"); return; }
-                passage = new(Transport.Realm, identity.ContentId, zone, goal, now);
+                passage = new(Transport.Realm, identity.ContentId, zone, goal, now)
+                    { PreferredFlight = preferFlight && fly, SeenMount = continuingRide };
+                if (passage.PreferredFlight)
+                {
+                    Note($"优先飞行接近目标 {goal.DataId}，距离 {distance:0} 米，已请求 MTR 同图骑乘、飞行和落地。");
+                    return;
+                }
                 if (swimmingRoute)
                 {
                     Note($"MTR 已请求同图开阔水域三维路径，目标 {goal.DataId}，保留深度，不要求落地。");
@@ -190,7 +199,7 @@ public sealed partial class Plugin
         { Stop("收到手动输入，已交还渡船操作。已确认的船票仍可能生效。"); return; }
         if (WayNavigation.ManualMovement(between))
         { Stop("手动移动或取消，结束本次行程。已交给游戏的传送可能仍会完成。"); return; }
-        if (!between && flags[ConditionFlag.InCombat] && trip.Mode == Transport.Ride &&
+        if (!between && flags[ConditionFlag.InCombat] && (trip.Mode == Transport.Ride || trip.PreferredFlight) &&
             !trip.CrossZone && run.Mode != RouteMode.Lead && !flags[ConditionFlag.Unconscious] &&
             !client.IsPvP && !crystals.ConfirmPending && !trip.FerryActive && identity.ContentId == journeyOwner &&
             zone == client.TerritoryType && !flags[ConditionFlag.BoundByDuty] &&
@@ -337,6 +346,22 @@ public sealed partial class Plugin
                         Note("已确认目标处于开阔水域，改走同图三维路径，不重复交通。");
                         return;
                     }
+                    // A rejected local flight path can fall back once, only
+                    // after an actual provider error. Never restart cancellation.
+                    if (trip.PreferredFlight && !trip.CrossZone && destination && nav.FailedFlight &&
+                        !ride.Flying && !ride.InWater && !ride.Transition && !actor.IsCasting &&
+                        !crystals.ConfirmPending && !ferry.Occupied && selected != null &&
+                        run.Current(selected, reader.ReadProgress(selected)))
+                    {
+                        nav.Stop();
+                        if (nav.Inspect(now, out _, out var groundReady, out _) && groundReady)
+                        {
+                            passage = new(Transport.Ride, identity.ContentId, zone, trip.Target, now)
+                                { Riding = ride.Mounted };
+                            Note("同图飞行路径不可达，已在地面，切换地面骑乘。");
+                            return;
+                        }
+                    }
                     if (!BeginFerry(trip, now)) Stop(reason);
                     return;
                 }
@@ -348,6 +373,9 @@ public sealed partial class Plugin
                     // Once safely on foot in the destination, hand the final walk
                     // back to the preferred engine. Never resubmit a cross-zone leg.
                     if (trip.CrossZone && destination && !taxi && !ride.Mounted && !ride.Flying &&
+                        !(options.PreferFlight && options.Mount && options.Flight && ride.MayFly &&
+                          WayRoute.FlightLeg(Vector3.Distance(position, trip.Target.Position),
+                              trip.Target.Position.Y - position.Y, options.Mount, options.Flight, options.PreferFlight)) &&
                         !ride.Transition && !ride.InWater && !actor.IsCasting && !trip.CanResume(area, position) &&
                         !ferry.Occupied && !crystals.ConfirmPending && selected != null &&
                         run.Current(selected, reader.ReadProgress(selected)) &&

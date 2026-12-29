@@ -5,8 +5,8 @@ using Lumina.Excel.Sheets;
 
 namespace Wayfinder;
 
-// Sample only the small normal-quest ID/sequence list. No Excel reads,
-// object enumeration or interaction until a single new quest is committed.
+// QuestOffer and QuestAccepted can be separated by an entire conversation.
+// Stage zero is local to the offer and never inserted into the journal.
 internal sealed class AcceptanceWatch
 {
     internal readonly record struct Slot(ushort Id, byte Stage);
@@ -17,8 +17,27 @@ internal sealed class AcceptanceWatch
     private Slot current;
     internal bool Watching => scope.Owner != 0;
     internal bool Active => current.Id != 0;
+    internal bool Introducing => Active && current.Stage == 0;
+    internal void ClearOffer() => offer = null;
+    internal string RecentTitle(long now) => offer is { } o && now - o.Time is >= 0 and <= 10000 ? o.Title : "";
+    internal bool Introduce(uint quest, long now)
+    {
+        if (!Watching || Active || quest is <= 0x10000 or > 0x1FFFF ||
+            lastSeen.TryGetValue((ushort)quest, out var seen) && now - seen <= 2000) return false;
+        current = new((ushort)quest, 0);
+        started = now;
+        idle = 0;
+        return true;
+    }
     internal uint Quest => Active ? 0x10000u | current.Id : 0;
     internal byte Stage => current.Stage;
+
+    internal static uint EventQuest(uint a, uint b)
+    {
+        static bool QuestId(uint id) => id is > 0x10000 and <= 0x1FFFF;
+        if (QuestId(a) && QuestId(b) && a != b) return uint.MaxValue;
+        return QuestId(a) ? a : QuestId(b) ? b : 0;
+    }
 
     internal void Reset()
     {
@@ -75,7 +94,7 @@ internal sealed class AcceptanceWatch
             idle = 0;
             return true;
         }
-        if (Active && (!retained || now - started > 180000)) End();
+        if (Active && (!Introducing && !retained || now - started > 180000)) End();
         return false;
     }
 
@@ -109,7 +128,76 @@ internal sealed unsafe partial class QuestReader
     {
         if (!watch.Active || !Valid(position) ||
             data.GetExcelSheet<Quest>().GetRowOrDefault(watch.Quest) is not { } row) return null;
-        var entry = new QuestEntry(watch.Quest, row.Name.ToString(), watch.Stage);
+        return (new QuestEntry(watch.Quest, row.Name.ToString(), watch.Stage), Issuer(row, area, position));
+    }
+
+    private Dictionary<string, List<uint>>? byTitle;
+    private readonly Dictionary<uint, List<uint>> byIssuer = [];
+    internal (QuestEntry Quest, Objective Issuer)? Introduction(uint native, string title, ushort area, Vector3 position, string speaker)
+    {
+        if (!Valid(position) || native == uint.MaxValue) return null;
+        var quests = data.GetExcelSheet<Quest>();
+        var key = QuestInteraction.DisplayTitle(title);
+        if (native == 0 && key.Length == 0 && speaker.Length == 0) return null;
+        if (native == 0 && byTitle == null)
+        {
+            var index = new Dictionary<string, List<uint>>(StringComparer.Ordinal);
+            foreach (var q in quests)
+            {
+                if (q.RowId is <= 0x10000 or > 0x1FFFF || q.Name.IsEmpty) continue;
+                var label = QuestInteraction.DisplayTitle(q.Name.ToString());
+                if (!index.TryGetValue(label, out var list)) index[label] = list = [];
+                list.Add(q.RowId);
+                var id = q.IssuerStart.RowId;
+                if (id == 0) continue;
+                if (!byIssuer.TryGetValue(id, out var sources)) byIssuer[id] = sources = [];
+                sources.Add(q.RowId);
+            }
+            byTitle = index;
+        }
+        List<uint>? candidates = native != 0 ? [native] : byTitle!.GetValueOrDefault(key);
+        // An instant accept can hide the window before its title node is filled.
+        // Only use this path for a captured JournalAccept and a single live
+        // issuer matching the current speaker, never for an ordinary Talk.
+        if (native == 0 && key.Length == 0)
+        {
+            foreach (var obj in objects)
+            {
+                if (obj.ObjectKind != ObjectKind.EventNpc || obj.Name.TextValue != speaker ||
+                    Vector3.DistanceSquared(position, obj.Position) > 3.5f * 3.5f ||
+                    !byIssuer.TryGetValue(obj.BaseId, out var nearby)) continue;
+                if (candidates != null) return null;
+                candidates = nearby;
+            }
+        }
+        if (candidates == null) return null;
+        (QuestEntry, Objective)? result = null;
+        foreach (var id in candidates)
+        {
+            if (quests.GetRowOrDefault(id) is not { } row || row.Name.IsEmpty ||
+                key.Length != 0 && !QuestInteraction.SameTitle(row.Name.ToString(), key) ||
+                !row.IsRepeatable && Completed(id)) continue;
+            var issuer = Issuer(row, area, position);
+            if (native == 0 && key.Length == 0 && (issuer.ObjectId == 0 || issuer.Name != speaker)) continue;
+            if (issuer.ObjectId == 0)
+            {
+                var level = data.GetExcelSheet<Level>().GetRowOrDefault(row.IssuerLocation.RowId);
+                if (level is not {} point || point.Territory.RowId != area ||
+                    Vector3.DistanceSquared(position, new(point.X, point.Y, point.Z)) > 100)
+                {
+                    if (native == 0) continue;
+                }
+                var name = data.GetExcelSheet<ENpcResident>().GetRowOrDefault(row.IssuerStart.RowId)?.Singular.ToString();
+                if (!string.IsNullOrWhiteSpace(name)) issuer = issuer with { Name = name };
+            }
+            if (result != null) return null;
+            result = (new(id, row.Name.ToString(), 0), issuer);
+        }
+        return result;
+    }
+
+    private Objective Issuer(Quest row, ushort area, Vector3 position)
+    {
         var issuer = row.IssuerStart.RowId;
         Objective? found = null;
         if (issuer != 0)
@@ -126,6 +214,6 @@ internal sealed unsafe partial class QuestReader
         }
         // The issuer may disappear as the cutscene begins. This position is
         // only a distance bound; it has no target, handler or navigation role.
-        return (entry, found ?? new(issuer, 0, "", area, position, GoalKind.Unknown, 0, "接取地点"));
+        return found ?? new(issuer, 0, "", area, position, GoalKind.Unknown, 0, "接取地点");
     }
 }

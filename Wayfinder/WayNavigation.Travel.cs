@@ -82,6 +82,8 @@ internal sealed partial class WayNavigation
         return true;
     }
 
+    internal bool FailedFlight => selected == NavigationEngine.Realm && local is { IsFaulted: true };
+
     internal bool MissingFloor => local is { IsFaulted: true } &&
         local.Exception?.GetBaseException().Message.StartsWith("Could not reach ground within ", StringComparison.Ordinal) == true;
 

@@ -27,7 +27,8 @@ internal sealed class Passage(Transport mode, ulong character, ushort origin, Ob
     internal ushort TicketArea { get; set; }
     internal bool Riding { get; set; }
     internal bool Arrived { get; set; }
-    internal bool OwnRide => Mode == Transport.Ride && Riding;
+    internal bool PreferredFlight { get; init; }
+    internal bool OwnRide => Mode == Transport.Ride && Riding || PreferredFlight && SeenMount;
     private long changeAt;
     private RideLeg observed = RideLeg.Ground;
     internal bool Walking { get; private set; }
