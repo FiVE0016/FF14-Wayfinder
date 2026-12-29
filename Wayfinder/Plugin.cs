@@ -218,7 +218,8 @@ public sealed partial class Plugin : IDisposable
     private void StartChecked(RouteMode mode)
     {
         if (selected == null || chosen == 0 || !Matches(selected)) { Stop("请先选择一项已接任务。"); return; }
-        var defer = options.AutoHandleScenes && (InMovie || gui.GameUiHidden);
+        var defer = options.AutoHandleScenes && (InMovie || gui.GameUiHidden) ||
+            mode != RouteMode.Lead && dialog.OpenDialogue && !gui.GameUiHidden && !InMovie;
         if (Unsafe(defer, allowMovie: defer) is { } blocked) { Stop(blocked); return; }
         if (objects.LocalPlayer is not { } player || player.EntityId != owner || zone != client.TerritoryType)
         { Stop("角色或地图已经变化，请重新核对。"); return; }
@@ -241,7 +242,8 @@ public sealed partial class Plugin : IDisposable
             return;
         }
         goals = run.Remaining(current, stamp, reader.ReadObjectives(current, zone, player.Position));
-        if (run.ForMode(mode, goals, zone, player.Position) is not { } target)
+        var target = run.ForMode(mode, goals, zone, player.Position);
+        if (target == null && mode == RouteMode.Lead)
         { RecordGoals(current); Stop(run.Reason(mode, goals, zone, player.Position)); return; }
         var mount = options.Mount && options.MountId != 0 && RideController.Unlocked(options.MountId) &&
             data.GetExcelSheet<Lumina.Excel.Sheets.Mount>().GetRowOrDefault(options.MountId) != null ? options.MountId : 0;
@@ -258,7 +260,9 @@ public sealed partial class Plugin : IDisposable
         sceneGrace = 0;
         run.Start(current, stamp, zone, mode, Environment.TickCount64);
         next = 0;
-        Note(run.Active ? $"启动{ModeName(mode)}，阶段 {current.Sequence}，候选 {target.DataId}，{target.Evidence}。" : run.Status);
+        Note(!run.Active ? run.Status : target != null
+            ? $"启动{ModeName(mode)}，阶段 {current.Sequence}，候选 {target.DataId}，{target.Evidence}。"
+            : $"启动{ModeName(mode)}，阶段 {current.Sequence}，正在从任务栏、地图和现场查找目标。");
     }
 
     private void RecordGoals(QuestEntry quest)
@@ -320,8 +324,12 @@ public sealed partial class Plugin : IDisposable
         var input = dialog.ReadInput();
         if (input == QuestInteraction.InputState.Wait) { pendingInteraction = now + 100; return; }
         if (input == QuestInteraction.InputState.Takeover) { Stop("手动确认或对话操作优先，未发起交互。"); return; }
-        if (!nav.FreeForInteraction(now)) Stop("其他导航占用或状态未明，未接管交互。");
-        else if (!dialog.Begin(quest, goal, now)) Stop(dialog.Status);
+        if (!nav.FreeForInteraction(now))
+        {
+            pendingInteraction = now + 600;
+            Note("等待导航释放，随后自动核对目标。");
+        }
+        else if (!dialog.Begin(quest, goal, now)) Recheck(now, dialog.Status, retry: true);
         else Note(dialog.Status);
     }
 
@@ -330,71 +338,67 @@ public sealed partial class Plugin : IDisposable
             options.SelectOptions, options.AnswerStyle, cinematic, trustedCinematic: !cinematic || cutscene.TrustedDialog,
             allowHidden: options.AutoHandleScenes);
 
-    private void NativeStory(long now)
+    private void Recheck(long now, string reason, bool retry = false)
     {
-        if (selected == null || selected.Id != chosen || !QuestCutscene.CurrentQuest(chosen)) return;
-        if (!dialog.Active)
-        {
-            // A native quest event does not require a map marker. This
-            // placeholder cannot identify, approach or submit an object.
-            dialog.BindMovie(selected, new(0, 0, "", 0, Vector3.Zero, GoalKind.Unknown, 0, ""), now);
-        }
-        if (!InMovie && !dialog.VisibleDialogue) return;
-        var outcome = dialog.Poll(now, options.Advance, false, options.SkipDialogue, options.SelectOptions,
-            options.AnswerStyle, cinematic: true, trustedCinematic: true);
-        if (outcome == DialogState.NeedsUser) Stop(dialog.Status);
-        else Note(dialog.Status);
+        run.Recheck(now, reason, retry);
+        ResetInputs(keepDive: true);
+        next = now + 250;
+        Note(run.Status);
     }
 
-    private bool Movie(long now, bool nativeOnly)
+    // An explicitly started quest can already be mid-conversation. Attach
+    // without clicking an NPC, and always refresh the actual journal first.
+    private void ContinueStory(long now, bool cinematic)
+    {
+        if (now < nextMoviePage || run.Mode == RouteMode.Lead || chosen != run.QuestId ||
+            !QuestCutscene.CurrentQuest(chosen, activeRun: true)) return;
+        nextMoviePage = now + 120;
+        var entry = reader.ReadJournal().FirstOrDefault(q => q.Id == chosen);
+        if (entry == null) return;
+        if (selected?.Sequence != entry.Sequence) dialog.Reset();
+        selected = entry;
+        if (!dialog.BindJourney(entry, run.Locked, now)) return;
+        var outcome = Talk(now, cinematic);
+        if (outcome == DialogState.NeedsUser) Stop(dialog.Status);
+        else
+        {
+            if (outcome == DialogState.Progress && dialog.LastProgress == now) run.DialogProgress(now);
+            Note(dialog.Status);
+        }
+    }
+
+    private bool Movie(long now)
     {
         var ownedBefore = cutscene.OwnsTransfer(chosen);
         var prior = cutscene.Status;
-        var cg = cutscene.Poll(chosen, now, options.Diagnostics, options.SkipCutscenes, nativeOnly);
+        var cg = cutscene.Poll(chosen, now, options.Diagnostics, options.SkipCutscenes, activeRun: true);
         if (cg == CutsceneResult.None) return now < resumeUi;
         if (cg == CutsceneResult.Blocked) { Stop(cutscene.Status); return true; }
         if (nav.Running) nav.Stop();
-        if (cg == CutsceneResult.Dialog)
-        {
-            if (now < nextMoviePage) return true;
-            nextMoviePage = now + 120;
-            if (nativeOnly)
-            {
-                // A queued start is not an interaction. Only the game's current
-                // event may authorize story text, never a reward or an NPC click.
-                if (cutscene.TrustedDialog) NativeStory(now);
-                return true;
-            }
-            if (!dialog.Active && selected != null && run.Locked is { Kind: GoalKind.Visit } visit)
-                dialog.BindMovie(selected, visit, now);
-            var outcome = Talk(now, true);
-            if (outcome == DialogState.Progress && dialog.LastProgress == now) run.DialogProgress(now);
-            if (outcome == DialogState.NeedsUser) Stop(dialog.Status);
-            else Note(dialog.Status);
-        }
+        if (cg == CutsceneResult.Dialog) ContinueStory(now, true);
         else if (cg == CutsceneResult.Ended)
         {
-            if (ownedBefore) sceneGrace = now + 1500;
+            if (ownedBefore) sceneGrace = now + 3000;
             resumeUi = next = now + 550;
             dialogEnd = 0;
             dialog.ResumeAfterScene(now);
-            if (nativeOnly && run.State != Journey.WaitingForUi || run.Locked?.Kind == GoalKind.Visit) dialog.Reset();
             Note(cutscene.Status);
         }
         else if (cutscene.Status.Length > 0 && cutscene.Status != prior) Note(cutscene.Status);
         return true;
     }
 
-    private bool HandleScreen(long now, bool interaction, bool visit)
+    private bool HandleScreen(long now, bool interaction, bool openStory)
     {
         var queued = run.State == Journey.WaitingForUi;
         var hidden = gui.GameUiHidden;
         var movie = InMovie;
         var unreadable = !WayNavigation.InputAvailable;
-        var blocked = hidden || movie || unreadable || queued && dialog.InEvent;
+        var blocked = hidden || movie || unreadable || openStory || queued && dialog.InEvent;
         if (!blocked && !screen.Active && !cutscene.Active) return now < resumeUi;
         if (Unsafe(true, allowMovie: true) is { } reason) { Stop(reason); return true; }
-        var state = screen.Check(now, blocked, options.AutoHandleScenes, journeyOwner, identity.ContentId);
+        var state = screen.Check(now, blocked, options.AutoHandleScenes || !movie && !hidden,
+            journeyOwner, identity.ContentId);
         if (state == UiStep.Cancel || chosen != run.QuestId)
         {
             Stop(!options.AutoHandleScenes ? "过场或界面隐藏时自动处理已关闭。" :
@@ -408,7 +412,7 @@ public sealed partial class Plugin : IDisposable
             Note("等待游戏输入恢复。");
             return true;
         }
-        if ((movie || cutscene.Active) && run.Mode != RouteMode.Lead && Movie(now, !(interaction || visit)))
+        if ((movie || cutscene.Active) && run.Mode != RouteMode.Lead && Movie(now))
             return true;
         if (state == UiStep.Hold)
         {
@@ -419,11 +423,9 @@ public sealed partial class Plugin : IDisposable
                 if (dialog.ResumeDialogue(now)) run.ResumeUi(now);
                 return false;
             }
-            if (queued && !movie && dialog.InEvent && run.Mode != RouteMode.Lead &&
-                now >= resumeUi && now >= nextMoviePage && QuestCutscene.CurrentQuest(chosen))
+            if (openStory && !movie && now >= resumeUi)
             {
-                nextMoviePage = now + 120;
-                NativeStory(now);
+                ContinueStory(now, false);
                 return true;
             }
             if (interaction && hidden) dialog.SuspendDialogue();
@@ -441,6 +443,7 @@ public sealed partial class Plugin : IDisposable
         }
         run.ResumeUi(now);
         if (interaction) dialog.ResumeDialogue(now);
+        else if (dialog.Active) dialog.Reset();
         next = now;
         Note("游戏界面已恢复，重新核对任务和现场对象。");
         return true;
@@ -537,9 +540,8 @@ public sealed partial class Plugin : IDisposable
                 heldOnStart = 0;
                 if (initialMount != 0 && !ride.Mounted && !ride.Flying && !ride.Transition) initialMount = 0;
                 var interaction = run.State == Journey.Verifying && dialog.Active;
-                var visit = run.Mode != RouteMode.Lead && run.Locked is { Kind: GoalKind.Visit } point &&
-                    point.Territory == zone && Vector3.DistanceSquared(actor.Position, point.Position) <= 25;
-                if (WayNavigation.InputAvailable && (interaction || visit || nav.Stopping || pendingInteraction != 0 ||
+                var openStory = !interaction && run.Mode != RouteMode.Lead && dialog.OpenDialogue;
+                if (WayNavigation.InputAvailable && (interaction || openStory || nav.Stopping || pendingInteraction != 0 ||
                     screen.Active || InMovie || gui.GameUiHidden))
                 {
                     var input = dialog.ReadInput();
@@ -551,14 +553,23 @@ public sealed partial class Plugin : IDisposable
                         return;
                     }
                 }
-                if (HandleScreen(now, interaction, visit)) return;
+                if (HandleScreen(now, interaction, openStory)) return;
+                if (run.Mode != RouteMode.Lead && !client.IsPvP && client.IsLoggedIn &&
+                    !flags[ConditionFlag.LoggingOut] && !flags[ConditionFlag.Unconscious] &&
+                    (flags[ConditionFlag.InCombat] || flags[ConditionFlag.Casting] || flags[ConditionFlag.Casting87] ||
+                     ride.Transition || !interaction && dialog.InEvent))
+                {
+                    if (nav.Running) nav.Stop();
+                    Note("正在战斗、读条或切换活动，结束后自动接续当前任务。");
+                    return;
+                }
                 if (run.State == Journey.AwaitProgress && !flags[ConditionFlag.Unconscious] &&
                     client.IsLoggedIn && !flags[ConditionFlag.LoggingOut] && !client.IsPvP &&
                     (flags[ConditionFlag.InCombat] || flags[ConditionFlag.OccupiedInEvent] ||
                      flags[ConditionFlag.OccupiedInQuestEvent] || flags[ConditionFlag.Occupied] ||
                      flags[ConditionFlag.Casting] || flags[ConditionFlag.Casting87]))
                 {
-                    if (run.Expired(now)) Stop("等待当前条件超时，已停止。");
+                    if (run.Expired(now)) Recheck(now, "条件已变化，重新读取任务。");
                     return;
                 }
                 if (Unsafe(run.State == Journey.Verifying, allowMovie: interaction && options.AutoHandleScenes &&
@@ -666,13 +677,13 @@ public sealed partial class Plugin : IDisposable
                         if (now < pendingInteraction) break;
                         pendingInteraction = 0;
                         if (selected == null || step.Goal is not { } waiting || !run.Current(selected, reader.ReadProgress(selected)))
-                            Stop("待交互的任务已变化，未重复操作。");
+                            Recheck(now, "任务已更新，重新读取当前目标。");
                         else Interact(selected, waiting, now);
                         break;
                     }
                     if (dialogEnd != 0)
                     {
-                        if (now - dialogEnd >= 3500) Stop("交互已结束，没有新的任务进度。未重复提交。");
+                        if (now - dialogEnd >= 3500) Recheck(now, "交互已结束，重新核对任务目标。", retry: true);
                         break;
                     }
                     var outcome = Talk(now, false);

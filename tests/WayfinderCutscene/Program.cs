@@ -62,6 +62,48 @@ Check(!CutsceneGate.TrustedDialog(MovieSource.Interaction, false) &&
     "过场交互不能代替对白与剧情选择的独立核验");
 Check(Enum.GetValues<MovieSource>().All(source => !CutsceneGate.TrustedDialog(source, true)),
     "结算一律重新核验交付对象和任务阶段");
+// Observed on CN: after explicitly starting the selected quest, the game
+// exposed only a skip callback. Both event slots, scene and movie were empty.
+const uint selected = 69572;
+Check(game.Excel.GetSheet<Quest>().GetRow(selected).RowId == selected, "国服任务 69572");
+var requested = CutsceneGate.Source(selected, 0, 0, false, activeRun: true);
+Check(requested == MovieSource.ActiveRun && !CutsceneGate.Owns(selected, 0, 0) &&
+    CutsceneGate.Permitted(requested, nativeOnly: true) && CutsceneGate.Permitted(requested, nativeOnly: false),
+    "主动行程可以接续空事件过场，来源与原生事件分开");
+Check(CutsceneGate.TrustedDialog(requested, false) && !CutsceneGate.TrustedDialog(requested, true),
+    "主动行程允许剧情对白和问题，不放行结算");
+Check(CutsceneGate.Source(selected, 0, 0, true, activeRun: true) == MovieSource.ActiveRun &&
+    CutsceneGate.Source(selected, 0, selected, false, activeRun: true) == MovieSource.Native,
+    "主动运行接受当前交互，保留能证实的原生事件");
+Check(!CutsceneGate.Permitted(CutsceneGate.Source(selected, 0, 0, false), nativeOnly: true) &&
+    !CutsceneGate.Permitted(CutsceneGate.Source(selected, 0, 0, false), nativeOnly: false) &&
+    !CutsceneGate.Permitted(MovieSource.Interaction, true) && CutsceneGate.Permitted(MovieSource.Interaction, false),
+    "未启动时不接管未知来源，接取保留原交互条件");
+foreach (var source in new[] {
+    CutsceneGate.Source(selected, selected, selected + 1, true, true),
+    CutsceneGate.Source(selected, selected + 1, 0, false, true),
+    CutsceneGate.Source(0, 0, 0, true, true) })
+    Check(source == MovieSource.Conflict && !CutsceneGate.Permitted(source, false) &&
+        !CutsceneGate.Permitted(source, true) && !CutsceneGate.TrustedDialog(source, false),
+        "主动授权仍拒绝其他任务、冲突和无效任务");
+var observedKey = new MovieKey(selected, -1, 0, 42);
+var observedGate = new CutsceneGate();
+Check(!observedGate.Match(selected, -1, 42, 21, 21, 0) &&
+    !observedGate.TryAnswer(selected, -1, 42, 21, 21, 0, 500), "不确认已存在的窗口");
+Check(!observedGate.TryRequest(observedKey, false, 501) &&
+    !observedGate.TryRequest(observedKey with { Callback = 0 }, true, 600), "关闭跳过或无入口时不请求");
+Check(!observedGate.TryRequest(observedKey, true, 700) && !observedGate.TryRequest(observedKey, true, 1049) &&
+    observedGate.TryRequest(observedKey, true, 1050), "场景 -1 片段 0 时仍等待原生回调稳定");
+Check(!observedGate.Match(selected, -1, 43, 21, 21, 0) && !observedGate.Match(selected, -1, 42, 20, 21, 0) &&
+    !observedGate.Match(selected, 9, 42, 21, 21, 0), "未知场景也必须核对回调、窗口与场景");
+Check(!observedGate.TryAnswer(selected, -1, 42, 21, 21, 0, 1100) &&
+    observedGate.TryAnswer(selected, -1, 42, 21, 21, 0, 1450) &&
+    !observedGate.TryAnswer(selected, -1, 42, 21, 21, 0, 1810), "原生提示核验后只确认一次");
+Check(CutsceneGate.SensitiveQuestion("消耗 500 金币？", "好的", "不用") &&
+    CutsceneGate.SensitiveQuestion("是否继续？", "否", "是") &&
+    CutsceneGate.SensitiveQuestion("确认吗？", "确定", "取消") &&
+    !CutsceneGate.SensitiveQuestion("如何作答？", "我想试试", "还有别的办法吗？"),
+    "普通消费确认、是非按钮与剧情回答分开");
 var key = new MovieKey(quest, 21, 512, 123);
 var gate = new CutsceneGate();
 Check(!gate.TryRequest(key, false, 1000) && !gate.TryRequest(key, false, 3000), "关闭自动跳过");

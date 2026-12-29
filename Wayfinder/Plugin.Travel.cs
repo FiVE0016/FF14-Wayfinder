@@ -223,12 +223,15 @@ public sealed partial class Plugin
             {
                 // Arrival triggers can advance the quest before the route task returns.
                 // Never keep travelling to a stale target. Tick debounces the new stamp.
-                if (!destination)
-                { Stop("途中任务进度已变化，已停止原行程，请重新核对。"); return; }
                 if (!trip.ProgressConfirmed(stamp, now))
                 {
                     trip.AuditAt = now;
                     Note("检测到进度变化，等待稳定确认。");
+                    return;
+                }
+                if (!destination && !trip.FerryActive && !ride.Mounted && !ride.Flying && !ride.Transition)
+                {
+                    Resume(now, progressChanged: true);
                     return;
                 }
                 if (trip.FerryActive || !trip.MayFinishLanding(area, position))
@@ -360,10 +363,10 @@ public sealed partial class Plugin
         return false;
     }
 
-    private void Resume(long now)
+    private void Resume(long now, bool progressChanged = false)
     {
         ResetInputs(keepDive: true);
-        if (!run.Arrive(zone, now)) { Stop("未核实行程归属，已停止。"); return; }
+        if (!run.Arrive(zone, now, progressChanged)) { Stop("未核实行程归属，已停止。"); return; }
         goals = [];
         context = "";
         Note($"已确认抵达 {zone}，换区不计任务进度，重新核对阶段和目标。");

@@ -133,6 +133,44 @@ internal static partial class Program
         HiddenResume();
         ReplyMatching();
         AnswerWindows();
+        JourneyFallback();
+    }
+
+    private static void JourneyFallback()
+    {
+        Check(RequiredItems(69572, 0, 69572, 1, true) && RequiredItems(69572, 69572, 0, 5, true),
+            "交付仅限游戏已放齐且当前事件明确对应的物品");
+        Check(!RequiredItems(69572, 0, 0, 1, true) && !RequiredItems(69572, 69572, 69573, 1, true) &&
+            !RequiredItems(69572, 69572, 0, 0, true) && !RequiredItems(69572, 69572, 0, 6, true) &&
+            !RequiredItems(69572, 69572, 0, 1, false), "拒绝未放齐、事件未知、其他任务冲突和异常的交付");
+        Check(AllowJourney(false, true, false, true, true, false), "主动行程事件号缺失时可继续普通对白");
+        Check(AllowJourney(false, true, false, true, false, true), "主动行程菜单仍须核实内容");
+        Check(!AllowJourney(true, true, false, true, true, false) &&
+            !AllowJourney(false, false, false, true, true, false) &&
+            !AllowJourney(false, true, true, true, true, false) &&
+            !AllowJourney(false, true, false, false, true, false) &&
+            !AllowJourney(false, true, false, true, false, false),
+            "待命接取、任务丢失、其他任务、事件结束和结果窗口均不能借对白权限");
+        var answers = new QuestAnswers();
+        const string prompt = "如何作答？";
+        string[] options = ["仰望星空", "眺望大海"];
+        Check(answers.VisibleReply(options, prompt, 0, out _) < 0 &&
+            answers.VisibleReply(options, prompt, 1, out var a) == 0 &&
+            answers.VisibleReply(options, prompt, 2, out var b) == 1 && a != null && a == b,
+            "缺失脚本时只有明确剧情问题才按可见顺序遵守偏好");
+        Check(answers.VisibleReply(["晴天"], "要说什么？", 0, out _) == 0 &&
+            answers.VisibleReply(options, "", 1, out _) < 0 &&
+            answers.VisibleReply(options, "要继续吗？", 1, out _) < 0 &&
+            answers.VisibleReply(["一样", "一样"], prompt, 1, out _) < 0,
+            "只有剧情题头和完整无重复的回复可用");
+        foreach (var risk in new[] { "是", "否", "取消", "交付物品", "更换职业", "使用500金币", "购买道具",
+            "不可撤销", "确认", "领取奖励", "前往船坞", "放弃任务", "接受任务", "需要费用", "跳过动画" })
+            Check(answers.VisibleReply(["你好", risk], prompt, 1, out _) < 0, $"不代选 {risk}");
+        answers.Read("TEXT_TRIAL_00100_Q1_000_100", prompt);
+        answers.Read("TEXT_TRIAL_00100_A1_000_101", options[0]);
+        answers.Read("TEXT_TRIAL_00100_A1_000_102", options[1]);
+        Check(answers.VisibleReply([options[0], "未知"], prompt, 1, out _) < 0,
+            "不能把现有剧本中的不完整候选当成缺失剧本");
     }
 
     private static void DialogueSettings()

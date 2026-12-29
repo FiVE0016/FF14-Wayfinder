@@ -111,12 +111,20 @@ internal sealed unsafe partial class QuestReader
                 return pending.Select(s => s with { Confidence = 45, Reason = "任务栏和地图标记不一致，等待刷新" }).ToArray();
             pending = linked;
         }
-        // A single ambiguous ToDo may advertise several alternatives. Let the
-        // player decide unless a live objective or map entry narrows it down.
+        // Multiple ordinary interaction candidates still need an exact local
+        // object match. A missing marker alone cannot authorize a remote click.
         if (pending.Length > 1 && !journal && !map)
-            return pending.Select(s => s with { Confidence = Math.Min(s.Confidence, 65), Reason = "多个候选地点，等待任务栏或地图确认" }).ToArray();
+            return pending.Select(s => s with { Confidence = Math.Min(s.Confidence, 65), Reason = "多个候选地点，正在核对现场对象" }).ToArray();
         if (pending.Length == 1 && pending[0].Kind == GoalKind.Visit && (journal || map))
             pending[0] = pending[0] with { Confidence = 86, Reason = "任务标记和本阶段空间触发区重合" };
+        if (pending.Length == 1 || journal || map)
+            for (var i = 0; i < pending.Length; i++)
+            {
+                var site = pending[i];
+                if (site.Kind is GoalKind.Unknown or GoalKind.Special or GoalKind.Fight && site.Confidence is >= 50 and < 75 &&
+                    site.Position != default && Valid(site.Position))
+                    pending[i] = site with { Confidence = 75, Reason = "阶段地点已确定，到达附近后复核任务要求" };
+            }
         return pending;
     }
 }

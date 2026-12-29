@@ -15,6 +15,7 @@ internal sealed unsafe partial class QuestReader(IDataManager data, IObjectTable
     private readonly Dictionary<uint, string> titles = [];
     private (uint Quest, byte Sequence) cached;
     private Site[] cachedSites = [];
+    private Quest? cachedRow;
 
     internal QuestEntry[] ReadJournal()
     {
@@ -79,15 +80,21 @@ internal sealed unsafe partial class QuestReader(IDataManager data, IObjectTable
         if (!active) return [];
         if (cached != (quest.Id, quest.Sequence))
         {
-            if (data.GetExcelSheet<Quest>().GetRowOrDefault(quest.Id) is not { } row) return [];
-            cachedSites = Resolve(row, quest.Sequence, data.GetExcelSheet<Level>(),
-                name => data.GetExcelSheet<Lumina.Excel.RawRow>(null, name),
-                id => data.GetExcelSheet<ENpcResident>().GetRowOrDefault(id)?.Singular.ToString());
-            cachedSites = WithProgressFlags(row, quest.Sequence, cachedSites, name => data.GetFile(name)?.Data);
+            cachedRow = data.GetExcelSheet<Quest>().GetRowOrDefault(quest.Id);
+            cachedSites = [];
+            if (cachedRow is { } row)
+            {
+                cachedSites = Resolve(row, quest.Sequence, data.GetExcelSheet<Level>(),
+                    name => data.GetExcelSheet<Lumina.Excel.RawRow>(null, name),
+                    id => data.GetExcelSheet<ENpcResident>().GetRowOrDefault(id)?.Singular.ToString());
+                cachedSites = WithProgressFlags(row, quest.Sequence, cachedSites, name => data.GetFile(name)?.Data);
+            }
             cached = (quest.Id, quest.Sequence);
         }
         var hints = ReadHints(quest);
-        var sites = Select(cachedSites, hints, variables);
+        var candidates = cachedSites.Length > 0 ? cachedSites :
+            Recover(quest, cachedRow, hints, data.GetExcelSheet<Level>());
+        var sites = Select(candidates, hints, variables);
         List<Objective> result = [];
         foreach (var site in sites)
         {
@@ -132,7 +139,11 @@ internal sealed unsafe partial class QuestReader(IDataManager data, IObjectTable
                 id = actor.GameObjectId;
                 best = actor.Position;
             }
-            if (id != 0) evidence += " · 现场已确认";
+            if (id != 0)
+            {
+                evidence += " · 现场已确认";
+                if (score == 65 && site.Kind is GoalKind.Talk or GoalKind.Interact) score = 84;
+            }
         }
         return new(site.BaseId, id, title, site.Territory, best, site.Kind, score, evidence,
             source is "任务栏" or "地图标记", site.AllRequired, site.ProgressVerified);

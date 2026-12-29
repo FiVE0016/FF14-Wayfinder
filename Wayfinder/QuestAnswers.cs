@@ -225,18 +225,43 @@ internal sealed class QuestAnswers
             return;
         }
         current = null;
-        if (code == 'Q' && (text is "如何作答？" or "要说什么？" or "要说些什么？" or "怎么回答？" ||
-            text.StartsWith("要对", StringComparison.Ordinal) &&
-            (text.EndsWith("说什么？", StringComparison.Ordinal) || text.EndsWith("说些什么？", StringComparison.Ordinal))))
-            groups.Add((row, text, current = []));
+        if (code == 'Q' && StoryPrompt(text)) groups.Add((row, text, current = []));
     }
+
+    internal static bool StoryPrompt(string text) =>
+        text is "如何作答？" or "要说什么？" or "要说些什么？" or "怎么回答？" ||
+        text.StartsWith("要对", StringComparison.Ordinal) &&
+        (text.EndsWith("说什么？", StringComparison.Ordinal) || text.EndsWith("说些什么？", StringComparison.Ordinal));
 
     private static readonly string[] Restricted =
     [
         "金币", "点券", "报酬", "奖励", "支付", "购买", "交付", "交出", "消耗", "买下", "交换",
         "前往", "出发", "传送", "乘坐", "渡船", "进入副本", "参加", "放弃", "取消", "结束任务",
         "退出", "返回", "不再", "稍后", "算了", "离开", "挑战", "开战", "派遣", "交易", "出售",
+        "费用", "花费", "付款", "付费", "付出", "价格", "兑换", "提交", "丢弃", "销毁", "删除", "永久",
+        "不可更改", "不能更改", "无法更改", "无法撤销", "不可撤销", "不可逆", "确认", "确定", "同意", "拒绝",
+        "接受任务", "接取任务", "完成任务", "加入", "转职", "更换职业", "跳过动画", "跳过过场",
     ];
+
+    internal static bool Sensitive(string text) => Restricted.Any(text.Contains) ||
+        text is "是" or "否" or "是的" or "不是" or "好" or "不" or "继续" or "接受";
+
+    // Only an explicit story heading can replace missing script data. Never
+    // use a partial, ambiguous or disabled list to reconstruct a known answer.
+    internal int VisibleReply(string[] names, string prompt, int preference, out Reply? reply)
+    {
+        reply = null;
+        if (!StoryPrompt(prompt) || Sensitive(prompt) || preference is < 0 or > 2 ||
+            names.Length is < 1 or > 16 || preference == 0 && names.Length != 1 ||
+            names.Any(v => string.IsNullOrWhiteSpace(v) || v.Length > 256 || Sensitive(v) ||
+                v.Any(char.IsDigit) || v.Contains('￥') || v.Contains('$')) ||
+            names.Distinct(StringComparer.Ordinal).Count() != names.Length ||
+            groups.Any(g => g.Labels.Any(names.Contains))) return -1;
+        var hash = new HashCode();
+        foreach (var text in names.Order(StringComparer.Ordinal)) hash.Add(text);
+        reply = new(hash.ToHashCode() | int.MinValue, -1);
+        return preference == 2 ? names.Length - 1 : 0;
+    }
 
     internal readonly record struct Reply(int Question, int Start);
     private readonly HashSet<int> submitted = [];
@@ -253,7 +278,7 @@ internal sealed class QuestAnswers
     {
         reply = null;
         if (preference is < 0 or > 2 || values.Length is < 1 or > 16 || preference == 0 && values.Length != 1 ||
-            values.Any(v => string.IsNullOrWhiteSpace(v) || v.Length > 256 || Restricted.Any(v.Contains)) ||
+            values.Any(v => string.IsNullOrWhiteSpace(v) || v.Length > 256 || Sensitive(v)) ||
             values.Distinct(StringComparer.Ordinal).Count() != values.Length) return -1;
         var found = -1;
         Reply? matched = null;

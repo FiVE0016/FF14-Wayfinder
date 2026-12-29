@@ -22,6 +22,20 @@ internal static partial class Program
         DialogueSheets(game, quests);
         StoryScenes(game, quests);
         CheckHints(QuestReader.Resolve(quests.GetRow(65542), 1, levels).Single());
+        var entry = new QuestEntry(65542, "", 1);
+        var row = quests.GetRow(entry.Id);
+        var level = QuestReader.Resolve(row, entry.Sequence, levels).Single().LevelId;
+        var liveLevel = new QuestReader.Hints();
+        liveLevel.Active.Add(level);
+        Check(QuestReader.Select(QuestReader.Recover(entry, null, liveLevel, levels), liveLevel).Single()
+            is { Kind: GoalKind.Unknown, Confidence: 75 }, "任务表缺行时当前任务栏只能授权前往");
+        Check(QuestReader.Recover(entry, row, liveLevel, levels).Single() is { Kind: GoalKind.Talk, Confidence: >= 80 },
+            "缺少静态地点时用当前任务栏与对话监听恢复交互");
+        Check(QuestReader.Recover(entry, quests.GetRow(69572), liveLevel, levels).Length == 0, "拒绝错误任务行");
+        liveLevel.Done.Add(level);
+        Check(QuestReader.Recover(entry, row, liveLevel, levels).Length == 0, "恢复目标也排除已完成地点");
+        Check(QuestReader.Select(QuestReader.Resolve(row, 2, levels), new()).Single() is { Kind: GoalKind.Special, Confidence: 75 },
+            "特殊地点可先前往，不授权普通对话");
 
         var total = 0;
         var stages = 0;

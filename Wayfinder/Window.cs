@@ -190,7 +190,7 @@ public sealed partial class Plugin
         if (context.Length != 0) return context;
         if (run.Active) return run.Status;
         if (run.ForMode(RouteMode.Continuous, goals, zone, position) == null)
-            return run.Reason(RouteMode.Continuous, goals, zone, position);
+            return "可以启动，自动接续剧情并查找目标。";
         return $"已选 · {selected.Name}    {run.Status}";
     }
 
@@ -215,7 +215,8 @@ public sealed partial class Plugin
         if (!ImGui.IsItemHovered()) return;
         var message = selected == null ? "打开任务选择。选择本身不会启动行程。" :
             context != "" ? context :
-            run.ForMode(mode, goals, zone, position) == null ? run.Reason(mode, goals, zone, position) :
+            mode == RouteMode.Lead && run.ForMode(mode, goals, zone, position) == null ?
+                run.Reason(mode, goals, zone, position) :
             mode switch
             {
                 RouteMode.Lead => "只到达目标附近，不点击对象。进入触发区可能推进任务。",
@@ -282,9 +283,9 @@ public sealed partial class Plugin
             ImGui.TextColored(Gold, "连续执行会先到标记处，等任务进度更新后继续。");
         var best = run.Locked ?? standard ?? run.ForMode(RouteMode.Lead, goals, zone, position);
         if (!run.Active && standard == null && best != null)
-            ImGui.TextColored(Gold, "仅可带路 · 到达后手动处理");
-        if (selected != null && goals.Length == 0) ImGui.TextWrapped("未找到本阶段的可靠地点，请对照游戏任务说明。");
-        if (best == null && goals.Length > 0) ImGui.TextWrapped("目前仅提示。请核对自动换区开关、多个候选地点或特殊任务条件。");
+            ImGui.TextColored(Gold, "可先带路，连续执行会根据现场变化继续寻找目标。");
+        if (selected != null && goals.Length == 0) ImGui.TextWrapped("当前没有地点，仍可启动。会接续打开的剧情，并从任务栏、地图与现场查找目标。");
+        if (best == null && goals.Length > 0) ImGui.TextWrapped("连续执行会按当前换区设置核对候选地点和现场对象，目标可用后自动继续。");
         if (best != null && best.Territory != zone)
         {
             ImGui.TextColored(Gold, $"{Region(zone)} → {Region(best.Territory)}");

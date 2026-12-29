@@ -49,28 +49,32 @@ foreach (var invalid in new[] {
 {
     e = Start();
     Check(Step(e, 1600, goals: [invalid]).Intent == Intent.Wait &&
-        Step(e, 3500, goals: [invalid]).Intent == Intent.Wait && !e.Active, $"拒绝错误目标 {invalid}");
+        Step(e, 3500, goals: [invalid]).Intent == Intent.Wait && e.Active && e.Locked == null, $"拒绝错误目标 {invalid}");
 }
 e = Start();
 Check(Step(e, 1300, position: remote).Intent == Intent.Wait, "启动等待");
 Check(Step(e, 1600, position: remote).Intent == Intent.Travel, "距离不够先带路");
 Check(Step(e, 1900, goals: [npc with { ObjectId = 178 }]).Intent == Intent.Wait, "不切换到不同实例");
 Step(e, 3900, goals: [npc with { ObjectId = 178 }]);
-Check(!e.Active, "丢失目标时停止");
+Check(e.Active && e.Locked == null && Step(e, 4900, goals: [npc with { ObjectId = 178 }]).Intent == Intent.Wait,
+    "丢失旧目标后重新规划，先核实新实例");
+Check(Step(e, 5400, goals: [npc with { ObjectId = 178 }]).Intent == Intent.Use, "新目标稳定才接续");
 e = Start();
 Step(e, 1500, position: remote);
 Step(e, 2000, goals: [npc with { ObjectId = 0 }]);
-Check(!e.Active, "停止追踪已离开视野的目标");
+Check(e.Active && e.Locked == null, "离开视野后重新搜索");
 e = Submit();
 for (var i = 1; i <= 18; i++)
     Check(Step(e, 2000 + i * 240).Intent == Intent.Watch, "没有进度变化时禁止重试");
 Step(e, 48000);
-Check(!e.Active && e.State == Journey.Paused, "交互超时停止");
+Check(e.Active && e.State == Journey.Planning && e.Locked == null, "交互超时重新规划");
+Check(Step(e, 48600).Intent == Intent.Wait && Step(e, 51000).Intent == Intent.Wait &&
+    Step(e, 52000).Intent == Intent.Use, "未收到反馈时先等待再尝试普通对话");
 e = Submit();
 e.DialogProgress(44000);
 Check(Step(e, 49000).Intent == Intent.Watch && e.Steps == 0, "已核实的长对白延长等待，不计任务进度");
 Step(e, 90000);
-Check(!e.Active, "对白停止推进后仍须超时");
+Check(e.Active && e.Locked == null && Step(e, 92000).Intent == Intent.Wait, "对白超时不得重复提交旧对白");
 e = Submit();
 foreach (long at in new long[] { 40000, 80000, 120000, 160000 })
 {
@@ -78,7 +82,7 @@ foreach (long at in new long[] { 40000, 80000, 120000, 160000 })
     e.DialogProgress(at);
 }
 Step(e, 182000);
-Check(!e.Active && e.Steps == 0, "对白不可绕过单步骤总时限");
+Check(e.Active && e.State == Journey.Verifying && e.Steps == 0, "有持续对白时长过场不再强制结束，也不算任务进度");
 e = Submit();
 Step(e, 2300, 2);
 Check(Step(e, 2500, 1).Intent == Intent.Watch && e.Steps == 0, "进度变化后回滚不重复提交");
@@ -87,7 +91,7 @@ Step(e, 3500, 2);
 Check(e.Active && e.Steps == 1, "稳定变化计数一次");
 Step(e, 4200, 2);
 Step(e, 6400, 2, [npc with { ObjectId = 999 }]);
-Check(!e.Active, "仅变量变化时禁止对同地点刷新对象重复交互");
+Check(e.Active && e.Locked == null, "仅变量变化时禁止对同地点刷新对象重复交互，保留新目标监听");
 e = Submit();
 Step(e, 2400, 2);
 Step(e, 2800, 2);
@@ -111,7 +115,7 @@ e = Start();
 var visit = npc with { Kind = GoalKind.Visit, ObjectId = 0, DataId = 0 };
 foreach (var t in new[] { 1600, 2200, 3100, 7600 })
     Check(Step(e, t, goals: [visit]).Intent == Intent.Wait, "到达位置不点击");
-Check(!e.Active, "位置触发超时");
+Check(e.Active && e.Locked == null, "等待位置触发时继续查找标记");
 foreach (var done in new[] { false, true })
 {
     e = Submit();
@@ -304,9 +308,9 @@ var stillPending = npc with { AllRequired = true, ProgressVerified = true };
 Step(e, 2400, 2);
 Step(e, 2800, 2);
 Step(e, 3400, 2, [stillPending]);
-Check(Step(e, 5400, 2, [stillPending]).Intent == Intent.Wait && e.State == Journey.Paused &&
-    e.Status.Contains("仍将") && e.Preview([stillPending], 132, npc.Position) == stillPending,
-    "最新名单仍提示同一人时暂停核实，不连续点同一人，保留重启入口");
+Check(Step(e, 5400, 2, [stillPending]).Intent == Intent.Wait && e.State == Journey.Planning &&
+    e.Status.Contains("重新核实") && Step(e, 6000, 2, [stillPending]).Intent == Intent.Wait,
+    "最新名单仍提示同一人时延迟核实，不连续点同一人");
 
 // A single mandatory group can span manual stops and one-step runs. Simulate
 // a tracker which keeps reporting every member after each conversation.
@@ -418,4 +422,28 @@ Step(e, 1500);
 e.ResumeUi(3600);
 Check(Step(e, 3900).Intent == Intent.Wait && Step(e, 4500).Intent == Intent.Use,
     "恢复后需重新等目标稳定才能交互");
+e = Start();
+Check(Step(e, 1800, goals:[]).Intent == Intent.Wait && Step(e, 12000, goals:[]).Intent == Intent.Wait &&
+    Step(e, 14000, goals:[npc], position:remote).Intent == Intent.Travel, "启动时没有地点，迟到标记自动接续");
+e = Start();
+var areaHint = npc with { Confidence = 75, Kind = GoalKind.Special, ObjectId = 0 };
+Check(Step(e, 1600, goals:[areaHint], position:remote).Intent == Intent.Travel &&
+    Step(e, 2200, goals:[areaHint]).Intent == Intent.Wait && e.State == Journey.AwaitProgress,
+    "复杂地点可先前往，不能直接交互");
+Check(Step(e, 3100, goals:[npc]).Intent == Intent.Wait && e.State == Journey.Planning &&
+    Step(e, 4300, goals:[npc]).Intent == Intent.Wait && Step(e, 5000, goals:[npc]).Intent == Intent.Use,
+    "到达后场景对象出现，自动从标记切换为交互");
+e = new();
+e.Start(q, 1, 132, RouteMode.Continuous, 1000, waitForUi:true);
+Check(e.BeginSceneLoad(true, 13, 2500, true) &&
+    !e.CheckSceneLoad(13, 134, q, 1, false, 3900) && e.CheckSceneLoad(13, 134, q, 1, false, 4600) &&
+    e.State == Journey.Planning && e.Steps == 0, "在过场内启动且没有目标时可接续同角色换区");
+e = Start();
+for (ulong stamp = 2; stamp <= 65; stamp++)
+{
+    var t = 1000 + (long)stamp * 1000;
+    Step(e, t, stamp, []);
+    Step(e, t + 450, stamp, []);
+}
+Check(e.Active && e.Steps == 64, "连续执行不会因为累计确认 60 次而停止");
 Console.WriteLine($"PASS WayfinderEngine · {count} 项");

@@ -13,6 +13,36 @@ internal sealed unsafe partial class QuestReader
         Vector3 Position, GoalKind Kind, int Confidence, string Reason, bool AllRequired = false,
         byte CompletionMask = 0, bool ProgressVerified = false);
 
+    // A tracked objective is scoped to this quest and sequence. Map groups
+    // have no sequence, so a map-only entry also needs an exact event link.
+    internal static Site[] Recover(QuestEntry quest, Quest? row, Hints hints, ExcelSheet<Level> levels)
+    {
+        if (quest.Sequence == 0 || row.HasValue && row.Value.RowId != quest.Id) return [];
+        List<Site> sites = [];
+        foreach (var id in hints.Active.Union(hints.Map))
+        {
+            if (id == 0 || hints.Done.Contains(id) || levels.GetRowOrDefault(id) is not { } level ||
+                level.Territory.RowId is 0 or > ushort.MaxValue || level.Type is not (8 or 45 or 49 or 51)) continue;
+            var point = new Vector3(level.X, level.Y, level.Z);
+            if (!Valid(point) || point == default) continue;
+            var actor = level.Object.RowId;
+            var (kind, score, reason) = row is { } valid
+                ? Classify(valid, quest.Sequence, level.Type, actor)
+                : (GoalKind.Unknown, 55, "当前任务栏地点，尚未确认交互");
+            if (!hints.Active.Contains(id) && (hints.Active.Count != 0 ||
+                level.EventId.RowId != quest.Id && kind is not (GoalKind.Talk or GoalKind.TurnIn or GoalKind.Interact))) continue;
+            if (row is { } existing && level.Type is 49 or 51 &&
+                Trigger(existing, quest.Sequence, levels, level, point) is { } trigger)
+            {
+                point = trigger;
+                actor = 0;
+                (kind, score, reason) = (GoalKind.Visit, 86, "当前任务标记与本阶段触发区一致");
+            }
+            sites.Add(new(id, actor, (ushort)level.Territory.RowId, point, kind, score, reason));
+        }
+        return sites.ToArray();
+    }
+
     internal static Site[] Resolve(Quest row, byte sequence, ExcelSheet<Level> levels,
         Func<string, ExcelSheet<RawRow>>? script = null, Func<uint, string?>? npcName = null)
     {

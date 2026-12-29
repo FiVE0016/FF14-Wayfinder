@@ -39,7 +39,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
     private long unverified;
     private Proof verified;
     private HashSet<string>? script;
-    private bool seen, completeSent;
+    private bool seen, completeSent, requestSent;
     private readonly HashSet<int> menus = [];
     private QuestAnswers? answers;
     private int questionRow = -1;
@@ -67,7 +67,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         selected = null;
         started = changed = submitted = closed = 0;
         candidate = last = null;
-        seen = completeSent = false;
+        seen = completeSent = requestSent = false;
         menus.Clear();
         questionRow = -1;
         changedQuestioner = false;
@@ -226,10 +226,15 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         Find("CutSceneSelectString") == null && Blocker() == null &&
         (ReadyDialogue(Find("Talk")) || ReadyDialogue(Find("SelectString")) || ReadyDialogue(Find("SelectIconString")));
 
-    private string? Blocker()
+    internal bool OpenDialogue => InEvent && Blocker(skipRequest: true) == null &&
+        (ReadyDialogue(Find("Talk")) || ReadyDialogue(Find("SelectString")) ||
+         ReadyDialogue(Find("SelectIconString")) || ReadyDialogue(Find("CutSceneSelectString")) ||
+         ReadyDialogue(Find("JournalResult")) || ReadyDialogue(Find("Request")));
+
+    private string? Blocker(bool skipRequest = false)
     {
         foreach (var name in Protected)
-            if (Find(name) != null) return name;
+            if ((!skipRequest || name != "Request") && Find(name) != null) return name;
         return null;
     }
 
@@ -283,7 +288,17 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         quest != 0 && quest == eventId && target is not (0 or 0xE0000000 or ulong.MaxValue) &&
         (owner == target || (owner is 0 or 0xE0000000 && scene == target));
 
-    internal enum Proof { None, Native, Handler, Menu, Script, Cinematic, Continuation, AdjacentQuestion }
+    internal enum Proof { None, Native, Handler, Menu, Script, Cinematic, Continuation, AdjacentQuestion, Journey, Result }
+
+    private static bool OtherQuest(uint id)
+    {
+        var fw = EventFramework.Instance();
+        return fw != null && (DifferentQuest(id, fw->EventState1.EventId.Id) ||
+            DifferentQuest(id, fw->EventState2.EventId.Id));
+    }
+
+    internal static bool AllowJourney(bool accepting, bool current, bool conflict, bool occupied,
+        bool dialogue, bool menu) => !accepting && current && !conflict && occupied && (dialogue || menu);
 
     internal static bool DifferentQuest(uint quest, uint id) =>
         (id >> 16) == 1 && (id & 0xffff) != 0 && id != quest;
@@ -568,7 +583,17 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
     internal bool Active => active != null;
     internal bool AwaitingReply => Active && (dialogue?.AfterReply == true ||
         dialogue?.InBranch == true && InEvent);
-    // Used only for a quest-owned movie triggered by reaching its marked spot.
+    // A user-started journey may attach to a conversation that is already
+    // open. The optional objective is evidence, never an interaction request.
+    internal bool BindJourney(QuestEntry quest, Objective? goal, long now)
+    {
+        if (Accepting || !Current(quest) || OtherQuest(quest.Id)) return false;
+        if (active != null) return active.Id == quest.Id && active.Sequence == quest.Sequence;
+        BindMovie(quest, goal ?? new(0, 0, "", 0, default, GoalKind.Unknown, 0, "主动接续"), now);
+        return true;
+    }
+
+    // Used for an existing quest conversation or a movie at a marked spot.
     internal void BindMovie(QuestEntry quest, Objective visit, long now)
     {
         Reset();
@@ -646,13 +671,20 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         if (input == InputState.Wait) return DialogState.Waiting;
         if (UnsafeScene(cinematic, allowHidden)) return End("进入剧情、转场或战斗，停止自动交互。", true);
         var trusted = cinematic && trustedCinematic;
-        if (!trusted && !Current(quest)) return End("任务阶段已变化，重新核对任务日志。", cinematic);
+        if (OtherQuest(quest.Id)) return End("出现其他任务事件，交还当前操作。", true);
+        var currentQuest = Current(quest);
+        if (!trusted && !currentQuest) return End("任务阶段已变化，重新核对任务日志。", cinematic);
         if (cinematic || !InEvent) questionRow = -1;
         if (Blocker() is { } name)
         {
             questionRow = -1;
             if (dialogue is { AfterReply: true } or { InBranch: true }) dialogue.Break();
-            if (!daily.Wait(name, 0, now, DailyEnabled)) return End($"请手动处理当前窗口（{name}）。", true);
+            if (!daily.Wait(name, 0, now, DailyEnabled))
+            {
+                if (name == "Request" && !Accepting && !cinematic && handIn && !gui.GameUiHidden)
+                    return HandOver(quest, now);
+                return End($"请手动处理当前窗口（{name}）。", true);
+            }
             Status = $"等待 Daily Routines 处理 {name}，WAYFINDER 不代点此窗口。";
             return DialogState.Waiting;
         }
@@ -696,7 +728,7 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         var menu = icon != null || text != null || sceneList != null;
         var plainQuestion = !cinematic && text != null && talk == null;
         if (!plainQuestion && (menu || results != null)) questionRow = -1;
-        if (cinematic && !trusted && menu) return End("未核实过场选项所属任务，请手动选择。", true);
+        if (cinematic && !trusted && menu && Accepting) return End("未核实过场选项所属任务，请手动选择。", true);
         var unit = results != null ? results : sceneList != null ? sceneList : icon != null ? icon : text != null ? text : talk;
         if (!unit->IsReady || unit->RootNode == null || unit->UiFlagsHideCount != 0 || unit->Alpha == 0)
             return DialogState.Waiting;
@@ -736,10 +768,14 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
             changedExternally = true;
         }
         var evidence = "";
-        // A direct interaction may explain a cutscene flag, but only native
-        // quest evidence can authorize its choices. Verify Talk separately.
+        // Prefer native, actor and script evidence. The active fallback may
+        // advance Talk, but a menu still requires an independent match below.
         var proof = trusted ? Proof.Cinematic :
             Scene(quest, goal, menu, !menu && results == null ? (AddonTalk*)talk : null, out evidence, plainQuestion, now);
+        if (proof == Proof.None && AllowJourney(Accepting, currentQuest, false, InEvent || cinematic,
+                talk != null && results == null, menu)) proof = Proof.Journey;
+        if (proof == Proof.None && results != null && !Accepting && !cinematic &&
+            ResultEvidence((AddonJournalResult*)results, quest, goal)) proof = Proof.Result;
         if (proof == Proof.None)
         {
             questionRow = -1;
@@ -894,6 +930,12 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         var question = "";
         if (scene != null && ((AddonCutSceneSelectString*)scene)->TextLabel != null)
             question = NodeText(((AddonCutSceneSelectString*)scene)->TextLabel->AtkTextNode);
+        if (text != null && !Accepting)
+        {
+            var heading = NodeText(text->GetTextNodeById(2));
+            if (QuestAnswers.Sensitive(heading)) return -1;
+            if (QuestAnswers.StoryPrompt(heading)) question = heading;
+        }
         var names = new string[count];
         var hash = new HashCode();
         hash.Add(question);
@@ -908,16 +950,19 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
             disabled |= list->GetItemDisabledState(i);
         }
         fingerprint = hash.ToHashCode();
-        if (proof == Proof.AdjacentQuestion)
-        {
-            if (disabled || text == null || scene != null || icon != null || questionRow < 0) return -1;
-            return answers?.Match(names, question, preference, out reply, questionRow) ?? -1;
-        }
-        if (!Accepting && scene == null && UniqueChoice(quest.Name, names) is >= 0 and var title)
+        if (!Accepting && scene == null && question.Length == 0 && UniqueChoice(quest.Name, names) is >= 0 and var title)
             return list->GetItemDisabledState(title) ? -1 : title;
-        if (!CanReply(disabled, proof)) return -1;
+        if (disabled) return -1;
+        if (proof == Proof.AdjacentQuestion && (text == null || scene != null || icon != null || questionRow < 0))
+            return -1;
+        if (Accepting && proof != Proof.AdjacentQuestion && !CanReply(disabled, proof)) return -1;
         LoadText(quest);
-        return answers?.Match(names, question, preference, out reply) ?? -1;
+        if (answers == null && Accepting) return -1;
+        answers ??= new();
+        var exact = answers.Match(names, question, preference, out reply,
+            proof == Proof.AdjacentQuestion ? questionRow : null);
+        if (exact >= 0 || Accepting || icon != null) return exact;
+        return answers.VisibleReply(names, question, preference, out reply);
     }
 
     private static int PageHash(AddonTalk* talk)
@@ -961,25 +1006,72 @@ internal sealed unsafe class QuestInteraction(IGameGui gui, IObjectTable objects
         return true;
     }
 
+    private bool ResultEvidence(AddonJournalResult* result, QuestEntry quest, Objective goal)
+    {
+        if (Accepting || quest.Sequence != byte.MaxValue || !Current(quest) || OtherQuest(quest.Id) ||
+            !InEvent || Find("JournalResult") != (AtkUnitBase*)result || string.IsNullOrWhiteSpace(quest.Name)) return false;
+        var fw = EventFramework.Instance();
+        if (fw != null && (fw->EventState1.EventId.Id == quest.Id || fw->EventState2.EventId.Id == quest.Id))
+            return true;
+        var title = Normalize(quest.Name);
+        if (NodeText(result->AtkTextNode250) == title || NodeText(result->AtkTextNode258) == title) return true;
+        return goal.Kind == GoalKind.TurnIn && goal.DataId != 0 &&
+            Data?.GetExcelSheet<QuestRow>().GetRowOrDefault(quest.Id) is { } row &&
+            row.TargetEnd.RowId == goal.DataId && Scene(quest, goal, false, null, out _, false, 0) != Proof.None;
+    }
+
     private bool Complete(AddonJournalResult* result, QuestEntry quest, Objective goal)
     {
-        if (goal.Kind != GoalKind.TurnIn || quest.Sequence != byte.MaxValue || Data == null ||
+        if (!ResultEvidence(result, quest, goal) || Data == null ||
             Data.GetExcelSheet<QuestRow>().GetRowOrDefault(quest.Id) is not { } row ||
-            row.TargetEnd.RowId != goal.DataId || row.Name.ToString() != quest.Name ||
-            !Current(quest) || Scene(quest, goal, false, null, out _, false, 0) == Proof.None) return false;
+            row.Name.ToString() != quest.Name) return false;
         foreach (var optional in row.OptionalItemReward)
             if (optional.RowId != 0) return false;
         foreach (var quantity in row.OptionalItemCountReward)
             if (quantity != 0) return false;
-        var button = result->CompleteButton;
+        return PressButton((AtkUnitBase*)result, result->CompleteButton);
+    }
+
+    internal static bool RequiredItems(uint quest, uint first, uint second, int count, bool ready) =>
+        ready && quest is > 0x10000 and <= 0x1FFFF && count is >= 1 and <= 5 &&
+        (first == quest || second == quest) && !DifferentQuest(quest, first) && !DifferentQuest(quest, second);
+
+    // No inventory selection. The game itself must already have accepted all
+    // requested items and enabled this specific quest's Hand Over button.
+    private DialogState HandOver(QuestEntry quest, long now)
+    {
+        var window = Find("Request");
+        var fw = EventFramework.Instance();
+        if (fw == null || !Current(quest) || !InEvent || !ReadyDialogue(window) || Blocker(true) != null ||
+            Find("JournalResult") != null || Find("SelectString") != null || Find("SelectIconString") != null ||
+            Find("CutSceneSelectString") != null || Find("Talk") != null)
+            return End("物品窗口归属不明确，请手动交付。", true);
+        var request = (AddonRequest*)window;
+        var button = request->HandOverButton;
+        if (requestSent) return now - submitted <= 4500 ? DialogState.Waiting : End("物品窗口未关闭，未重复提交。", true);
+        if (!RequiredItems(quest.Id, fw->EventState1.EventId.Id, fw->EventState2.EventId.Id,
+                request->EntryCount, button != null && button->IsEnabled))
+            return End("物品未放齐或无法确认任务，请手动放入并核对。", true);
+        var current = ("Request", HashCode.Combine(window->Id, request->EntryCount));
+        if (candidate != current) { candidate = current; changed = now; return DialogState.Waiting; }
+        if (!Stable(false, now - changed, now - submitted)) return DialogState.Waiting;
+        requestSent = seen = true;
+        submitted = now;
+        if (!PressButton(window, button)) return End("物品交付按钮暂不可用。", true);
+        Status = "已提交本任务已放齐的物品，等待游戏反馈。";
+        return DialogState.Progress;
+    }
+
+    private static bool PressButton(AtkUnitBase* window, AtkComponentButton* button)
+    {
         if (button == null || !button->IsEnabled || button->OwnerNode == null ||
             !button->OwnerNode->AtkResNode.IsVisible()) return false;
         var ev = button->OwnerNode->AtkResNode.AtkEventManager.Event;
         for (var i = 0; ev != null && i < 16; i++, ev = ev->NextEvent)
         {
-            if (ev->Listener != (AtkEventListener*)result ||
+            if (ev->Listener != (AtkEventListener*)window ||
                 ev->State.EventType is not (AtkEventType.ButtonClick or AtkEventType.MouseClick)) continue;
-            result->ReceiveEvent(ev->State.EventType, (int)ev->Param, ev, null);
+            window->ReceiveEvent(ev->State.EventType, (int)ev->Param, ev, null);
             return true;
         }
         return false;

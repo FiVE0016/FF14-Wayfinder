@@ -56,7 +56,7 @@ public sealed partial class Plugin
         }
         Section("对话与剧情");
         Toggle("过场或界面隐藏时自动处理", options.AutoHandleScenes, static (s,v) => s.AutoHandleScenes = v,
-            "过场按下方选项处理。仅游戏界面隐藏或无法确认过场归属时先等待，恢复后核实任务再继续。不会强制跳过动画或恢复游戏界面。");
+            "主动执行时可从正在播放的过场开始。缺少事件编号也按下方选项处理。界面隐藏时接续可见对白，恢复后重新核对进度。");
         Toggle("关闭窗口后继续执行", options.KeepRunningWhenHidden, static (s,v) => s.KeepRunningWhenHidden = v,
             "开启后点右上角 × 只隐藏 WAYFINDER。输入 /wf 可重新打开，/wf stop 随时停止。关闭本项后点 × 会停止当前行程。");
         Toggle("智能接取任务时跳过一切", options.SkipOnAccept, static (s,v) => s.SkipOnAccept = v,

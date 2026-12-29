@@ -11,7 +11,7 @@ using Lumina.Text.ReadOnly;
 namespace Wayfinder;
 
 internal enum CutsceneResult { None, Waiting, Dialog, Blocked, Ended }
-internal enum MovieSource { Unknown, Native, Interaction, Conflict }
+internal enum MovieSource { Unknown, Native, Interaction, Conflict, ActiveRun }
 
 // A skip callback is observed, never created. Its address is only an identity
 // token between frames. The live pointer always comes from UIInputModule.
@@ -29,12 +29,15 @@ internal sealed class CutsceneGate
     private uint dialog;
     private int choice;
 
-    internal static MovieSource Source(uint quest, uint first, uint second, bool interaction)
+    internal static MovieSource Source(uint quest, uint first, uint second, bool interaction, bool activeRun = false)
     {
         static bool Other(uint id, uint expected) => id is > 0x10000 and < 0x20000 && id != expected;
         if (quest is <= 0x10000 or >= 0x20000 || Other(first, quest) || Other(second, quest))
             return MovieSource.Conflict;
         if (quest == first || quest == second) return MovieSource.Native;
+        // Explicitly starting the selected quest supplies consent even when
+        // both CN event slots are empty. It never supplies a native event ID.
+        if (activeRun) return MovieSource.ActiveRun;
         return interaction ? MovieSource.Interaction : MovieSource.Unknown;
     }
 
@@ -44,7 +47,15 @@ internal sealed class CutsceneGate
     // A verified interaction can request the game's skip prompt. It is not
     // permission to answer a story question or submit a reward window.
     internal static bool TrustedDialog(MovieSource source, bool reward)
-        => source == MovieSource.Native && !reward;
+        => !reward && source is MovieSource.Native or MovieSource.ActiveRun;
+
+    internal static bool Permitted(MovieSource source, bool nativeOnly) =>
+        source is MovieSource.Native or MovieSource.ActiveRun || !nativeOnly && source == MovieSource.Interaction;
+
+    internal static bool SensitiveQuestion(string title, string first, string second) =>
+        title.Contains("金币") || title.Contains("支付") || title.Contains("购买") || title.Contains("消耗") ||
+        title.Contains("费用") || title.Contains("交换") || title.Contains("交付") ||
+        (first.Trim(), second.Trim()) is ("是", "否") or ("否", "是") or ("确定", "取消") or ("取消", "确定");
 
     internal static int Yes(string prompt, string first, string second)
     {
@@ -128,7 +139,7 @@ internal sealed unsafe class QuestCutscene(IGameGui gui, ICondition flags, IPlug
     internal bool Active => task != 0;
     private uint task;
     internal bool OwnsTransfer(uint quest) => task != 0 && task == quest &&
-        reported is { Source: MovieSource.Native or MovieSource.Interaction };
+        reported is { } prior && CutsceneGate.Permitted(prior.Source, nativeOnly: false);
     private long started, next, answeredAt;
     private (MovieSource Source, bool Entry)? reported;
     private bool diagnostics;
@@ -163,10 +174,12 @@ internal sealed unsafe class QuestCutscene(IGameGui gui, ICondition flags, IPlug
         return CutsceneResult.Dialog;
     }
 
-    internal static bool CurrentQuest(uint id)
+    internal static bool CurrentQuest(uint id, bool activeRun = false)
     {
         var fw = EventFramework.Instance();
-        return fw != null && CutsceneGate.Owns(id, fw->EventState1.EventId.Id, fw->EventState2.EventId.Id);
+        var source = CutsceneGate.Source(id, fw == null ? 0 : fw->EventState1.EventId.Id,
+            fw == null ? 0 : fw->EventState2.EventId.Id, false, activeRun);
+        return CutsceneGate.TrustedDialog(source, false);
     }
 
     private static uint MovieId()
@@ -201,7 +214,19 @@ internal sealed unsafe class QuestCutscene(IGameGui gui, ICondition flags, IPlug
             ? index : -1;
     }
 
-    internal CutsceneResult Poll(uint quest, long now, bool diagnosticLog, bool skipEnabled = true, bool nativeOnly = false)
+    private static bool SensitiveMenu(AtkUnitBase* box, string heading)
+    {
+        var menu = &((AddonSelectString*)box)->PopupMenu.PopupMenu;
+        if (menu->EntryCount != 2) return CutsceneGate.SensitiveQuestion(heading, "", "");
+        if (menu->List == null || menu->List->GetItemCount() != 2 || menu->EntryNames == null ||
+            menu->EntryNames[0].Value == null || menu->EntryNames[1].Value == null) return true;
+        return CutsceneGate.SensitiveQuestion(heading,
+            MemoryHelper.ReadSeStringNullTerminated((nint)menu->EntryNames[0].Value).TextValue,
+            MemoryHelper.ReadSeStringNullTerminated((nint)menu->EntryNames[1].Value).TextValue);
+    }
+
+    internal CutsceneResult Poll(uint quest, long now, bool diagnosticLog, bool skipEnabled = true,
+        bool nativeOnly = false, bool activeRun = false)
     {
         diagnostics = diagnosticLog;
         if (!flags[ConditionFlag.WatchingCutscene] && !flags[ConditionFlag.WatchingCutscene78] &&
@@ -227,7 +252,9 @@ internal sealed unsafe class QuestCutscene(IGameGui gui, ICondition flags, IPlug
         uint second = fw == null ? 0 : fw->EventState2.EventId.Id;
         // Observe the hand-off even while the native event slots are still
         // populated. The slots can clear before the skip entry becomes ready.
-        var source = CutsceneGate.Source(quest, first, second, fw != null && OwnsInteraction?.Invoke(quest, now) == true);
+        var scene = fw == null ? (short)-1 : fw->Scene;
+        var source = CutsceneGate.Source(quest, first, second,
+            fw != null && OwnsInteraction?.Invoke(quest, now) == true, activeRun);
         var agent = AgentCutscene.Instance();
         var ui = UIModule.Instance();
         var input = ui == null ? null : ui->GetUIInputModule();
@@ -238,12 +265,14 @@ internal sealed unsafe class QuestCutscene(IGameGui gui, ICondition flags, IPlug
         if (diagnostics && changed)
         {
             log.Information("[WAYFINDER] 任务 {Quest} 过场归属 {Source}，事件 {First}/{Second}，场景 {Scene}，片段 {Movie}，原生跳过入口 {Entry}，自动跳过 {Enabled}。",
-                quest, source, first, second, fw == null ? -1 : fw->Scene, MovieId(), canRequest, skipEnabled);
+                quest, source, first, second, scene, MovieId(), canRequest, skipEnabled);
         }
         if (source == MovieSource.Conflict) return Block("检测到其他任务事件，未操作当前过场。");
-        if (nativeOnly && source != MovieSource.Native)
+        if (nativeOnly && !CutsceneGate.Permitted(source, nativeOnly))
             return Report("等待游戏核实所选任务的过场，未接管其他事件。");
-        if (Find("SelectYesno") != null || Find("SelectOk") != null || Find("SelectYesNo") != null)
+        if (Find("SelectYesno") != null || Find("SelectOk") != null || Find("SelectYesNo") != null ||
+            activeRun && (Find("Shop") != null || Find("Trade") != null || Find("InputNumeric") != null ||
+                Find("SelectString2") != null || Find("SelectIconString2") != null))
             return Block("过场中出现其他确认窗口，已交还操作。");
         var modal = Find("Request") != null ? "Request" : Find("RequestItem") != null ? "RequestItem" :
             Find("JournalAccept") != null ? "JournalAccept" : null;
@@ -278,22 +307,26 @@ internal sealed unsafe class QuestCutscene(IGameGui gui, ICondition flags, IPlug
                 return Report("已有跳过提示，等待 Daily Routines 处理，WAYFINDER 不代为确认。");
             if (heading == "确定要跳过动画吗？") return Block("出现其他动画提示，未确认。");
             if (heading != CutsceneGate.Prompt && !pending && (agent == null || agent->SkipDialogAddonId == 0))
-                return source == MovieSource.Native ? Dialog(source) : Block("未核实过场选项所属任务，请手动选择。");
+            {
+                if (activeRun && (options || SensitiveMenu(box, heading)))
+                    return Block("已有确认、消费或重叠窗口，未自动选择。");
+                return CutsceneGate.TrustedDialog(source, false) ? Dialog(source) : Block("未核实过场选项所属任务，请手动选择。");
+            }
             if (gate.Answered && now - answeredAt < 1500) return CutsceneResult.Waiting;
-            if (!skipEnabled || !pending || agent == null || options || fw == null ||
-                source == MovieSource.Unknown || !gate.SameMovie(MovieId()))
+            if (!skipEnabled || !pending || agent == null || options ||
+                !CutsceneGate.Permitted(source, nativeOnly) || !gate.SameMovie(MovieId()))
                 return Block("已有其他选项或过场归属改变，未代为确认。");
             var callback = (nint)agent->SkipCallback;
             var index = ReadChoice(box, heading);
-            if (!gate.Match(quest, fw->Scene, callback, agent->SkipDialogAddonId, box->Id, index))
+            if (!gate.Match(quest, scene, callback, agent->SkipDialogAddonId, box->Id, index))
             {
                 if (diagnostics)
                     log.Information("[WAYFINDER] 任务 {Quest} 跳过核验未通过，场景一致 {Scene}，入口一致 {Entry}，原生窗口 {Expected}，当前窗口 {Visible}，标题一致 {Heading}，确认项 {Index}。",
-                        quest, fw->Scene == gate.Key.Scene, callback == gate.Key.Callback, agent->SkipDialogAddonId,
+                        quest, scene == gate.Key.Scene, callback == gate.Key.Callback, agent->SkipDialogAddonId,
                         box->Id, heading == CutsceneGate.Prompt, index);
                 return Block("跳过窗口的来源、标题或选项不匹配，未确认。");
             }
-            if (!gate.TryAnswer(quest, fw->Scene, callback, agent->SkipDialogAddonId, box->Id, index, now))
+            if (!gate.TryAnswer(quest, scene, callback, agent->SkipDialogAddonId, box->Id, index, now))
                 return Report("已核实跳过提示，等待窗口稳定。");
             answeredAt = now;
             AtkValue value = new() { Type = AtkValueType.Int, Int = index };
@@ -304,10 +337,10 @@ internal sealed unsafe class QuestCutscene(IGameGui gui, ICondition flags, IPlug
         if (agent != null && agent->SkipDialogAddonId != 0) return Report("游戏正在处理过场窗口。");
         if (gate.Answered && now - answeredAt < 800) return CutsceneResult.Waiting;
         if (options)
-            return source == MovieSource.Native ? Dialog(source) : Block("未核实过场选项所属任务，请手动选择。");
-        if (skipEnabled && canRequest && source != MovieSource.Unknown && fw != null)
+            return CutsceneGate.TrustedDialog(source, false) ? Dialog(source) : Block("未核实过场选项所属任务，请手动选择。");
+        if (skipEnabled && canRequest && CutsceneGate.Permitted(source, nativeOnly))
         {
-            var key = new MovieKey(quest, fw->Scene, MovieId(), (nint)entry);
+            var key = new MovieKey(quest, scene, MovieId(), (nint)entry);
             if (gate.Key != key) defer = DailyEnabled?.Invoke("AutoCutsceneSkip") == true;
             if (gate.TryRequest(key, true, now, defer))
             {
