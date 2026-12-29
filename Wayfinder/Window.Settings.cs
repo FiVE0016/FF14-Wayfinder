@@ -59,8 +59,12 @@ public sealed partial class Plugin
             "主动执行时可从正在播放的过场开始。缺少事件编号也按下方选项处理。界面隐藏时接续可见对白，恢复后重新核对进度。");
         Toggle("关闭窗口后继续执行", options.KeepRunningWhenHidden, static (s,v) => s.KeepRunningWhenHidden = v,
             "开启后点右上角 × 只隐藏 WAYFINDER。输入 /wf 可重新打开，/wf stop 随时停止。关闭本项后点 × 会停止当前行程。");
-        Toggle("智能接取任务时跳过一切", options.SkipOnAccept, static (s,v) => s.SkipOnAccept = v,
-            "待命时也监听接取窗口，关闭 WAYFINDER 后仍生效。点接取后立即按下方设置处理本次对白、可跳过的动画和剧情回复，无需等任务写入日志。不代接任务、不带路、不交付或付款。");
+        Toggle("接取任务后立刻开始做接取的任务", options.StartOnAccept, static (s,v) => s.StartOnAccept = v,
+            "默认开启。待命时确认新接到一项普通任务，接取剧情结束后自动选中它并连续执行，沿用当前传送和费用设置。手动接取也生效，输入 /wf stop 可停止。");
+        Toggle("接取任务后自动跳过一切", options.SkipOnAccept, static (s,v) => s.SkipOnAccept = v,
+            "开启时优先按下方的对话、跳过动画和选项设置处理接取剧情。关闭后可单独使用正常翻页。");
+        Toggle("自动进行接取阶段的剧情", options.AdvanceOnAccept, static (s,v) => s.AdvanceOnAccept = v,
+            "默认开启。关闭接取时跳过后，按每页字数留出阅读时间，正常播放动画，选项沿用下方回复偏好。两项都关闭则自行翻页。");
         Toggle("自动进行对话", options.Advance, static (s,v) => s.Advance = v,
             "执行任务时，按正常节奏推进已核实的对白。关闭后仍会与目标互动。想自己翻页，请同时关闭快速跳过。");
         Toggle("自动跳过所有对话", options.SkipDialogue, static (s,v) => s.SkipDialogue = v,
@@ -102,7 +106,7 @@ public sealed partial class Plugin
             "记录任务编号、步骤、交互和等待原因。不写入角色名、完整对白和账号。");
         ImGui.Spacing();
         ImGui.PushStyleColor(ImGuiCol.Text, Quiet);
-        try { ImGui.TextWrapped("仅带路时不处理剧情。接取时的自动处理只持续到本次交互结束。"); }
+        try { ImGui.TextWrapped("仅带路时不处理剧情。接取时跳过剧情和接取后连续执行可分别开启。"); }
         finally { ImGui.PopStyleColor(); }
     }
 

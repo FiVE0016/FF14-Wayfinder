@@ -12,7 +12,42 @@ internal sealed class AcceptanceWatch
     internal readonly record struct Slot(ushort Id, byte Stage);
     private readonly Dictionary<ushort, long> lastSeen = [];
     private (ulong Owner, ushort Area) scope;
-    private long sampled, started, idle;
+    private long sampled, started, idle, baselineAt, readySince;
+    private long lastPage;
+    internal void Reading(long when)
+    {
+        if (Active && when >= started) lastPage = when;
+    }
+    private bool registered;
+    internal void Unavailable(long now)
+    {
+        // A missing player or journal is not a fresh login or an acceptance.
+        // Retain only a short, already confirmed handoff. Never act in the gap.
+        if (PendingStart == 0 || now - sampled is < 0 or > 2000) { Reset(); return; }
+        registered = false;
+        readySince = 0;
+    }
+
+    // A newly registered quest outlives the introductory dialogue. Clearing
+    // the dialogue must never make an old quest eligible for a second start.
+    internal uint PendingStart { get; private set; }
+    internal void CancelStart()
+    {
+        PendingStart = 0;
+        readySince = 0;
+    }
+
+    internal uint TakeStart(long now, bool free)
+    {
+        if (PendingStart == 0) return 0;
+        if (!registered || !free) { readySince = 0; return 0; }
+        if (readySince == 0) readySince = now;
+        if (now - readySince < 150) return 0;
+        var id = PendingStart;
+        CancelStart();
+        return id;
+    }
+
     private (string Title, long Time)? offer;
     private Slot current;
     internal bool Watching => scope.Owner != 0;
@@ -44,6 +79,7 @@ internal sealed class AcceptanceWatch
         lastSeen.Clear();
         scope = default;
         sampled = 0;
+        CancelStart();
         End();
     }
 
@@ -51,7 +87,7 @@ internal sealed class AcceptanceWatch
     {
         current = default;
         offer = null;
-        started = idle = 0;
+        started = idle = lastPage = 0;
     }
 
     internal void Offer(string title, long now)
@@ -62,25 +98,35 @@ internal sealed class AcceptanceWatch
     internal bool Matched(string name, long now) => offer is { } recent &&
         now - recent.Time is >= 0 and <= 2000 && QuestInteraction.SameTitle(recent.Title, name);
 
-    internal bool Observe(ulong owner, ushort area, ReadOnlySpan<Slot> slots, long now)
+    internal bool Observe(ulong owner, ushort area, ReadOnlySpan<Slot> slots, long now,
+        bool autoStart = false, bool offerSeen = false)
     {
         if (owner == 0 || area == 0) { Reset(); return false; }
         var baseline = scope != (owner, area) || now - sampled is < 0 or > 2000;
         scope = (owner, area);
         sampled = now;
-        if (baseline) lastSeen.Clear();
+        if (baseline) { lastSeen.Clear(); baselineAt = now; }
         var count = 0;
         var fresh = default(Slot);
         var retained = false;
+        registered = false;
         foreach (var slot in slots)
         {
             if (slot.Id == 0 || slot.Stage == 0) continue;
             if (slot == current) retained = true;
+            if ((0x10000u | slot.Id) == PendingStart) registered = true;
             // A brief empty slot or zero sequence during journal refresh
             // must not turn a previously tracked quest into an acceptance.
             if (!lastSeen.TryGetValue(slot.Id, out var seen) || now - seen > 2000)
             { fresh = slot; count++; }
             lastSeen[slot.Id] = now;
+        }
+        if (!autoStart || count != 0 || baseline) CancelStart();
+        if (!registered && PendingStart != 0)
+        {
+            readySince = 0;
+            if (!lastSeen.TryGetValue((ushort)PendingStart, out var last) || now - last > 2000)
+                CancelStart();
         }
         if (baseline || count > 1)
         {
@@ -89,12 +135,20 @@ internal sealed class AcceptanceWatch
         }
         if (count == 1)
         {
+            // During login or zoning the journal can populate a frame late.
+            // Only a real offer can bypass that initial settling interval.
+            if (autoStart && (now - baselineAt >= 2000 || offerSeen ||
+                Introducing && current.Id == fresh.Id))
+            {
+                PendingStart = 0x10000u | fresh.Id;
+                registered = true;
+            }
             current = fresh;
             started = now;
             idle = 0;
             return true;
         }
-        if (Active && (!Introducing && !retained || now - started > 180000)) End();
+        if (Active && (!Introducing && !retained || now - Math.Max(started, lastPage) > 180000)) End();
         return false;
     }
 
@@ -113,15 +167,16 @@ internal sealed class AcceptanceWatch
 
 internal sealed unsafe partial class QuestReader
 {
-    internal static bool ObserveAcceptance(AcceptanceWatch watch, ulong owner, ushort area, long now)
+    internal static bool ObserveAcceptance(AcceptanceWatch watch, ulong owner, ushort area, long now,
+        bool autoStart, bool offerSeen)
     {
         var manager = QuestManager.Instance();
-        if (manager == null) { watch.Reset(); return false; }
+        if (manager == null) { watch.Unavailable(now); return false; }
         var journal = manager->NormalQuests;
         Span<AcceptanceWatch.Slot> slots = stackalloc AcceptanceWatch.Slot[journal.Length];
         var i = 0;
         foreach (ref readonly var entry in journal) slots[i++] = new(entry.QuestId, entry.Sequence);
-        return watch.Observe(owner, area, slots, now);
+        return watch.Observe(owner, area, slots, now, autoStart, offerSeen);
     }
 
     internal (QuestEntry Quest, Objective Issuer)? Accepted(AcceptanceWatch watch, ushort area, Vector3 position)

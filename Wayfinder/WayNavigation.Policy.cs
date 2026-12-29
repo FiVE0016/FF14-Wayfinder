@@ -102,6 +102,36 @@ namespace Wayfinder
             return target + new Vector3(MathF.Cos(angle) * radius, 0, MathF.Sin(angle) * radius);
         }
 
+        // The approach point is a pathfinding request, never a replacement
+        // objective. Prefer walking closer, then try either side of a counter.
+        internal static Vector3? NextStand(Vector3 player, Vector3 target, Vector3 origin, ref int index)
+        {
+            ReadOnlySpan<int> turns = [0, 1, -1, 2, -2, 3, -3, 4];
+            if (index < 0 || !Valid(player, target, 1) || !Valid(origin, target, 1)) return null;
+            // Recomputing the bearing after every move folds negative turns
+            // back onto the same side. Keep the first bearing for this pass.
+            var offset = origin - target;
+            while (index < turns.Length)
+            {
+                var turn = turns[index++];
+                var angle = MathF.Atan2(offset.Z, offset.X) + turn * (MathF.PI / 4);
+                var radius = turn == 0 ? 1.15f : Math.Abs(turn) == 1 ? 1.65f : 2.25f;
+                var candidate = target + new Vector3(MathF.Cos(angle) * radius, 0, MathF.Sin(angle) * radius);
+                if (Vector3.DistanceSquared(player, candidate) >= 1) return candidate;
+            }
+            return null;
+        }
+
+        internal static bool RealmArrival(NavigationSnapshot state, Task? move) =>
+            move is { IsCanceled: false } && !OtherBusy(state, NavigationEngine.Realm) &&
+            (state.Realm is { Own: true, State: NavigationState.Moving or NavigationState.Calculating } ||
+                move.IsCompleted && state.CanSubmit(NavigationEngine.Realm));
+
+        internal static bool ReachedEnd(NavigationSnapshot state, NavigationEngine engine,
+            Vector3 player, Vector3 endpoint, bool navexArrived) =>
+            state.CanSubmit(engine) && (engine == NavigationEngine.Navex && navexArrived ||
+                engine == NavigationEngine.Vnav && Vector3.DistanceSquared(player, endpoint) <= 1);
+
         // Exclude only providers that failed on this leg. Provider availability
         // may change between attempts (including loading after a zone change).
         internal static NavigationEngine Select(NavigationSnapshot snapshot, bool skipNavex, bool skipVnav)

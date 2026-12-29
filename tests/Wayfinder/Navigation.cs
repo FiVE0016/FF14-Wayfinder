@@ -65,6 +65,36 @@ internal static partial class Program
 
         var idle = new NavigationStatus(NavigationState.Idle, CanRoute: true);
         var nav = new NavigationSnapshot(idle, idle, idle);
+        Check(NavexNavigation.IsArrival(5) && Enumerable.Range(0, 10).Where(i => i != 5)
+            .All(i => !NavexNavigation.IsArrival(i)), "只认可 Navex 已到达，不接管取消、暂停、失败路线");
+        Check(WayRoute.ReachedEnd(nav, NavigationEngine.Navex, point, point, true) &&
+            !WayRoute.ReachedEnd(nav, NavigationEngine.Navex, point, point, false) &&
+            !WayRoute.ReachedEnd(nav with { Vnav = new(NavigationState.Paused) }, NavigationEngine.Navex, point, point, true) &&
+            !WayRoute.ReachedEnd(nav with { Navex = new(NavigationState.Moving) }, NavigationEngine.Navex, point, point, true),
+            "本次计划已结束且没有其他路线，才能继续靠近");
+        Check(WayRoute.ReachedEnd(nav, NavigationEngine.Vnav, point, point, false) &&
+            !WayRoute.ReachedEnd(nav, NavigationEngine.Vnav, point, point + Vector3.UnitY * 2, false),
+            "vnavmesh 需要核实已到原路线末端");
+        var standIndex = 0;
+        var from = point + new Vector3(2.9f, 0, 0);
+        var stands = new HashSet<Vector3>();
+        var origin = from;
+        while (WayRoute.NextStand(from, point, origin, ref standIndex) is { } nextStand)
+        {
+            Check(stands.Add(nextStand) && nextStand.Y == point.Y && Vector3.Distance(nextStand, point) <= 2.26f &&
+                Vector3.Distance(nextStand, from) >= 1, "调整交互位置必须有实际位移，保持目标高度");
+            from = nextStand;
+        }
+        Check(stands.Count == 8 && standIndex == 8 &&
+            stands.Count(p => p.Z > point.Z + .1f) == 3 && stands.Count(p => p.Z < point.Z - .1f) == 3,
+            "移动后以初始角度尝试两侧和背面，不绕回同一边");
+        var realmMoving = nav with { Realm = new(NavigationState.Moving, CanRoute: true, Own: true) };
+        Check(WayRoute.RealmArrival(nav, Task.CompletedTask) &&
+            WayRoute.RealmArrival(realmMoving, Task.CompletedTask) &&
+            !WayRoute.RealmArrival(nav, Task.FromCanceled(new CancellationToken(true))) &&
+            !WayRoute.RealmArrival(realmMoving with { Navex = new(NavigationState.Moving) }, Task.CompletedTask) &&
+            !WayRoute.RealmArrival(nav with { Realm = new(NavigationState.Moving) }, Task.CompletedTask),
+            "MTR 结束后只释放自己的路线，不接管取消、暂停或外部任务");
         Check(WayRoute.Select(nav, false, false) == NavigationEngine.Navex &&
               WayRoute.Select(nav, true, false) == NavigationEngine.Vnav &&
               WayRoute.Select(nav, true, true) == NavigationEngine.Realm, "地面顺序 Navex、vnavmesh、MTR");

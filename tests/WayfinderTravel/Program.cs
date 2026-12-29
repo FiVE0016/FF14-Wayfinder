@@ -91,6 +91,21 @@ for (var mask = 0; mask < 16; mask++)
     Check(Reserve(before) == 12345 && !ReferenceEquals(merged, before), "不能改变原配置");
 }
 Check(probe.Count == 48, "应恰好收到 48 次无副作用的路由参数");
+foreach (var strategy in Enum.GetValues<FareMode>())
+foreach (var teleport in new[] { false, true })
+{
+    var local = TravelGraph.Options(strategy, false, false, true, teleport, cityNetwork: true);
+    object[] p = [132u, new Vector3(24, 55, 62), 1.2f, true, local];
+    Check(invoke.Invoke(gate, [p]) is Task { IsCompletedSuccessfully: true }, "城内水晶 IPC");
+    var merged = apply.Invoke(before, [probe.Received])!;
+    Check(Flag(merged, "StayInZone") && Flag(merged, "UseAethernet") && !Flag(merged, "UseAetherytes") &&
+        !Flag(merged, "UseWarps") && !Flag(merged, "UseChocoboPorter") && Reserve(merged) == 999_999_999,
+        "同图允许城内网络，禁用大水晶、渡船和驿站，即使允许付费");
+    Check(Flag(merged, "PreferFastest") == (strategy != FareMode.Cheapest) && Reserve(before) == 12345,
+        "城内路线保留策略，不更改 MTR 全局设置");
+}
+try { TravelGraph.Options(FareMode.Fastest, false, false, false, true, cityNetwork: true); throw new Exception("未拒绝越区"); }
+catch (ArgumentException) { Check(true, "城内路线不得越区"); }
 foreach (var (mount, id, roulette, ferry) in new[] {
     (true, 236u, false, false), (true, 236u, false, true), (true, 0u, true, false),
     (false, 236u, false, false), (true, 0u, false, false) })

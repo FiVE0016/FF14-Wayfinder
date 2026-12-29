@@ -55,8 +55,10 @@ internal sealed class TravelGraph
     // Use only BCL types on the caller side of the IPC boundary. Retaining
     // MTR's record type or serializing a plugin-defined DTO can pin old builds.
     internal static Dictionary<string, object> Options(FareMode fare, bool mount, bool flight,
-        bool localOnly, bool teleport, bool afterFerry = false, uint mountId = 0, bool roulette = false, bool autoPayFares = true)
+        bool localOnly, bool teleport, bool afterFerry = false, uint mountId = 0, bool roulette = false, bool autoPayFares = true,
+        bool cityNetwork = false)
     {
+        if (cityNetwork && !localOnly) throw new ArgumentException("城内行程不得跨区。");
         if (!Enum.IsDefined(fare)) throw new ArgumentOutOfRangeException(nameof(fare));
         if (afterFerry && (fare != FareMode.FreeOnly || localOnly || teleport))
             throw new ArgumentException("渡船后仅允许免费跨区续程。");
@@ -71,7 +73,7 @@ internal sealed class TravelGraph
             ["UseMount"] = mount,
             ["UseFlight"] = mount && flight,
             ["LandAndDismount"] = true,
-            ["UseAethernet"] = !localOnly,
+            ["UseAethernet"] = !localOnly || cityNetwork,
             ["UseAetherytes"] = paid,
             ["UseWarps"] = paid && autoPayFares || afterFerry,
             ["UseChocoboPorter"] = paid && autoPayFares,
@@ -113,7 +115,8 @@ internal sealed class TravelGraph
     }
 
     internal Task Start(Assembly provider, uint territory, Vector3 point, FareMode fare,
-        bool mount, bool flight, bool localOnly, bool teleport, float tolerance = 2.85f, bool afterFerry = false, uint mountId = 0, bool roulette = false, bool autoPayFares = true)
+        bool mount, bool flight, bool localOnly, bool teleport, float tolerance = 2.85f, bool afterFerry = false,
+        uint mountId = 0, bool roulette = false, bool autoPayFares = true, bool cityNetwork = false)
     {
         if (territory is 0 or > ushort.MaxValue || !float.IsFinite(point.LengthSquared()) ||
             point == Vector3.Zero || Math.Abs(point.X) >= 10000 || Math.Abs(point.Y) >= 10000 ||
@@ -122,6 +125,6 @@ internal sealed class TravelGraph
         // PathTo does not implement LandAndDismount. PathToArea verifies the
         // floor, includes height and lands before the caller rechecks the NPC.
         return area.InvokeFunc(territory, point, ArrivalRadius(tolerance), true,
-            Options(fare, mount, flight, localOnly, teleport, afterFerry, mountId, roulette, autoPayFares));
+            Options(fare, mount, flight, localOnly, teleport, afterFerry, mountId, roulette, autoPayFares, cityNetwork));
     }
 }

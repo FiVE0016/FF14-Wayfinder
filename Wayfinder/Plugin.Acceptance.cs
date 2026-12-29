@@ -10,6 +10,7 @@ public sealed partial class Plugin
     private readonly AcceptanceWatch acceptance = new();
     private long nextAcceptance, offerSeen;
     private uint offerEvent;
+    private (ulong Owner, uint Quest) stoppedOffer;
     private bool offerWindow;
     private ICallGateProvider<int>? optionsApi;
     private ICallGateProvider<string, bool, bool>? optionApi;
@@ -69,7 +70,7 @@ public sealed partial class Plugin
         // Save retains the previous object on failure. A changed acceptance
         // switch must also discard the previous journal baseline immediately.
         if (!ReferenceEquals(options, updated) || ((ReadOptions() & mask) != 0) != desired) return false;
-        if (mask == 8) ResetAcceptance();
+        if (mask == 8 && !options.WatchOffers) ResetAcceptance();
         return true;
     }
 
@@ -85,12 +86,13 @@ public sealed partial class Plugin
 
     private void OnAcceptWindow(AddonEvent evt, AddonArgs args)
     {
-        if (disposed || run.Active || !options.SkipOnAccept || !acceptance.Watching) return;
+        if (disposed || run.Active || !options.WatchOffers || !acceptance.Watching) return;
         // Daily can close the window before a framework tick or before the
         // global addon lookup returns it. Copy values inside the callback.
         var now = Environment.TickCount64;
         if (evt == AddonEvent.PostSetup)
         {
+            stoppedOffer = default;
             ForgetOffer();
             acceptance.ClearOffer();
         }
@@ -168,9 +170,47 @@ public sealed partial class Plugin
         cutscene.Reset();
     }
 
+    private bool StartAccepted(long now, ushort area)
+    {
+        if (acceptance.PendingStart == 0 || !WayNavigation.InputAvailable) return false;
+        if (WayNavigation.ManualMovement())
+        {
+            acceptance.CancelStart();
+            EndAcceptance("玩家移动或停止。");
+            return true;
+        }
+        // Never start the journey in the middle of a reply, even if the
+        // quest was registered before its last page was displayed.
+        var free = !dialog.InEvent && !dialog.OpenDialogue && !gui.GameUiHidden && dialog.AcceptanceBlocker() == null &&
+            Unsafe(false) == null && dialog.ReadInput() == QuestInteraction.InputState.Clear &&
+            nav.FreeForInteraction(now);
+        if (!free || objects.LocalPlayer is not { } actor || actor.EntityId is 0 or 0xE0000000)
+        {
+            acceptance.TakeStart(now, false);
+            return false;
+        }
+        var snapshot = reader.ReadJournal();
+        if (snapshot.FirstOrDefault(q => q.Id == acceptance.PendingStart) is not { } quest ||
+            reader.ReadProgress(quest) == 0)
+        {
+            acceptance.Unavailable(now);
+            return false;
+        }
+        var id = acceptance.TakeStart(now, true);
+        if (id == 0) return false;
+        journal = snapshot;
+        owner = actor.EntityId;
+        zone = area;
+        position = actor.Position;
+        if (!Matches(quest)) filter = "";
+        Select(id);
+        StartChecked(RouteMode.Continuous);
+        return true;
+    }
+
     private void ObserveAcceptance(long now)
     {
-        if (!options.SkipOnAccept || !client.IsLoggedIn || flags[ConditionFlag.LoggingOut] ||
+        if (!options.WatchOffers || !client.IsLoggedIn || flags[ConditionFlag.LoggingOut] ||
             flags[ConditionFlag.BetweenAreas] || flags[ConditionFlag.BetweenAreas51] ||
             client.TerritoryType is 0 or > ushort.MaxValue)
         {
@@ -180,15 +220,40 @@ public sealed partial class Plugin
         if (now < nextAcceptance) return;
         nextAcceptance = now + 60;
         var area = (ushort)client.TerritoryType;
-        if (objects.LocalPlayer is not { IsDead: false } player || player.IsCasting ||
-            Unsafe(true, allowMovie: true) != null)
+        if (objects.LocalPlayer is not { } player || identity.ContentId == 0)
+        {
+            if (acceptance.Watching) acceptance.Unavailable(now);
+            return;
+        }
+        if (player.IsDead || player.IsCasting || Unsafe(true, allowMovie: true) != null)
         {
             if (acceptance.Watching) ResetAcceptance();
             return;
         }
 
+        if (dialog.Accepting && options.AdvanceOnAccept && !options.SkipOnAccept)
+            acceptance.Reading(InMovie && dialog.InEvent ? now : dialog.LastProgress);
         var visible = dialog.VisibleOffer();
-        if (QuestReader.ObserveAcceptance(acceptance, identity.ContentId, area, now))
+        var fresh = QuestReader.ObserveAcceptance(acceptance, identity.ContentId, area, now,
+            options.StartOnAccept, visible.Length > 0 || offerWindow && now - offerSeen <= 10000);
+        if (fresh && stoppedOffer == (identity.ContentId, acceptance.Quest))
+        {
+            stoppedOffer = default;
+            acceptance.CancelStart();
+            EndAcceptance();
+            return;
+        }
+        if (fresh && options.Diagnostics)
+            log.Information("[WAYFINDER] 新接任务 {Quest} 阶段 {Stage}，登记后自动执行 {Start}，接取剧情 {Mode}。",
+                acceptance.Quest, acceptance.Stage, acceptance.PendingStart != 0,
+                options.SkipOnAccept ? "按跳过设置" : options.AdvanceOnAccept ? "正常翻页" : "手动");
+        if (!options.HandleOffer)
+        {
+            if (acceptance.Active || dialog.Accepting) EndAcceptance();
+            StartAccepted(now, area);
+            return;
+        }
+        if (fresh)
         {
             if (reader.Accepted(acceptance, area, player.Position) is not { } live)
             { EndAcceptance(); return; }
@@ -202,8 +267,8 @@ public sealed partial class Plugin
             }
             daily.Poll(now, options.CoordinateDaily, options.Diagnostics);
             if (options.Diagnostics)
-                log.Information("[WAYFINDER] 新接任务 {Quest} 阶段 {Stage}，接取窗匹配 {Offer}，现场对象 {Issuer}。仅核对本次剧情。",
-                    live.Quest.Id, live.Quest.Sequence, matched, live.Issuer.ObjectId != 0);
+                log.Information("[WAYFINDER] 接取剧情 {Quest}，接取窗匹配 {Offer}，现场对象 {Issuer}。",
+                    live.Quest.Id, matched, live.Issuer.ObjectId != 0);
         }
         if (!acceptance.Active && dialog.Accepting)
         {
@@ -217,6 +282,7 @@ public sealed partial class Plugin
             CaptureOffer(visible, now);
             return;
         }
+        if (StartAccepted(now, area)) return;
         if (!acceptance.Active) ObserveIntroduction(area, player.Position, now);
         if (!acceptance.Active) return;
         if (!WayNavigation.InputAvailable) return;
@@ -250,7 +316,9 @@ public sealed partial class Plugin
         if (input == QuestInteraction.InputState.Takeover && !acceptance.ClosingOffer(now))
         { EndAcceptance(); return; }
         if (input != QuestInteraction.InputState.Clear) return;
-        var movie = cutscene.Poll(acceptance.Quest, now, options.Diagnostics, options.SkipCutscenes);
+        var playback = QuestInteraction.Playback(true, options.AdvanceOnAccept, options.SkipOnAccept,
+            options.Advance, options.SkipDialogue, options.SkipCutscenes);
+        var movie = cutscene.Poll(acceptance.Quest, now, options.Diagnostics, playback.SkipMovie);
         if (movie == CutsceneResult.Waiting) return;
         if (movie == CutsceneResult.Blocked) { EndAcceptance(); return; }
         if (movie == CutsceneResult.Ended)

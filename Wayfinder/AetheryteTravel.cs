@@ -47,6 +47,71 @@ internal sealed unsafe class AetheryteTravel(IDataManager data, IObjectTable obj
         return result;
     }
 
+    internal readonly record struct Shard(uint Id, byte Group, Vector2 Point);
+    private readonly Dictionary<ushort, Shard[]> networks = [];
+
+    // Small crystals have no Map reference. Their marker is keyed by
+    // AethernetName, whereas a main crystal is keyed by its Aetheryte ID.
+    internal static Shard[] Network(ushort area, ExcelSheet<Aetheryte> crystals, ExcelSheet<WorldMap> maps,
+        SubrowExcelSheet<MapMarker> markers)
+    {
+        var nodes = crystals.Where(c => c.Territory.RowId == area && c.AethernetGroup != 0 &&
+            c.RowId != 0 && !c.Invisible && (c.IsAetheryte || c.AethernetName.RowId != 0)).ToArray();
+        if (nodes.Length < 2) return [];
+        Dictionary<uint, Shard> result = [];
+        foreach (var map in maps)
+        {
+            if (map.TerritoryType.RowId != area || map.MapMarkerRange == 0 || map.SizeFactor == 0 ||
+                markers.GetRowOrDefault(map.MapMarkerRange) is not { } group) continue;
+            foreach (var marker in group)
+            {
+                if (marker.DataType is not (3 or 4)) continue;
+                foreach (var node in nodes)
+                {
+                    if (node.IsAetheryte != (marker.DataType == 3) ||
+                        (node.IsAetheryte ? node.RowId : node.AethernetName.RowId) != marker.DataKey.RowId) continue;
+                    var point = new Vector2((marker.X - 1024) * 100f / map.SizeFactor - map.OffsetX,
+                        (marker.Y - 1024) * 100f / map.SizeFactor - map.OffsetY);
+                    result.TryAdd(node.RowId, new(node.RowId, node.AethernetGroup, point));
+                }
+            }
+        }
+        return result.Values.ToArray();
+    }
+
+    // Only a prefilter. MTR decides between walking and a free hop using
+    // its travel graph, real exits, attunements and time estimates.
+    internal static bool FasterNetwork(ReadOnlySpan<Shard> unlocked, Vector3 player, Vector3 target)
+    {
+        var start = new Vector2(player.X, player.Z);
+        var end = new Vector2(target.X, target.Z);
+        var direct = Vector2.Distance(start, end);
+        const float transfer = 3 * 6; // MTR's 3 second hop at normal running speed.
+        foreach (var from in unlocked)
+        foreach (var to in unlocked)
+            if (from.Id != to.Id && from.Group == to.Group &&
+                Vector2.Distance(start, from.Point) + transfer + Vector2.Distance(to.Point, end) < direct)
+                return true;
+        return false;
+    }
+
+    internal bool FasterNetwork(ushort area, Vector3 player, Vector3 target)
+    {
+        if (area == 0 || client.TerritoryType != area || Unstable) return false;
+        if (!networks.TryGetValue(area, out var nodes))
+            networks[area] = nodes = Network(area, data.GetExcelSheet<Aetheryte>(), data.GetExcelSheet<WorldMap>(),
+                data.GetSubrowExcelSheet<MapMarker>());
+        if (nodes.Length < 2) return false;
+        var state = UIState.Instance();
+        if (state == null) return false;
+        Span<Shard> unlocked = nodes.Length <= 64 ? stackalloc Shard[nodes.Length] : new Shard[nodes.Length];
+        var count = 0;
+        foreach (var node in nodes)
+            if (node.Id < state->UnlockedAetherytes.Length * 8 && state->IsAetheryteUnlocked(node.Id))
+                unlocked[count++] = node;
+        return FasterNetwork(unlocked[..count], player, target);
+    }
+
     internal static AetheryteQuote? Quote(in TeleportInfo entry, Site site, uint owner, ushort origin, bool unlocked)
     {
         // Ordinary aetherytes only. No apartment, estate, shared or secondary destinations.

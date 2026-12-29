@@ -48,7 +48,8 @@ internal static unsafe class Program
             Check(Read(legacy, "Version") is int v && v >= 3 &&
                 Read(legacy, "Advance").Equals(advance) && Read(legacy, "SelectOptions").Equals(advance),
                 $"旧版自动选择继承原对话状态 {advance}");
-            Check(Read(legacy, "SkipOnAccept") is false, "旧版升级后默认不接管新任务剧情");
+            Check(Read(legacy, "StartOnAccept") is true, "旧配置默认在接取后连续执行");
+            Check(Read(legacy, "SkipOnAccept") is false && Read(legacy, "AdvanceOnAccept") is true, "旧版升级默认正常翻页，不强开跳过");
             Check(Read(legacy, "SkipDialogue") is false && Read(legacy, "SkipCutscenes") is false &&
                 Read(legacy, "Fare") is 1 && Read(legacy, "Teleport") is false && Read(legacy, "Flight") is false,
                 "旧版不自动开启跳过，原费用和飞行偏好不变");
@@ -57,7 +58,9 @@ internal static unsafe class Program
                 "旧版缺少新配置时默认处理剧情，关闭窗口继续执行");
             Write(legacy, "AutoHandleScenes", false);
             Write(legacy, "KeepRunningWhenHidden", false);
+            Write(legacy, "StartOnAccept", false);
             Write(legacy, "SkipOnAccept", true);
+            Write(legacy, "AdvanceOnAccept", false);
             Write(legacy, "AutoPayFares", false);
             Write(legacy, "SelectOptions", !advance);
             Write(legacy, "SkipDialogue", !advance);
@@ -68,7 +71,8 @@ internal static unsafe class Program
             Upgrade(updated);
             Check(Read(updated, "AutoHandleScenes") is false && Read(updated, "KeepRunningWhenHidden") is false,
                 "关闭自动处理或关窗继续后升级仍保留");
-            Check(Read(updated, "SkipOnAccept") is true, "接取时跳过独立保存");
+            Check(Read(updated, "StartOnAccept") is false, "关闭接取后启动后升级与复制仍保留");
+            Check(Read(updated, "SkipOnAccept") is true && Read(updated, "AdvanceOnAccept") is false, "接取时跳过与正常推进独立保存");
             Check(Read(updated, "SelectOptions").Equals(!advance) && Read(updated, "Advance").Equals(advance) &&
                 Read(updated, "SkipDialogue").Equals(!advance) && Read(updated, "SkipCutscenes").Equals(advance) &&
                 Read(updated, "AnswerStyle") is 2 && Read(updated, "AutoPayFares") is false, "新版各对话开关与偏好独立持久化");
@@ -78,7 +82,8 @@ internal static unsafe class Program
                 "回复偏好越界回退，不修改原对象");
         }
         Upgrade(options);
-        Check(Read(options, "SkipOnAccept") is false, "首次打开保持待命，不接管剧情");
+        Check(Read(options, "StartOnAccept") is true && Read(options, "SkipOnAccept") is false,
+            "默认自动开始真正新接到的任务，剧情跳过独立控制");
         var mount = Copy(options);
         Check(Read(mount, "MountId") is 0u && Read(mount, "UseRoulette") is false, "默认跟随导航坐骑");
         Write(mount, "UseRoulette", true);
@@ -233,7 +238,8 @@ internal static unsafe class Program
                         $"页签切换后实际画出指定内容 {name} {width}");
                     if (name == "Settings")
                         Check(lastText.Contains("过场或界面隐藏时自动处理") && lastText.Contains("关闭窗口后继续执行") &&
-                            lastText.Contains("智能接取任务时跳过一切") && lastText.Contains("回复偏好") &&
+                            lastText.Contains("接取任务后立刻开始做接取的任务") &&
+                            lastText.Contains("接取任务后自动跳过一切") && lastText.Contains("自动进行接取阶段的剧情") && lastText.Contains("回复偏好") &&
                             lastText.Contains("自动进行对话") && lastText.Contains("自动跳过所有动画 CG") &&
                             lastText.Contains("自动选择选项") && lastText.Contains("传送与换区") &&
                             lastText.Contains("坐骑与飞行"), $"设置页两组控件均可见 {width}");
@@ -282,19 +288,22 @@ internal static unsafe class Program
             var activeQuest = Activator.CreateInstance(T("QuestEntry"), all, null, [42u, "测试", (byte)1], null)!;
             T("Expedition").GetMethod("Start", all)!.Invoke(expedition,
                 [activeQuest, 1UL, (ushort)132, modes.GetValue(0), 1000L, true]);
-            Check(Labels(840).Contains("隐藏窗口") && Labels(350).Contains("/wf stop"), "执行时提供独立隐藏与停止");
-            foreach (var titleBar in new[] { false, true })
+            foreach (var width in new[] { 840f, 350f })
             {
+                var labels = Labels(width);
+                // Closing the title bar records "已隐藏窗口" in the activity
+                // log. Check the ImGui button labels, not that status string.
+                Check(!labels.Contains("[ 隐藏窗口 ]") && labels.Contains("[ 停止执行  /wf stop ]"),
+                    $"执行栏只保留停止按钮 {width} " + labels.Split('\n').LastOrDefault(x => x.Contains("/wf stop")));
                 command("/wf", "");
-                Render(840);
-                var frame = Render(840);
-                var where = titleBar ? frame.Pos + new Vector2(frame.Size.X - 10, 9)
-                    : frame.Pos + frame.Size - new Vector2(42, 27);
-                io.AddMousePosEvent(where.X, where.Y); Render(840); Render(840);
-                io.AddMouseButtonEvent(0,true); Render(840);
-                io.AddMouseButtonEvent(0,false); Render(840);
+                Render(width);
+                var frame = Render(width);
+                var where = frame.Pos + new Vector2(frame.Size.X - 10, 9);
+                io.AddMousePosEvent(where.X, where.Y); Render(width); Render(width);
+                io.AddMouseButtonEvent(0,true); Render(width);
+                io.AddMouseButtonEvent(0,false); Render(width);
                 Check(Get("open") is false && T("Expedition").GetProperty("Active",all)!.GetValue(expedition) is true,
-                    titleBar ? "标题栏关闭不停止" : "隐藏按钮不停止");
+                    $"标题栏关闭不停止 {width}");
                 command("/wf", "");
                 Check(Get("open") is true && T("Expedition").GetProperty("Active",all)!.GetValue(expedition) is true,
                     "再次打开行程仍在");

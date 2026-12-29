@@ -92,6 +92,43 @@ foreach (var m in new[] { RouteMode.Lead, RouteMode.OneStep, RouteMode.Continuou
     Check(m == RouteMode.Lead ? !fly.Active : Step(fly, 4100).Intent == Intent.Use, "带路不点人，任务落地才交互");
 }
 
+// The original incident ended a successful walk 2.9 m from the NPC.
+foreach (var kind in new[] { GoalKind.Talk, GoalKind.TurnIn, GoalKind.Interact })
+{
+    var target = npc with { Kind = kind, DataId = kind == GoalKind.Interact ? 2000001u : npc.DataId };
+    var run = Start();
+    Decision Reach(long time, float distance, bool allowed) =>
+        run.Tick(q, 1, false, 132, target.Position + Vector3.UnitX * distance, [target], time, reachable: _ => allowed);
+    Check(Reach(1500, 156, false).Intent == Intent.Travel && Reach(2000, 2.9f, true).Intent == Intent.Wait &&
+        Reach(2500, 2.9f, true).Intent == Intent.Use, $"在旧阈值之外直接交互 {kind}");
+    run.NotSent();
+    run.Recheck(2550, "目标在实际发送前变化");
+    Check(Reach(3500, 2.1f, false) is { Intent: Intent.Travel, Adjust: true } &&
+        Reach(3750, 1.1f, true).Intent == Intent.Wait && Reach(4250, 1.1f, true).Intent == Intent.Use,
+        $"游戏拒绝近距交互时重新站位，不消耗尚未提交的目标 {kind}");
+    run.ObserveResponse();
+    run.Recheck(4300, "已弹窗", retry: true);
+    Check(Reach(7000, 2, true).Intent == Intent.Wait && Reach(11000, 2, true).Intent != Intent.Use,
+        $"见到窗口后不得因任务延迟自动重交 {kind}");
+    run = Start();
+    Check(Reach(1500, 4, true).Intent == Intent.Wait && Reach(2010, 4, true).Intent == Intent.Use,
+        $"由客户端确认更大交互范围 {kind}");
+    run = Start();
+    Check(Reach(1600, 2, true).Intent == Intent.Wait && Reach(2200, 2, false).Adjust &&
+        Reach(2500, 2, true).Intent == Intent.Wait, $"交互前再次复核距离 {kind}");
+}
+{
+    var travel = Start(RouteMode.Lead);
+    Check(travel.Tick(q, 1, false, 132, npc.Position + Vector3.UnitX * 3, [npc], 1500,
+        reachable: _ => throw new Exception("仅带路禁止试点")).Intent == Intent.Travel, "仅带路沿用原到达半径");
+    var retry = Submit();
+    retry.NoResponse(15000, npc.Position);
+    Check(Step(retry, 18000) is { Intent: Intent.Travel, Adjust: true } &&
+        Step(retry, 18300, position: npc.Position + Vector3.UnitX).Intent == Intent.Wait &&
+        Step(retry, 18900, position: npc.Position + Vector3.UnitX).Intent == Intent.Use,
+        "普通对话确无反馈，须先换位置再尝试");
+}
+
 var e = new Expedition();
 Check(Step(e, 5000).Intent == Intent.Wait && !e.Active, "默认不执行");
 e.Start(q, 0, 132, RouteMode.Continuous, 1000);
@@ -252,6 +289,15 @@ Check(!trip.ProgressConfirmed(41, 3000) && !trip.ProgressConfirmed(42, 3600) &&
     !trip.ProgressConfirmed(42, 3800) && trip.ProgressConfirmed(42, 4100), "跨区进度防抖");
 trip = Trip(Transport.Ride);
 Check(!trip.OwnRide, "未骑上时不请求下马");
+{
+    var mountedLeg = new Passage(Transport.Ride, 35, npc.Territory, npc, 500) { Riding = true };
+    var close = npc.Position + new Vector3(2.9f, 0, 0);
+    Check(mountedLeg.NearInteraction(npc.Territory, close), "地面骑乘到交互边界交还步行复核");
+    Check(!mountedLeg.NearInteraction(npc.Territory, npc.Position + new Vector3(4, 0, 0)) &&
+        !mountedLeg.NearInteraction(0, close), "远处与换区不得提前下马");
+    var markerLeg = new Passage(Transport.Ride, 35, npc.Territory, npc with { Kind = GoalKind.Visit }, 500) { Riding = true };
+    Check(!markerLeg.NearInteraction(npc.Territory, npc.Position), "位置触发点继续按原精度抵达");
+}
 trip.Riding = true;
 Check(trip.OwnRide, "仅自动地面骑乘允许处理下马");
 Check(trip.CheckRide(5000, true, true, false, false) == RideLeg.Ground &&

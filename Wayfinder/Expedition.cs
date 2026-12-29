@@ -5,7 +5,7 @@ namespace Wayfinder;
 internal enum Journey { Idle, Planning, Travelling, Verifying, Paused, Complete, SceneLoad, AwaitProgress, WaitingForUi }
 internal enum Intent { Wait, Travel, Use, Watch }
 internal enum RouteMode { Continuous, OneStep, Lead }
-internal readonly record struct Decision(Intent Intent, Objective? Goal, string Reason);
+internal readonly record struct Decision(Intent Intent, Objective? Goal, string Reason, bool Adjust = false);
 
 // Wait for a stable UI before releasing a queued start or resuming a route.
 // Visibility alone never authorizes an interaction or changes journal progress.
@@ -53,7 +53,9 @@ internal sealed class Expedition
     private sealed record Group(byte Sequence, ulong Stamp, HashSet<uint> Finished);
     private readonly Dictionary<uint, Group> groups = [];
     private ulong groupOwner;
-    private bool sawDialogue;
+    private bool sawDialogue, observed;
+    private Objective? unconfirmed;
+    private (Objective Target, Vector3 Position)? sidestep;
     private int retries;
     private bool interruptedTravel;
     private bool replanAfterLoad;
@@ -108,6 +110,7 @@ internal sealed class Expedition
             return;
         }
         used.Clear();
+        unconfirmed = null;
         retries = 0;
         interruptedTravel = replanAfterLoad = false;
         Plan(quest.Sequence, stamp, now);
@@ -122,7 +125,8 @@ internal sealed class Expedition
     {
         Revision++;
         Locked = null;
-        sawDialogue = false;
+        sawDialogue = observed = false;
+        sidestep = null;
         if (sequence != seq) used.Clear();
         sequence = seq;
         progress = stamp;
@@ -133,6 +137,28 @@ internal sealed class Expedition
         Status = "正在核对任务阶段与当前目标。";
     }
 
+    // A pending request can lose its live object before Begin. No interaction
+    // was sent, including for turn-ins and scenery, so do not consume it.
+    internal void NotSent()
+    {
+        if (State == Journey.Verifying && Locked is { } target && !observed && !sawDialogue)
+            used.RemoveAll(g => Same(g, target));
+    }
+
+    internal void ObserveResponse()
+    {
+        if (State == Journey.Verifying) observed = true;
+    }
+
+    internal void NoResponse(long now, Vector3 from)
+    {
+        if (State != Journey.Verifying || Locked is not { Kind: GoalKind.Talk } target || observed || sawDialogue)
+            return;
+        var canRetry = retries < 2;
+        Recheck(now, "对话未收到反馈。", retry: true);
+        if (canRetry) sidestep = (target, from);
+    }
+
     // Keep control of the same journal entry during recoverable gaps. An
     // unsuccessful plain NPC request can be retried, but a dialogue, turn-in
     // or item action already submitted is never repeated by this mechanism.
@@ -140,7 +166,7 @@ internal sealed class Expedition
     {
         if (!Active) return new(Intent.Wait, null, Status);
         if (Mode == RouteMode.Lead) return Stop(reason);
-        var retryTalk = retry && !sawDialogue && Locked is { Kind: GoalKind.Talk } && retries < 2;
+        var retryTalk = retry && !observed && !sawDialogue && Locked is { Kind: GoalKind.Talk } && retries < 2;
         if (retryTalk)
         {
             used.RemoveAll(g => Same(g, Locked!));
@@ -379,6 +405,8 @@ internal sealed class Expedition
             groups[QuestId] = new(seq, stamp, finished);
         }
         else groups.Remove(QuestId);
+        unconfirmed = seq == sequence && State == Journey.Verifying && !observed && !sawDialogue &&
+            Locked is { Kind: GoalKind.Talk } ? Locked : null;
         Steps++;
         if (Mode != RouteMode.Continuous) return Stop("已确认一步进度变化，单步执行结束。");
         retries = 0;
@@ -422,7 +450,8 @@ internal sealed class Expedition
 
     // Compare journal identity and progress before *every* action, including an outstanding dialog.
     internal Decision Tick(QuestEntry? quest, ulong stamp, bool completed, ushort territory,
-        Vector3 player, Objective[] goals, long now, bool requireLanding = false, bool awaitingReply = false)
+        Vector3 player, Objective[] goals, long now, bool requireLanding = false, bool awaitingReply = false,
+        Func<Objective, bool>? reachable = null)
     {
         if (!Active || State is Journey.SceneLoad or Journey.WaitingForUi) return new(Intent.Wait, null, Status);
         if (territory != zone || !Valid(player)) return Stop("已切换地图或角色位置不可用，需重新启动。");
@@ -481,9 +510,11 @@ internal sealed class Expedition
             if (now - missingSince < grace) return Wait("等待有效标记或任务对象出现。");
             if (Locked != null) return Recheck(now, "原目标已变化。");
             if (Mode == RouteMode.Lead) return Stop(Reason(Mode, goals, zone, player));
-            if (retries < 2 && goals.Any(o => o.ProgressVerified && o.Kind == GoalKind.Talk && AlreadyUsed(used, o)))
+            if (unconfirmed is { } pending && retries < 2 &&
+                goals.Any(g => g.ProgressVerified && Same(pending, g)))
             {
-                used.RemoveAll(o => goals.Any(g => g.ProgressVerified && g.Kind == GoalKind.Talk && Same(o, g)));
+                used.RemoveAll(o => Same(pending, o));
+                unconfirmed = null;
                 retries++;
                 next = now + retries * 3500;
                 return Wait("最新名单仍有未完成对话，稍后重新核实。");
@@ -496,12 +527,21 @@ internal sealed class Expedition
             return Recheck(now, "目标离开视野。");
         Locked = current;
         var d = Vector3.Distance(player, current.Position);
-        if (requireLanding || current.Territory != zone || d > Tolerance(current))
+        // Walking tolerance applies to route planning only. The client can
+        // accept a live target before the path ends, or reject it at arm's length.
+        var live = !requireLanding && Mode != RouteMode.Lead && CanAct(current, zone) &&
+            current.Kind != GoalKind.Visit && current.ObjectId is not (0 or 0xE0000000 or ulong.MaxValue);
+        var moveAside = sidestep is { } previous && Same(previous.Target, current) &&
+            Vector3.DistanceSquared(player, previous.Position) < .64f;
+        if (!moveAside) sidestep = null;
+        var near = live && d <= 4.5f;
+        var reached = live ? !moveAside && (reachable?.Invoke(current) ?? d <= 3.5f) : d <= Tolerance(current);
+        if (requireLanding || current.Territory != zone || !reached)
         {
             atGoal = 0;
             State = Journey.Travelling;
             Status = current.Territory == zone ? "正在前往任务目标" : "正在前往任务所在地图";
-            return new(Intent.Travel, current, Status);
+            return new(Intent.Travel, current, Status, Adjust: near);
         }
         if (Mode == RouteMode.Lead) return Stop("已带到目标附近，后续操作由你完成。");
         if (!CanAct(current, zone))

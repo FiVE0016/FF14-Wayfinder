@@ -88,5 +88,5 @@ internal readonly record struct FactoryLink(int Index, Vector3 Start, Vector3 En
 
 internal enum GoalKind { Unknown, Talk, Interact, TurnIn, Fight, Visit, Special }
 internal enum TravelState { Waiting, Moving, Arrived, Blocked }
-internal enum DialogState { Waiting, Progress, Finished, NeedsUser }
+internal enum DialogState { Waiting, Progress, Finished, NeedsUser, NoResponse }
 

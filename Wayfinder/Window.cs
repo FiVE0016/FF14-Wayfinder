@@ -315,16 +315,8 @@ public sealed partial class Plugin
     private void StopButton(float em)
     {
         ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(.45f,.16f,.24f,1));
-        var canHide = options.KeepRunningWhenHidden;
-        var width = canHide ? Math.Max(em * 7, ImGui.GetContentRegionAvail().X - 7 * em) : -1;
-        try { if (ImGui.Button("停止执行  /wf stop", new Vector2(width, 2.1f * em))) Stop("手动停止。"); }
+        try { if (ImGui.Button("停止执行  /wf stop", new Vector2(-1, 2.1f * em))) Stop("手动停止。"); }
         finally { ImGui.PopStyleColor(); }
-        if (canHide)
-        {
-            ImGui.SameLine();
-            if (ImGui.Button("隐藏窗口", new Vector2(-1, 2.1f * em))) open = false;
-            if (ImGui.IsItemHovered()) ImGui.SetTooltip("隐藏后继续执行，/wf 重新打开，/wf stop 停止。");
-        }
     }
 
     private void Records()
@@ -336,7 +328,7 @@ public sealed partial class Plugin
         ImGui.TextWrapped("选择一项已接任务，查看地点和判断依据。「仅带路」到达后停止，「单步执行」推进一次任务进度，「连续执行」仅继续已选任务。");
         ImGui.TextWrapped("查看任务或在目标旁交互无需寻路插件。地面寻路优先 Navex，其次 vnavmesh，最后 MappingTheRealm（MTR）。请在卫月插件安装器中搜索并启用可用的导航插件。");
         ImGui.TextWrapped("飞行、水域、骑着坐骑出发和完整跨区需要 MTR。没有 MTR 时，跨区需要有符合费用策略的直达水晶。");
-        ImGui.TextWrapped("进度以游戏任务日志为准。连续执行可在标记处等待任务条件达成，不代选奖励、不确认未知分支。按移动键、取消或关闭窗口可停止，已提交的操作仍可能完成。");
+        ImGui.TextWrapped("进度以游戏任务日志为准。接取后默认自动连续执行，可在设置中关闭。按移动键、取消或输入 /wf stop 可停止，已提交的操作仍可能完成。");
         ImGui.TextWrapped(alias ? "/wf 打开任务，/wf settings 打开设置，/wf stop 停止。" : "请使用 /wayfinder、/wayfinder settings 或 /wayfinder stop。");
     }
 
@@ -414,6 +406,7 @@ public sealed partial class Plugin
         {
             pi.SavePluginConfig(updated);
             options = updated;
+            if (!options.StartOnAccept) acceptance.CancelStart();
             run.CrossZones = options.CrossZones;
             saveIssue = "";
         }

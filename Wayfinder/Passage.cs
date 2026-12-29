@@ -28,6 +28,7 @@ internal sealed class Passage(Transport mode, ulong character, ushort origin, Ob
     internal bool Riding { get; set; }
     internal bool Arrived { get; set; }
     internal bool PreferredFlight { get; init; }
+    internal bool CityNetwork { get; init; }
     internal bool OwnRide => Mode == Transport.Ride && Riding || PreferredFlight && SeenMount;
     private long changeAt;
     private RideLeg observed = RideLeg.Ground;
@@ -116,6 +117,11 @@ internal sealed class Passage(Transport mode, ulong character, ushort origin, Ob
         }
         return TravelState.Moving;
     }
+
+    // Finish the ground leg only. The actual target is reacquired on foot.
+    internal bool NearInteraction(ushort area, Vector3 player) =>
+        Mode == Transport.Ride && Riding && Target.Kind != GoalKind.Visit &&
+        Expedition.CanAct(Target, area) && CanResume(area, player);
 
     internal bool MayFinishLanding(ushort area, Vector3 player) =>
         (Mode == Transport.Realm || OwnRide) && CanResume(area, player);

@@ -17,6 +17,29 @@ internal static partial class Program
             !MayRecheck(GoalKind.Talk, false, true, false, false), "不重发已回应或有副作用的交互");
         Check(!Stalled(false, 500, 900000, 300) && Stalled(false, 1, 900000, 180001) &&
             Stalled(true, 360, 60000, 300), "主动行程按最近推进时间判断停滞，接取监听仍保留上限");
+        foreach (var autoOffer in new[] { false, true })
+        foreach (var skipOffer in new[] { false, true })
+        foreach (var advance in new[] { false, true })
+        foreach (var rapid in new[] { false, true })
+        foreach (var movies in new[] { false, true })
+        {
+            var offer = Playback(true, autoOffer, skipOffer, advance, rapid, movies);
+            Check(offer == (skipOffer ? (advance, rapid, movies, false) : (autoOffer, false, false, autoOffer)),
+                "接取时跳过优先，否则按独立开关正常阅读或手动");
+            Check(Playback(false, autoOffer, skipOffer, advance, rapid, movies) == (advance, rapid, movies, false),
+                "接取结束不改变后续任务的对话或动画设置");
+        }
+        Check(ReadingTime(1) >= 1500 && ReadingTime(40) > ReadingTime(20) && ReadingTime(512) == 10000,
+            "接取阅读时间随正文长度变化");
+        var reading = new AcceptanceWatch();
+        reading.Observe(7, 814, [], 100);
+        Check(reading.Introduce(69090, 120), "长篇接取对白绑定");
+        for (var t = 1000; t <= 190000; t += 1000)
+        {
+            if (t % 5000 == 0) reading.Reading(t);
+            reading.Observe(7, 814, [], t);
+        }
+        Check(reading.Introducing && !reading.ClosingOffer(190000), "正常阅读持续推进不因总时长而停下，也不重开接取窗口");
         var intro = new AcceptanceWatch();
         Check(!intro.Introduce(69090, 0), "无角色和区域时不处理接取前对白");
         intro.Observe(7, 814, [new(8, 1)], 100);
@@ -103,6 +126,11 @@ internal static partial class Program
     private static void Interaction()
     {
         Check(Eligible(GoalKind.Talk, 80, ObjectKind.EventNpc, 3.5f), "对话距离和置信度边界");
+        Check(Eligible(GoalKind.Talk, 90, ObjectKind.EventNpc, 4, true) &&
+            !Eligible(GoalKind.Talk, 90, ObjectKind.EventNpc, 1, false) &&
+            !Eligible(GoalKind.Talk, 90, ObjectKind.EventObj, 1, true) &&
+            !Eligible(GoalKind.Talk, 90, ObjectKind.EventNpc, float.NaN, true),
+            "客户端范围判断优先，仍校验对象类型及距离有效性");
         Check(Eligible(GoalKind.TurnIn, 100, ObjectKind.EventNpc, 2), "交付给 NPC");
         Check(Eligible(GoalKind.Interact, 92, ObjectKind.EventObj, 2), "调查场景物");
         Check(!Eligible(GoalKind.Talk, 79, ObjectKind.EventNpc, 1), "拒绝低置信度");
@@ -440,6 +468,27 @@ internal static partial class Program
             "重复标签、近似文本及空行拒绝");
         Check(answers.Match(display, "", 1, 1) == 1 && answers.Match(display, "", 1, -1) < 0 &&
             answers.Match(display, "", 1, 2) < 0, "普通菜单要求上一句紧邻本题，不能使用无效行或另一题");
+        Check(OfferQuestion(true, true, true, true, false, 0, 0, 1000, 1380) &&
+            !OfferQuestion(true, true, true, true, false, 0, 0, 0, 1380) &&
+            !OfferQuestion(true, false, true, true, false, 0, 0, 1000, 1380) &&
+            !OfferQuestion(true, true, true, true, true, 0, 0, 1000, 1380) &&
+            !OfferQuestion(true, true, false, true, false, 0, 0, 1000, 1380) &&
+            !OfferQuestion(true, true, true, false, false, 0, 0, 1000, 1380) &&
+            !OfferQuestion(true, true, true, true, false, 1, 0, 1000, 1380) &&
+            !OfferQuestion(true, true, true, true, false, 0, 0, 1000, 13001),
+            "接取剧情中已核实的对白可衔接无事件编号的选项，拒绝冲突、离开与过期上下文");
+        Check(StoryChoice(answers, display, prompt, 1, Proof.AcceptanceStory, -1, true, out var picked) == 1 &&
+            picked is { } choice && answers.Reserve(choice) && !answers.Reserve(choice) &&
+            StoryChoice(answers, display, prompt, 2, Proof.AcceptanceStory, -1, true, out _) == 0 &&
+            StoryChoice(answers, display, prompt, 0, Proof.AcceptanceStory, -1, true, out _) < 0,
+            "接取丢失题号时仍按完整题组和偏好作答，只提交一次");
+        var fresh = new QuestAnswers();
+        Check(StoryChoice(fresh, display, prompt, 2, Proof.AcceptanceStory, -1, true, out _) == 1 &&
+            StoryChoice(fresh, display, "", 1, Proof.AcceptanceStory, -1, true, out _) < 0 &&
+            StoryChoice(fresh, ["参加", "离开"], prompt, 1, Proof.AcceptanceStory, -1, true, out _) < 0 &&
+            StoryChoice(fresh, ["交给他", "看山"], prompt, 1, Proof.AcceptanceStory, -1, true, out _) < 0 &&
+            StoryChoice(answers, ["看海", "未知"], prompt, 1, Proof.AcceptanceStory, -1, true, out _) < 0,
+            "无剧本只处理明确剧情提问，不猜测残缺、操作和费用菜单");
         Check(AdjacentQuestion(1, 4500, true, true, false, 0, 0), "同一交互的短时选项可继续核验");
         Check(!AdjacentQuestion(-1, 0, true, true, false, 0, 0) &&
             !AdjacentQuestion(1, 4501, true, true, false, 0, 0) &&

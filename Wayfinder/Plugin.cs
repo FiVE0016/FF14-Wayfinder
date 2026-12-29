@@ -24,7 +24,11 @@ public sealed class Settings : IPluginConfiguration
     public bool UseRoulette { get; set; }
     public bool AutoHandleScenes { get; set; } = true;
     public bool KeepRunningWhenHidden { get; set; } = true;
+    public bool StartOnAccept { get; set; } = true;
     public bool SkipOnAccept { get; set; }
+    public bool AdvanceOnAccept { get; set; } = true;
+    internal bool HandleOffer => SkipOnAccept || AdvanceOnAccept;
+    internal bool WatchOffers => HandleOffer || StartOnAccept;
     public bool Advance { get; set; } = true;
     public bool SkipDialogue { get; set; }
     public bool SkipCutscenes { get; set; }
@@ -290,6 +294,7 @@ public sealed partial class Plugin : IDisposable
 
     private void Stop(string reason)
     {
+        if (acceptance.Introducing) stoppedOffer = (identity.ContentId, acceptance.Quest);
         ResetAcceptance();
         ResetInputs();
         run.Pause(reason);
@@ -334,14 +339,22 @@ public sealed partial class Plugin : IDisposable
             pendingInteraction = now + 600;
             Note("等待导航释放，随后自动核对目标。");
         }
-        else if (!dialog.Begin(quest, goal, now)) Recheck(now, dialog.Status, retry: true);
+        else if (!dialog.Begin(quest, goal, now))
+        {
+            if (!dialog.Active) run.NotSent();
+            Recheck(now, dialog.Status);
+        }
         else Note(dialog.Status);
     }
 
-    private DialogState Talk(long now, bool cinematic) =>
-        dialog.Poll(now, options.Advance, !dialog.Accepting && options.HandIn, options.SkipDialogue,
+    private DialogState Talk(long now, bool cinematic)
+    {
+        var playback = QuestInteraction.Playback(dialog.Accepting, options.AdvanceOnAccept, options.SkipOnAccept,
+            options.Advance, options.SkipDialogue, options.SkipCutscenes);
+        return dialog.Poll(now, playback.Advance, !dialog.Accepting && options.HandIn, playback.Rapid,
             options.SelectOptions, options.AnswerStyle, cinematic, trustedCinematic: !cinematic || cutscene.TrustedDialog,
-            allowHidden: options.AutoHandleScenes, crossZones: options.CrossZones);
+            allowHidden: options.AutoHandleScenes, crossZones: options.CrossZones, reading: playback.Reading);
+    }
 
     private void Recheck(long now, string reason, bool retry = false)
     {
@@ -570,7 +583,8 @@ public sealed partial class Plugin : IDisposable
             if (!initialized || open || run.Active || acceptance.Active)
                 daily.Poll(now, options.CoordinateDaily, options.Diagnostics);
             // Independent of the preview refresh and the visibility of /wf.
-            if (!run.Active && (options.SkipOnAccept || acceptance.Watching)) ObserveAcceptance(now);
+            if (!run.Active && (options.WatchOffers || acceptance.Watching))
+                ObserveAcceptance(now);
             if (run.Active)
             {
                 if (passage != null) { Follow(passage, now); return; }
@@ -699,7 +713,8 @@ public sealed partial class Plugin : IDisposable
             var revision = run.Revision;
             var step = run.Tick(selected, stamp,
                 selected == null && reader.Completed(chosen), zone, position, goals, now,
-                requireLanding: initialMount != 0 && !ride.InWater, awaitingReply: dialog.AwaitingReply);
+                requireLanding: initialMount != 0 && !ride.InWater, awaitingReply: dialog.AwaitingReply,
+                reachable: dialog.CanReach);
             if (revision != run.Revision)
             {
                 if (selected != null)
@@ -713,6 +728,7 @@ public sealed partial class Plugin : IDisposable
             }
             if (step.Intent != Intent.Travel && run.State == Journey.Travelling)
             {
+                if (!nav.CanReleaseAtGoal(position, now)) { Stop("导航已取消、暂停或被接管，已让出控制。"); return; }
                 nav.StopForInteraction(now);
                 if (!ReadyAfterStop(now)) return;
             }
@@ -722,7 +738,12 @@ public sealed partial class Plugin : IDisposable
             switch (step.Intent)
             {
                 case Intent.Travel when step.Goal is { } goal:
-                    Travel(goal, now);
+                    if (step.Adjust && !ride.InWater && !ride.Mounted && !ride.Flying && !ride.Transition)
+                    {
+                        if (nav.Move(position, goal, now, adjust: true) == TravelState.Blocked) Stop(nav.Status);
+                        else Note(nav.Status);
+                    }
+                    else Travel(goal, now);
                     break;
                 case Intent.Use when step.Goal is { } live && selected != null:
                     if (daily.Enabled("FastObjectInteract") || daily.Enabled("OptimizedInteraction"))
@@ -744,11 +765,18 @@ public sealed partial class Plugin : IDisposable
                     }
                     if (dialogEnd != 0)
                     {
-                        if (now - dialogEnd >= 3500) Recheck(now, "交互已结束，重新核对任务目标。", retry: true);
+                        if (now - dialogEnd >= 3500) Recheck(now, "交互已结束，重新核对任务目标。");
                         break;
                     }
                     var outcome = Talk(now, false);
-                    if (outcome == DialogState.NeedsUser) Stop(dialog.Status);
+                    if (dialog.Observed || outcome == DialogState.Finished) run.ObserveResponse();
+                    if (outcome == DialogState.NoResponse)
+                    {
+                        run.NoResponse(now, position);
+                        ResetInputs(keepDive: run.Active);
+                        Note(run.Status);
+                    }
+                    else if (outcome == DialogState.NeedsUser) Stop(dialog.Status);
                     else
                     {
                         if (outcome == DialogState.Progress && dialog.LastProgress == now) run.DialogProgress(now);

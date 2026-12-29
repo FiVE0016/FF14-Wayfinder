@@ -9,6 +9,7 @@ public sealed partial class Plugin
     private const float LongLeg = 50;
     private bool swimmingRoute, wasDiving;
     private long waterWait;
+    private int cityAttempt = -1;
     private static string FareName(FareMode fare) => fare switch
     {
         FareMode.Fastest => "最短耗时",
@@ -80,7 +81,10 @@ public sealed partial class Plugin
         var preferFlight = !remote && !wet && !nav.Running && !nav.GroundLeg &&
             WayRoute.FlightLeg(distance, goal.Position.Y - position.Y, options.Mount, options.Flight, options.PreferFlight) &&
             ride.MayFly;
-        if (!nav.Running && (continuingRide || remote || wet || preferFlight || !nav.GroundLeg && distance >= LongLeg))
+        var cityCandidate = !remote && !wet && !preferFlight && !continuingRide && !nav.Running &&
+            !nav.GroundLeg && cityAttempt != run.Revision && crystals.FasterNetwork(zone, position, goal.Position);
+        if (!nav.Running && (continuingRide || remote || wet || preferFlight || cityCandidate ||
+            !nav.GroundLeg && distance >= LongLeg))
         {
             if (identity.ContentId == 0 || crystals.ConfirmPending ||
                 data.GetExcelSheet<TerritoryType>().GetRowOrDefault(goal.Territory) is not { IsPvpZone: false } terrain ||
@@ -134,15 +138,23 @@ public sealed partial class Plugin
             }
             // Prefer a local 3D trip when flying is actually unlocked here.
             // Ground-only travel retains the user's ordinary provider order.
-            if (realm && WayRoute.NeedsGraph(remote, wet, continuingRide, ground, preferFlight))
+            var city = realm && cityCandidate;
+            if (realm && (city || WayRoute.NeedsGraph(remote, wet, continuingRide, ground, preferFlight)))
             {
                 var mount = options.Mount && (continuingRide || remote || ride.MayMount);
                 var fly = mount && options.Flight && (continuingRide && ride.Flying || remote || ride.MayFly);
                 swimmingRoute = layer == WaterLayer.Open;
-                if (!nav.Launch(goal, !remote, options.Strategy, mount, fly, options.Teleport, now, swim: swimmingRoute))
+                if (!nav.Launch(goal, !remote, options.Strategy, mount, fly, options.Teleport, now,
+                        swim: swimmingRoute, cityNetwork: city))
                 { Stop("移动输入或接口状态发生变化，未提交 MTR 行程。"); return; }
                 passage = new(Transport.Realm, identity.ContentId, zone, goal, now)
-                    { PreferredFlight = preferFlight && fly, SeenMount = continuingRide };
+                    { PreferredFlight = preferFlight && fly, SeenMount = continuingRide, CityNetwork = city };
+                if (city)
+                {
+                    cityAttempt = run.Revision;
+                    Note($"已请求 MTR 比较步行与免费城内水晶，目标 {goal.DataId}，{FareName(options.Strategy)}，禁止付费和离开本区。");
+                    return;
+                }
                 if (passage.PreferredFlight)
                 {
                     Note($"优先飞行接近目标 {goal.DataId}，距离 {distance:0} 米，已请求 MTR 同图骑乘、飞行和落地。");
@@ -164,7 +176,7 @@ public sealed partial class Plugin
                 Stop(reason + nav.PluginHint(now, NavigationNeed.Transfer, state));
                 return;
             }
-            if (ground && options.Mount && ride.MayMount)
+            if (distance >= LongLeg && ground && options.Mount && ride.MayMount)
             {
                 passage = new(Transport.Ride, identity.ContentId, zone, goal, now);
                 Note("地面行程，准备骑乘。");
@@ -346,9 +358,23 @@ public sealed partial class Plugin
                         Note("已确认目标处于开阔水域，改走同图三维路径，不重复交通。");
                         return;
                     }
+                    // Never repeat a failed city transfer or restart a cancelled route.
+                    if (trip.CityNetwork && destination && nav.FailedRoute && !ride.Mounted && !ride.Flying &&
+                        !ride.Transition && !ride.InWater && !actor.IsCasting && !crystals.ConfirmPending &&
+                        !ferry.Occupied && selected != null && run.Current(selected, reader.ReadProgress(selected)))
+                    {
+                        nav.Stop();
+                        if (nav.Inspect(now, out _, out var canWalk, out _) && canWalk)
+                        {
+                            Resume(now);
+                            cityAttempt = run.Revision;
+                            Note("城内路线暂不可用，已按实际位置改走地面路线。");
+                            return;
+                        }
+                    }
                     // A rejected local flight path can fall back once, only
                     // after an actual provider error. Never restart cancellation.
-                    if (trip.PreferredFlight && !trip.CrossZone && destination && nav.FailedFlight &&
+                    if (trip.PreferredFlight && !trip.CrossZone && destination && nav.FailedRoute &&
                         !ride.Flying && !ride.InWater && !ride.Transition && !actor.IsCasting &&
                         !crystals.ConfirmPending && !ferry.Occupied && selected != null &&
                         run.Current(selected, reader.ReadProgress(selected)))
@@ -372,17 +398,21 @@ public sealed partial class Plugin
                     // Keep transport, flight, water and paid route comparison with MTR.
                     // Once safely on foot in the destination, hand the final walk
                     // back to the preferred engine. Never resubmit a cross-zone leg.
-                    if (trip.CrossZone && destination && !taxi && !ride.Mounted && !ride.Flying &&
+                    var closeInTown = trip.CityNetwork && trip.CanResume(area, position) &&
+                        run.Mode != RouteMode.Lead && trip.Target.Kind != GoalKind.Visit && Expedition.CanAct(trip.Target, area);
+                    if ((trip.CrossZone || closeInTown) && destination && !taxi && !ride.Mounted && !ride.Flying &&
                         !(options.PreferFlight && options.Mount && options.Flight && ride.MayFly &&
                           WayRoute.FlightLeg(Vector3.Distance(position, trip.Target.Position),
                               trip.Target.Position.Y - position.Y, options.Mount, options.Flight, options.PreferFlight)) &&
-                        !ride.Transition && !ride.InWater && !actor.IsCasting && !trip.CanResume(area, position) &&
+                        !ride.Transition && !ride.InWater && !actor.IsCasting && (closeInTown || !trip.CanResume(area, position)) &&
                         !ferry.Occupied && !crystals.ConfirmPending && selected != null &&
                         run.Current(selected, reader.ReadProgress(selected)) &&
-                        nav.Layer(area, trip.Target.Position, now) == WaterLayer.Dry &&
+                        (closeInTown || nav.Layer(area, trip.Target.Position, now) == WaterLayer.Dry &&
+                            !crystals.FasterNetwork(area, position, trip.Target.Position)) &&
                         nav.TryGroundHandoff(now))
                     {
-                        Note("已到达目标地图，等待 MTR 释放路线，再核对地面寻路。");
+                        Note(closeInTown ? "已到城内目标附近，等待 MTR 释放路线，核对交互位置。" :
+                            "已到达目标地图，等待 MTR 释放路线，再核对地面寻路。");
                         if (ReadyAfterStop(now)) Resume(now);
                         return;
                     }
@@ -485,6 +515,12 @@ public sealed partial class Plugin
             ride.Reset();
             trip.ContinueOnFoot();
             Note("已确认下马，继续步行至当前目标。");
+        }
+        if (run.Mode != RouteMode.Lead && trip.NearInteraction(zone, position))
+        {
+            if (!nav.CanReleaseAtGoal(position, now)) { Stop("导航已取消、暂停或被接管，已让出控制。"); return false; }
+            if (nav.Running) nav.StopForInteraction(now);
+            return ReadyAfterStop(now);
         }
         var travel = nav.Move(position, trip.Target, now);
         if (travel == TravelState.Blocked) { Stop(nav.Status); return false; }

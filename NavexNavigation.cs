@@ -123,6 +123,16 @@ internal sealed class NavexNavigation(IDalamudPluginInterface pi) : INavigationD
         SameInstance(provider) && ReferenceEquals(submitted, route) &&
         currentPlan.Handler is Func<ulong> id && id() == plan;
 
+    // Navex clears the active ID and waypoints at arrival. Only the exact
+    // plan we submitted can attest its final state before Release.
+    internal bool Arrived(Assembly provider, List<Vector3> route) =>
+        SameInstance(provider) && ReferenceEquals(submitted, route) &&
+        currentPlan.Handler is Func<ulong> current && current() == 0 &&
+        info.Matches(provider) && info.Handler is Func<ulong, PlanInfo> read &&
+        IsArrival(read(plan).State);
+
+    internal static bool IsArrival(int state) => state == 5; // Arrived, distinct from Canceled / UserCanceled
+
     public void Stop(Assembly provider, List<Vector3> route)
     {
         if (ReferenceEquals(route, submitted)) Abandon(provider);

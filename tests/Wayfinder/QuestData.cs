@@ -398,6 +398,35 @@ internal static partial class Program
             "阶段错误、脚本损坏或缺失时均不可假定标志位映射");
     }
 
+    private static void OfferMenu(GameData game, Quest quest)
+    {
+        var sheet = game.Excel.GetSheet<RawRow>(null, $"quest/{(ushort)quest.RowId / 100:000}/{quest.Id}");
+        var speaker = game.Excel.GetSheet<ENpcResident>().GetRow(quest.IssuerStart.RowId).Singular.ToString();
+        var answers = new QuestAnswers();
+        var dialogue = new QuestDialogue();
+        List<(string Key, string Text)> rows = [];
+        foreach (var line in sheet)
+        {
+            var key = line.ReadStringColumn(0).ToString();
+            var text = QuestInteraction.ScriptBody(line.ReadStringColumn(1).AsSpan(), "测试冒险者");
+            answers.Read(key, text);
+            dialogue.Read(key, text);
+            rows.Add((key, text));
+        }
+        var q = rows.FindIndex(r => r.Key.Contains("_Q1_", StringComparison.Ordinal));
+        Check(q >= 2 && q + 3 < rows.Count, "接取问答和三项回答可读");
+        dialogue.Observed(speaker, rows[q - 1].Text);
+        Check(QuestInteraction.CanAnchor(true, GoalKind.Unknown, 0) &&
+            !QuestInteraction.CanAnchor(false, GoalKind.Unknown, 0) && dialogue.NextQuestionRow == q,
+            "接取时发放人离开对象表，仍保留已核实的对白题号");
+        string[] labels = [rows[q + 3].Text, rows[q + 2].Text, rows[q + 1].Text];
+        Check(QuestInteraction.OfferQuestion(true, true, true, true, false, 0, 0, 1000, 1380) &&
+            QuestInteraction.StoryChoice(answers, labels, rows[q].Text, 1, QuestInteraction.Proof.AcceptanceStory,
+                -1, true, out var pick) == 2 && pick?.Question == q &&
+            QuestInteraction.StoryChoice(answers, labels, "", 2, QuestInteraction.Proof.AcceptanceStory,
+                q, true, out _) == 0, "接取阶段未返回事件编号时按剧本作答，兼容丢失题号和重新排序");
+    }
+
     private static void VillagerMenus(GameData game, Quest quest)
     {
         var script = game.Excel.GetSheet<RawRow>(null, $"quest/{(ushort)quest.RowId / 100:000}/{quest.Id}");
@@ -446,6 +475,7 @@ internal static partial class Program
     private static void DialogueSheets(GameData game, ExcelSheet<Quest> quests)
     {
         VillagerMenus(game, quests.GetRow(69572));
+        OfferMenu(game, quests.GetRow(70708));
         var dwarfTask = quests.GetRow(69090);
         var levelRows = game.Excel.GetSheet<Level>();
         string? ActorName(uint id) => game.Excel.GetSheet<ENpcResident>().GetRowOrDefault(id)?.Singular.ToString();

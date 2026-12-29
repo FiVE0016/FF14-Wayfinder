@@ -64,17 +64,18 @@ internal sealed partial class WayNavigation
     }
 
     internal bool Launch(Objective target, bool localOnly, FareMode fare, bool mount,
-        bool flight, bool teleport, long now, bool afterFerry = false, bool swim = false)
+        bool flight, bool teleport, long now, bool afterFerry = false, bool swim = false, bool cityNetwork = false)
     {
         if (!Inspect(now, out var ready, out _, out _) || !ready || mtr == null || world == null || ManualMovement())
             return false;
+        if (cityNetwork && (!localOnly || swim || afterFerry || target.Territory != Territory?.Invoke())) return false;
         if (swim && (!localOnly || afterFerry || target.Territory != Territory?.Invoke() ||
             Layer(target.Territory, target.Position, now) != WaterLayer.Open)) return false;
         var provider = mtr;
         if (provider == null) return false;
         var request = swim ? world.Swim(provider, target.Territory, target.Position) :
             world.Start(provider, target.Territory, target.Position, fare, mount,
-            flight && mount, localOnly, teleport, Expedition.Tolerance(target), afterFerry, MountId, Roulette, AutoPayFares);
+            flight && mount, localOnly, teleport, Expedition.Tolerance(target), afterFerry, MountId, Roulette, AutoPayFares, cityNetwork);
         selected = NavigationEngine.Realm;
         issuedBy = provider;
         local = request;
@@ -82,7 +83,7 @@ internal sealed partial class WayNavigation
         return true;
     }
 
-    internal bool FailedFlight => selected == NavigationEngine.Realm && local is { IsFaulted: true };
+    internal bool FailedRoute => selected == NavigationEngine.Realm && local is { IsFaulted: true };
 
     internal bool MissingFloor => local is { IsFaulted: true } &&
         local.Exception?.GetBaseException().Message.StartsWith("Could not reach ground within ", StringComparison.Ordinal) == true;

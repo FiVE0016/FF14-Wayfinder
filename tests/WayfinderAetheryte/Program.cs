@@ -50,6 +50,35 @@ Check(sites[217].Position == Vector3.Zero, "九号解决方案的原点应当合
 Check(Vector3.Distance(sites[216].Position, new(-24.44444f, 0, 7.22222f)) < .01f, "图莱尤拉地图偏移");
 Check(sites[238].Position == new Vector3(788, 0, -236), "水果码头");
 
+var maps = game.Excel.GetSheet<Lumina.Excel.Sheets.Map>();
+var cities = sheet.Where(c => c.AethernetGroup != 0 && !c.Invisible && c.Territory.RowId is > 0 and <= ushort.MaxValue)
+    .GroupBy(c => (ushort)c.Territory.RowId).Where(g => g.Count() > 1).ToArray();
+Check(cities.Length >= 20, "国服普通城内水晶网络覆盖下降");
+foreach (var city in cities)
+{
+    var nodes = AetheryteTravel.Network(city.Key, sheet, maps, markers);
+    Check(nodes.Select(n => n.Id).Order().SequenceEqual(city.Select(c => c.RowId).Order()),
+        $"城内水晶标记缺失或混入其他地图 {city.Key}");
+    Check(nodes.All(n => n.Group != 0 && float.IsFinite(n.Point.LengthSquared())), "城内节点有效");
+}
+var solution = AetheryteTravel.Network(1186, sheet, maps, markers);
+var centre = solution.Single(n => n.Id == 217);
+Check(centre.Point == Vector2.Zero && solution.Length >= 8, "九号解决方案零点与城内水晶");
+var east = solution.MaxBy(n => n.Point.X);
+var west = solution.MinBy(n => n.Point.X);
+var start = new Vector3(west.Point.X, 3, west.Point.Y);
+var end = new Vector3(east.Point.X, -1, east.Point.Y);
+Check(AetheryteTravel.FasterNetwork([west, east], start, end), "长途优先比较可用城内水晶");
+Check(AetheryteTravel.FasterNetwork([west with { Point = Vector2.Zero }, east with { Point = new(36, 0) }],
+    Vector3.Zero, new Vector3(36, 0, 0)), "不足五十米仍比较明显省时的城内水晶");
+Check(!AetheryteTravel.FasterNetwork([west], start, end) &&
+    !AetheryteTravel.FasterNetwork([west, east with { Group = (byte)(east.Group + 1) }], start, end) &&
+    !AetheryteTravel.FasterNetwork([west, east with { Id = west.Id }], start, end), "未解锁、不同网络及自身无捷径");
+Check(!AetheryteTravel.FasterNetwork(solution, start, start + Vector3.UnitX * 8) &&
+    !AetheryteTravel.FasterNetwork(solution, start, start + Vector3.UnitY * 40), "近距离与垂直距离不触发城内绕路");
+Check(!AetheryteTravel.FasterNetwork([west, east], Vector3.Zero, Vector3.UnitZ * 60),
+    "虽有已解锁水晶，绕路更慢时仍保留地面导航");
+
 var site = sites[8];
 TeleportInfo entry = new() { AetheryteId = 8, TerritoryId = site.Territory, GilCost = 325 };
 AetheryteQuote? Read(TeleportInfo e, bool unlocked = true, uint owner = 900, ushort origin = 132)

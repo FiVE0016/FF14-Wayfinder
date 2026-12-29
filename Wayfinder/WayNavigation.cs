@@ -26,9 +26,10 @@ internal sealed partial class WayNavigation : IDisposable
     private Assembly? mtr, vnm, nx, issuedBy;
     private int dirty = 1;
     private long nextScan, issuedAt, lastMoved, waitStart, retryAt;
-    private Vector3 goal, lastPosition;
+    private Vector3 goal, lastPosition, standOrigin;
     private uint zone;
-    private int retries, approachIndex;
+    private int retries, approachIndex, standIndex;
+    private bool adjusting;
     private GroundLanding landing;
     private bool skipNavex, skipVnav;
     private NavigationEngine selected;
@@ -261,10 +262,29 @@ internal sealed partial class WayNavigation : IDisposable
         catch (Exception) { return Halt("通道移动请求未成功，保留当前任务。"); }
     }
 
-    internal TravelState Move(Vector3 player, Objective target, long now) =>
-        Move(player, target.Position, Expedition.Tolerance(target), now, WayRoute.CanApproach(target));
+    private bool AtEnd(NavigationSnapshot state, Vector3 player) =>
+        route is { Count: > 0 } && issuedBy != null && GroundProvider == issuedBy &&
+        WayRoute.ReachedEnd(state, selected, player, route[^1],
+            selected == NavigationEngine.Navex && state.CanSubmit(selected) && navex.Arrived(issuedBy, route));
 
-    internal TravelState Move(Vector3 player, Vector3 destination, float tolerance, long now, bool approach = false)
+    internal bool CanReleaseAtGoal(Vector3 player, long now)
+    {
+        if (!Running) return true;
+        var state = Snapshot(now);
+        if (issuedBy == null) return false;
+        if (selected == NavigationEngine.Realm)
+            return mtr == issuedBy && WayRoute.RealmArrival(state, local);
+        if (GroundProvider != issuedBy) return false;
+        if (query != null) return !query.IsCanceled && state.CanContinue(selected, true, false);
+        return route != null &&
+            (state.CanContinue(selected, false, GroundDriver.Owns(issuedBy, route)) || AtEnd(state, player));
+    }
+
+    internal TravelState Move(Vector3 player, Objective target, long now, bool adjust = false) =>
+        Move(player, target.Position, Expedition.Tolerance(target), now, WayRoute.CanApproach(target), adjust);
+
+    internal TravelState Move(Vector3 player, Vector3 destination, float tolerance, long now, bool approach = false,
+        bool adjust = false)
     {
         if (disposed || Stopping) return TravelState.Blocked;
         try
@@ -273,8 +293,9 @@ internal sealed partial class WayNavigation : IDisposable
             var current = Territory?.Invoke() ?? 0;
             if (current == 0 || zone != 0 && current != zone) return Halt("所在区域变化，请重新核对目标");
             if (ManualMovement()) return Halt("检测到手动移动，已让出控制");
-            if (Vector3.DistanceSquared(player, destination) <= tolerance * tolerance)
+            if (!adjust && Vector3.DistanceSquared(player, destination) <= tolerance * tolerance)
             {
+                if (!CanReleaseAtGoal(player, now)) return Halt("导航已暂停、取消或被接管。");
                 Stop();
                 Status = "已进入目标范围";
                 return TravelState.Arrived;
@@ -288,6 +309,7 @@ internal sealed partial class WayNavigation : IDisposable
             if (Vector3.DistanceSquared(goal, destination) > 2.25f)
             {
                 goal = destination;
+                standIndex = 0;
                 return Retry(now, "目标位置变化", providerFailed: false);
             }
             if (landing.Waiting(player, now) || now < retryAt) return TravelState.Waiting;
@@ -300,6 +322,7 @@ internal sealed partial class WayNavigation : IDisposable
                 {
                     if (mtr != issuedBy || local == null) return Halt("MTR 实例已更换");
                     if (local.IsCanceled) return Halt("路线已被取消");
+                    if (adjust && local.IsCompleted) return ChangeStand(now);
                     if (local.IsCompleted) return Retry(now, local.IsFaulted ? "MTR 未找到可行路线" : "路线结束，尚未到达目标");
                     if (!snapshot.Realm.Own) return Halt("MTR 线路已交还其他调用方");
                 }
@@ -308,7 +331,11 @@ internal sealed partial class WayNavigation : IDisposable
                     if (issuedBy == null || GroundProvider != issuedBy) return Halt($"{GroundName} 实例已更换");
                     if (query != null) return FinishQuery(snapshot, player, tolerance, now, approach);
                     if (route == null || !snapshot.CanContinue(selected, false, GroundDriver.Owns(issuedBy, route)))
-                        return Halt($"{GroundName} 线路已结束、暂停或被接管");
+                    {
+                        if (!AtEnd(snapshot, player)) return Halt($"{GroundName} 线路已取消、暂停或被接管");
+                        if (adjust) return ChangeStand(now);
+                        return Retry(now, "路线走完后仍未接近目标", providerFailed: false);
+                    }
                 }
                 if (Vector3.DistanceSquared(lastPosition, player) >= .36f)
                 {
@@ -331,6 +358,18 @@ internal sealed partial class WayNavigation : IDisposable
                 Status = "等待当前区域的地面导航网格";
                 return TravelState.Waiting;
             }
+            var requested = goal;
+            if (adjust)
+            {
+                if (standIndex == 0) standOrigin = player;
+                if (WayRoute.NextStand(player, goal, standOrigin, ref standIndex) is not { } stand)
+                {
+                    standIndex = 0;
+                    return Retry(now, "未找到可交互站位");
+                }
+                requested = stand;
+            }
+            adjusting = adjust;
             approachIndex = 0;
             issuedAt = lastMoved = now;
             lastPosition = player;
@@ -338,7 +377,7 @@ internal sealed partial class WayNavigation : IDisposable
             if (preferred == NavigationEngine.Realm)
             {
                 issuedBy = mtr!;
-                local = localMove.InvokeFunc(goal, false);
+                local = localMove.InvokeFunc(requested, false);
                 Observe(local);
                 Status = "MTR 正在规划本区域地面路线";
             }
@@ -346,10 +385,11 @@ internal sealed partial class WayNavigation : IDisposable
             {
                 issuedBy = GroundProvider!;
                 cancel = new();
-                query = GroundDriver.Calculate(issuedBy, player, goal, cancel.Token);
+                query = GroundDriver.Calculate(issuedBy, player, requested, cancel.Token);
                 Observe(query);
                 Status = $"{GroundName} 正在计算地面路线";
             }
+            if (adjust) Status = $"{GroundName} 正在调整交互站位（{standIndex}）";
             if (Diagnostics?.Invoke() != false) log.Information("[寻路] {Engine} 第 {Attempt} 次规划，距离 {Distance} 米。", preferred, retries + 1, MathF.Round(Vector3.Distance(player, goal), 1));
             return TravelState.Waiting;
         }
@@ -375,6 +415,7 @@ internal sealed partial class WayNavigation : IDisposable
             return TravelState.Waiting;
         }
         if (query.IsCanceled) return Halt("算路已取消");
+        if (query.IsFaulted && adjusting && state.CanSubmit(selected)) return ChangeStand(now);
         if (query.IsFaulted) return Retry(now, $"{GroundName} 无可行路线");
         if (landing.Displaced(lastPosition, player, now))
         {
@@ -392,6 +433,8 @@ internal sealed partial class WayNavigation : IDisposable
             return Halt("其他导航任务已开始或接口状态发生变化");
         }
         var points = query.GetAwaiter().GetResult();
+        if (adjusting && (!WayRoute.ValidPath(points, goal, tolerance) ||
+            Vector3.DistanceSquared(player, points[^1]) < .64f)) return ChangeStand(now);
         if (!WayRoute.ValidPath(points, goal, tolerance))
         {
             // Keep one query in flight. All alternatives share the original
@@ -420,6 +463,16 @@ internal sealed partial class WayNavigation : IDisposable
         return TravelState.Moving;
     }
 
+    private TravelState ChangeStand(long now)
+    {
+        if (standIndex >= 8) return Retry(now, "已检查附近站位，暂时无法交互");
+        Release();
+        waitStart = now;
+        retryAt = now + 250;
+        Status = "目标暂时够不到，正在换个位置。";
+        return TravelState.Waiting;
+    }
+
     private TravelState Retry(long now, string reason, bool providerFailed = true)
     {
         if (providerFailed)
@@ -428,6 +481,7 @@ internal sealed partial class WayNavigation : IDisposable
             skipVnav |= selected == NavigationEngine.Vnav;
         }
         Release();
+        standIndex = 0;
         if (++retries > 2) return Halt(reason + "，已达到重算上限");
         waitStart = now;
         retryAt = now + 900;
@@ -520,7 +574,8 @@ internal sealed partial class WayNavigation : IDisposable
         crossedAt = settledAt = 0;
         ForgetProviders();
         zone = 0;
-        retries = 0;
+        retries = standIndex = 0;
+        adjusting = false;
         landing = default;
         skipNavex = skipVnav = false;
         retryAt = waitStart = 0;
