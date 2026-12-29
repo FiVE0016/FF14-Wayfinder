@@ -289,17 +289,24 @@ internal static unsafe class Program
                 Check(root.Handle != null && root.Active && !root.Hidden &&
                     root.DC.ChildWindows.Size == (wide ? 2 : 1), "任务视图宽窄布局 " + width);
                 var em = ImGui.GetFontSize();
-                var start = root.DC.CursorStartPos;
-                var area = root.ContentRegionRect.Max.X - start.X;
-                var spacing = .52f * em;
-                var tab = wide ? 5.4f * em : (area - spacing * 4) / 5;
-                var first = new Vector2(start.X + (wide ? area - 5 * tab - 4 * spacing : 0) + .5f * tab,
-                    start.Y + (wide ? 1.825f : 3.35f) * em);
+                var pad = root.WindowPadding;
+                var rail = MathF.Round(Math.Clamp(width * .195f, em * 12.15f, em * 15.75f));
+                Vector2 Tab(int index)
+                {
+                    if (!wide)
+                        return root.Pos + new Vector2(pad.X + (index + .5f) * (root.Size.X - pad.X * 2) / 5,
+                            (2.55f + 1.07f) * em);
+                    var brand = Math.Clamp(root.Size.Y * .117f, 3.6f * em, 5.3f * em);
+                    var section = Math.Clamp(root.Size.Y * .045f, 1.62f * em, 2.25f * em);
+                    var slot = Math.Min(3.42f * em, (root.Size.Y - brand - 2 * section - 2.95f * em) / 5);
+                    return root.Pos + new Vector2(rail * .5f,
+                        brand + .35f * em + section * (index >= 3 ? 2 : 1) + slot * (index + .5f));
+                }
                 foreach (var (index, name, marker) in new[]
                     { (1,"All","任务完成情况"), (2,"Map","自动完成当前地图所有任务"),
                         (3,"Settings","自动跳过所有对话"), (4,"Records","使用说明"), (0,"Quests","下一步") })
                 {
-                    var point = first + new Vector2(index * (tab + spacing), 0);
+                    var point = Tab(index);
                     io.AddMousePosEvent(point.X, point.Y); Render(width); Render(width);
                     Check(gate.GetValue(null) is true && io.WantCaptureMouse, $"页签不穿透 {name} {width}");
                     io.AddMouseButtonEvent(0,true); Render(width);
@@ -335,7 +342,7 @@ internal static unsafe class Program
                     }
                     var panes = root.DC.ChildWindows;
                     Check(panes.Size == (wide && name == "Quests" ? 2 : 1) &&
-                        panes[0].Pos.Y > point.Y && panes[0].Pos.X >= root.Pos.X &&
+                        (wide ? panes[0].Pos.X >= root.Pos.X + rail : panes[0].Pos.Y > point.Y) && panes[0].Pos.X >= root.Pos.X &&
                         panes[panes.Size - 1].Pos.X + panes[panes.Size - 1].Size.X <= root.Pos.X + root.Size.X + 1,
                         $"页面未溢出或遮盖导航 {name} {width}");
                     io.AddMousePosEvent(panes[0].Pos.X + 12, panes[0].Pos.Y + 15);
@@ -348,6 +355,35 @@ internal static unsafe class Program
                 Check(gate.GetValue(null) is false, $"窗外正常交还鼠标 {width}");
             }
 
+            var pixel = T("Plugin").GetMethod("Pixel", all)!.CreateDelegate<Func<Vector2,Vector2>>();
+            Check(pixel(new(31.45f, 22.78f)) == new Vector2(31, 23) &&
+                pixel(new(-.76f, .23f)) == new Vector2(-1, 0), "自绘标题按屏幕像素对齐");
+            Render(840);
+            var topWindow = Render(840);
+            Check((topWindow.Flags & ImGuiWindowFlags.NoTitleBar) != 0, "主窗口没有重叠的系统标题栏");
+            void TopClick(float offset)
+            {
+                var target = topWindow.Pos + new Vector2(topWindow.Size.X - topWindow.WindowPadding.X, 0) +
+                    new Vector2(-offset, 1.62f) * ImGui.GetFontSize();
+                io.AddMousePosEvent(target.X, target.Y); Render(840); Render(840);
+                io.AddMouseButtonEvent(0,true); Render(840);
+                io.AddMouseButtonEvent(0,false); Render(840);
+            }
+            TopClick(12);
+            io.AddInputCharacter('7'); Render(840);
+            Check(Get("filter") as string == "7", "顶栏搜索直接筛选已接任务");
+            TopClick(3.89f);
+            Check(Get("page").ToString() == "Settings", "顶栏快捷打开设置");
+            TopClick(6.04f);
+            Check(Get("page").ToString() == "Records", "顶栏快捷打开记录");
+            TopClick(12);
+            io.AddInputCharacter('2'); Render(840);
+            Check(Get("page").ToString() == "All" && filters.GetField("Text", all)!.GetValue(Get("allView")) as string == "2" &&
+                Get("filter") as string == "7", "在记录页输入转到全部任务检索，保留已接搜索词");
+            TopClick(3.89f);
+            Set("filter", "");
+            Set("allView", Activator.CreateInstance(filters)!);
+            command("/wf", "");
             var config = (ConfigStore)DispatchProxy.Create(T("Plugin").GetField("pi", all)!.FieldType, typeof(ConfigStore));
             Set("pi", config);
             var large = Array.CreateInstance(T("CatalogQuest"), 2304);
@@ -505,7 +541,8 @@ internal static unsafe class Program
                 command("/wf", "");
                 Render(width);
                 var frame = Render(width);
-                var where = frame.Pos + new Vector2(frame.Size.X - 10, 9);
+                var where = frame.Pos + new Vector2(frame.Size.X - frame.WindowPadding.X - .75f * ImGui.GetFontSize(),
+                    (width > 600 ? 1.62f : 1.275f) * ImGui.GetFontSize());
                 io.AddMousePosEvent(where.X, where.Y); Render(width); Render(width);
                 io.AddMouseButtonEvent(0,true); Render(width);
                 io.AddMouseButtonEvent(0,false); Render(width);

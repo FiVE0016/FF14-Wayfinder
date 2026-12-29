@@ -60,7 +60,7 @@ public sealed partial class Plugin
     {
         void Toggle(string name, bool value, Action<Settings, bool> apply, string help)
         {
-            if (ImGui.Checkbox(name, ref value))
+            if (Switch(name, ref value))
             {
                 var fresh = options.Copy();
                 apply(fresh, value);

@@ -35,7 +35,13 @@ public sealed partial class Plugin
     private static void Help(string text)
     {
         ImGui.SameLine();
-        ImGui.TextColored(Violet, "(?)");
+        var em = ImGui.GetFontSize();
+        var pos = ImGui.GetCursorScreenPos();
+        var size = new Vector2(em * 1.38f, em * 1.04f);
+        var draw = ImGui.GetWindowDrawList();
+        draw.AddRectFilled(pos, pos + size, 0x86473642, em * .16f);
+        Caption(pos + size * .5f, "?", LightInk, .5f);
+        ImGui.Dummy(size);
         if (!ImGui.IsItemHovered()) return;
         ImGui.BeginTooltip();
         ImGui.PushTextWrapPos(20 * ImGui.GetFontSize());
@@ -57,17 +63,18 @@ public sealed partial class Plugin
             return;
         }
         var em = ImGui.GetFontSize();
-        ImGui.SetNextWindowSize(new Vector2(49 * em, 34 * em), ImGuiCond.FirstUseEver);
+        ImGui.SetNextWindowSize(new Vector2(68 * em, 43 * em), ImGuiCond.FirstUseEver);
         ImGui.SetNextWindowSizeConstraints(new Vector2(24 * em, 24 * em), new Vector2(10000));
         foreach (var (slot, color) in Palette) ImGui.PushStyleColor(slot, color);
-        ImGui.PushStyleVar(ImGuiStyleVar.ChildRounding, em * .22f);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowRounding, 0f);
+        ImGui.PushStyleVar(ImGuiStyleVar.ChildRounding, em * .27f);
         ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(.52f * em, .41f * em));
         ImGui.PushStyleVar(ImGuiStyleVar.FrameRounding, em * .17f);
-        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(.76f * em, .66f * em));
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(.9f * em, .66f * em));
         try
         {
             var visible = ImGui.Begin("WAYFINDER###Wayfinder.Main", ref open, ImGuiWindowFlags.NoCollapse |
-                (page is View.All or View.Map ? CatalogFixed : ImGuiWindowFlags.None));
+                CatalogFixed | ImGuiWindowFlags.NoTitleBar);
             try
             {
                 if (visible) Contents(em);
@@ -93,7 +100,7 @@ public sealed partial class Plugin
             log.Warning("[WAYFINDER] 显示异常，已隐藏窗口并保留执行进度。{Type}", error.GetType().Name);
             return;
         }
-        finally { ImGui.PopStyleVar(4); ImGui.PopStyleColor(Palette.Length); }
+        finally { ImGui.PopStyleVar(5); ImGui.PopStyleColor(Palette.Length); }
         if (!open && Executing)
         {
             if (options.PluginStopOnly || options.KeepRunningWhenHidden) HideWindow();
@@ -107,13 +114,13 @@ public sealed partial class Plugin
         if (Executing) Note("已隐藏窗口，任务继续。输入 /wf 重新打开，/wf stop 停止。");
     }
 
-    private void Contents(float em)
+    private void PageBody(float em, float height)
     {
         var wide = ImGui.GetContentRegionAvail().X > 36 * em;
-        Masthead(em);
+        var start = ImGui.GetCursorScreenPos().Y;
         if (MapActive || BatchActive) QueueLine(em);
         var reserve = Executing || page == View.Map ? 2.75f * em : page == View.Quests ? 6.8f * em : 0;
-        var h = Math.Max(em * 6, ImGui.GetContentRegionAvail().Y - reserve);
+        var h = Math.Max(em * 6, height - (ImGui.GetCursorScreenPos().Y - start) - reserve);
         if (page != View.Quests)
         {
             ImGui.BeginChild(page switch
@@ -135,7 +142,7 @@ public sealed partial class Plugin
         if (wide)
         {
             ImGui.BeginChild("##journey", new Vector2(15 * em, h), true);
-            try { Journal(); } finally { ImGui.EndChild(); }
+            try { Journal(false); } finally { ImGui.EndChild(); }
             ImGui.SameLine();
         }
         ImGui.BeginChild("##details", new Vector2(0,h), true);
@@ -243,17 +250,19 @@ public sealed partial class Plugin
         ImGui.SetTooltip(message);
     }
 
-    private void Journal()
+    private void Journal(bool search = true)
     {
-        ImGui.TextColored(Violet, "已接任务");
-        Help("只读取当前角色已接取的普通任务。选择任务只更新预览，不会启动角色。执行期间先停止再切换。");
-        ImGui.SetNextItemWidth(-1);
+        Section("已接任务", "只读取当前角色已接取的普通任务。选择任务只更新预览，不会启动角色。执行期间先停止再切换。");
         var count = 0;
         ImGui.BeginDisabled(Executing);
         try
         {
-            var term = filter;
-            if (ImGui.InputTextWithHint("##filter", "任务名或编号", ref term, 96)) Filter(term);
+            if (search)
+            {
+                var term = filter;
+                ImGui.SetNextItemWidth(-1);
+                if (ImGui.InputTextWithHint("##filter", "任务名或编号", ref term, 96)) Filter(term);
+            }
             foreach (var q in journal)
             {
                 if (!Matches(q)) continue;
@@ -293,8 +302,7 @@ public sealed partial class Plugin
             finally { ImGui.PopStyleColor(); }
         }
         if (run.Active && lastEvent.Length > 0 && lastEvent != run.Status) ImGui.TextWrapped(lastEvent);
-        Section("下一步");
-        Help("仅带路到目标附近。单步执行到首次确认进度变化。连续执行可自动接续后续任务。传送和换区不消耗单步次数。" + StopHelp + "点 × 默认只隐藏窗口，已被游戏接受的传送可能仍会完成。");
+        Section("下一步", "仅带路到目标附近。单步执行到首次确认进度变化。连续执行可自动接续后续任务。传送和换区不消耗单步次数。" + StopHelp + "点 × 默认只隐藏窗口，已被游戏接受的传送可能仍会完成。");
         var standard = run.ForMode(RouteMode.Continuous, goals, zone, position);
         if (!run.Active && standard != null && !Expedition.CanAct(standard, standard.Territory))
             ImGui.TextColored(Gold, "连续执行会先到标记处，等任务进度更新后继续。");
@@ -359,25 +367,25 @@ public sealed partial class Plugin
         Section("传送与换区");
         var prefs = options.Copy();
         var zones = prefs.CrossZones;
-        if (ImGui.Checkbox("自动换区并续接", ref zones)) { prefs.CrossZones = zones; Save(prefs); }
+        if (Switch("自动换区并续接", ref zones)) { prefs.CrossZones = zones; Save(prefs); }
         Help("仅在目标可靠且需要换区时启用。优先本区，远处有多个不明确的候选时不出发。抵达后复核角色、任务和目标，单步模式仍只推进一步。");
         ImGui.BeginDisabled(!zones);
         try
         {
             var tp = prefs.Teleport;
-            if (ImGui.Checkbox("允许传送和付费交通", ref tp)) { prefs.Teleport = tp; Save(prefs); }
+            if (Switch("允许传送和付费交通", ref tp)) { prefs.Teleport = tp; Save(prefs); }
             Help("大水晶、渡船或陆行鸟驿站仍受下方费用策略限制。关闭后仅允许步行、骑乘飞行、地图出入口及免费城内水晶。");
             ImGui.BeginDisabled(!tp);
             try
             {
                 var fare = prefs.AutoPayFares;
-                if (ImGui.Checkbox("自动支付船费与驿站费", ref fare)) { prefs.AutoPayFares = fare; Save(prefs); }
+                if (Switch("自动支付船费与驿站费", ref fare)) { prefs.AutoPayFares = fare; Save(prefs); }
                 Help("默认开启。只用于当前任务路线的渡船、NPC 交通和陆行鸟驿站，仍遵守费用策略和金币保留额度。关闭时不规划这类交通，仍可使用大水晶。不会代点其他付款窗口。");
                 ImGui.BeginDisabled(!fare || prefs.Strategy == FareMode.FreeOnly);
                 try
                 {
                     var ferryEnabled = prefs.FerryFallback;
-                    if (ImGui.Checkbox("渡船异常自动接续", ref ferryEnabled)) { prefs.FerryFallback = ferryEnabled; Save(prefs); }
+                    if (Switch("渡船异常自动接续", ref ferryEnabled)) { prefs.FerryFallback = ferryEnabled; Save(prefs); }
                     Help("仅限允许付费的本次跨区行程。MTR 未认出船票时，接续本次新弹出的原票。登船超时或停滞时，等导航释放后再联系船员。核对航线、船员、目的地、票价和余额，每张票最多确认一次。旧窗口、手动操作或报价变化时不付款。");
                 }
                 finally { ImGui.EndDisabled(); }
@@ -399,20 +407,20 @@ public sealed partial class Plugin
         finally { ImGui.EndDisabled(); }
         Section("坐骑与飞行");
         var mount = prefs.Mount;
-        if (ImGui.Checkbox("长途自动骑乘", ref mount)) { prefs.Mount = mount; Save(prefs); }
+        if (Switch("长途自动骑乘", ref mount)) { prefs.Mount = mount; Save(prefs); }
         Help("同图长途、跨区或优先飞行越过高差时允许自动上马。可以骑着自己的坐骑启动，允许飞行时也可以在空中启动。MTR 会沿用当前坐骑，抵达时负责降落，下次召唤才按下方设置选择。");
         ImGui.BeginDisabled(!mount);
         try
         {
             MountPicker();
             var flight = prefs.Flight;
-            if (ImGui.Checkbox("允许飞行", ref flight)) { prefs.Flight = flight; Save(prefs); }
+            if (Switch("允许飞行", ref flight)) { prefs.Flight = flight; Save(prefs); }
             Help("自动飞行需要 MappingTheRealm（MTR）和当前区域的飞行权限。可在卫月插件安装器搜索插件名，检查安装和启用状态。仅使用 Navex 或 vnavmesh 时仍走地面。手动停止后不会在空中强制下马。");
             ImGui.BeginDisabled(!flight);
             try
             {
                 var preferFlight = prefs.PreferFlight;
-                if (ImGui.Checkbox("优先飞行接近目标", ref preferFlight)) { prefs.PreferFlight = preferFlight; Save(prefs); }
+                if (Switch("优先飞行接近目标", ref preferFlight)) { prefs.PreferFlight = preferFlight; Save(prefs); }
                 Help("默认开启。同图距离至少 50 米或高差至少 8 米时，能飞就优先通过 MTR 骑乘飞行，到目标附近落地下马。近距离平地和禁飞区沿用地面寻路顺序。");
             }
             finally { ImGui.EndDisabled(); }

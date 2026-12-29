@@ -10,10 +10,10 @@ public sealed partial class Plugin
 
     private static readonly (ImGuiCol Slot, Vector4 Value)[] Palette =
     [
-        (ImGuiCol.WindowBg, new(.022f,.024f,.033f,.988f)),
+        (ImGuiCol.WindowBg, new(.038f,.033f,.053f,.85f)),
         (ImGuiCol.TitleBg, new(.037f,.038f,.055f,1)),
         (ImGuiCol.TitleBgActive, new(.055f,.054f,.080f,1)),
-        (ImGuiCol.ChildBg, new(.051f,.052f,.071f,.95f)),
+        (ImGuiCol.ChildBg, new(.098f,.088f,.122f,.66f)),
         (ImGuiCol.PopupBg, new(.050f,.049f,.066f,.998f)),
         (ImGuiCol.Text, new(.910f,.903f,.955f,1)),
         (ImGuiCol.TextDisabled, new(.50f,.51f,.62f,1)),
@@ -25,7 +25,7 @@ public sealed partial class Plugin
         (ImGuiCol.Button, new(.124f,.115f,.169f,1)),
         (ImGuiCol.ButtonHovered, new(.30f,.22f,.45f,1)),
         (ImGuiCol.ButtonActive, new(.42f,.27f,.67f,1)),
-        (ImGuiCol.FrameBg, new(.102f,.10f,.138f,1)),
+        (ImGuiCol.FrameBg, new(.149f,.133f,.179f,.88f)),
         (ImGuiCol.FrameBgHovered, new(.23f,.18f,.35f,1)),
         (ImGuiCol.FrameBgActive, new(.31f,.21f,.51f,1)),
         (ImGuiCol.CheckMark, new(.76f,.63f,1,1)),
@@ -36,114 +36,160 @@ public sealed partial class Plugin
         (ImGuiCol.ResizeGrip, new(.51f,.38f,.84f,.38f)),
         (ImGuiCol.ResizeGripHovered, new(.76f,.61f,1,.9f)),
         (ImGuiCol.ResizeGripActive, new(.76f,.61f,1,1)),
+        (ImGuiCol.TableBorderLight, new(.34f,.32f,.41f,.46f)),
+        (ImGuiCol.PlotHistogram, new(.50f,.35f,.78f,1)),
+        (ImGuiCol.SliderGrab, new(.67f,.50f,.98f,1)),
+        (ImGuiCol.SliderGrabActive, new(.81f,.71f,1,1)),
+        (ImGuiCol.TextSelectedBg, new(.51f,.38f,.84f,.58f)),
+        (ImGuiCol.NavHighlight, new(.77f,.66f,1,1)),
     ];
+
+    private const uint AccentInk = 0xFFFFAABF;
+    private const uint MutedInk = 0xFFC9BBBA;
+    private const uint LightInk = 0xFFF8F0F1;
+    private const uint RuleInk = 0x6F857090;
+
+    private static readonly (View Page, string Label, string Caption, string Number)[] Pages =
+    [
+        (View.Quests, "已接任务", "下一步目标与执行方式", "01"),
+        (View.All, "全部任务", "角色完成情况与任务检索", "02"),
+        (View.Map, "当前地图", "按接取地点查看任务", "03"),
+        (View.Settings, "设置", "对话、交付与行程偏好", "04"),
+        (View.Records, "记录", "执行记录与使用说明", "05"),
+    ];
+
+    private static readonly string BuildLabel = "v" + typeof(Plugin).Assembly.GetName().Version;
+
+    // Use the current atlas at its native size. In particular, fractional
+    // layout widths must not turn into fractional glyph origins or scaling.
+    private static Vector2 Pixel(Vector2 p) => new(MathF.Round(p.X), MathF.Round(p.Y));
+
+    private static void Caption(Vector2 anchor, string text, uint ink, float alignment = 0)
+    {
+        var size = ImGui.CalcTextSize(text);
+        ImGui.GetWindowDrawList().AddText(Pixel(anchor - new Vector2(size.X * alignment, size.Y * .5f)), ink, text);
+    }
 
     private static void Diamond(Vector2 center, float radius, uint tint)
     {
-        var list = ImGui.GetWindowDrawList();
         var x = new Vector2(radius, 0);
         var y = new Vector2(0, radius);
-        list.AddQuadFilled(center - y, center + x, center + y, center - x, tint);
+        ImGui.GetWindowDrawList().AddQuadFilled(center - y, center + x, center + y, center - x, tint);
     }
 
-    private void Masthead(float em)
+    private static void Mark(View view, Vector2 center, float em, uint ink)
     {
-        var p = ImGui.GetCursorScreenPos();
-        var width = ImGui.GetContentRegionAvail().X;
-        var wide = width >= 45 * em;
-        var height = (wide ? 3.65f : 2.35f) * em;
-        var art = ImGui.GetWindowDrawList();
-        var center = p + new Vector2(height * .5f);
-        var gap = ImGui.GetStyle().ItemSpacing.X;
-        var tab = wide ? 5.4f * em : (width - 4 * gap) / 5;
-        var start = wide ? width - 5 * tab - 4 * gap : 0;
-        var rose = center + new Vector2(height * .5f + .60f * em, 0);
-        if (wide)
+        var d = ImGui.GetWindowDrawList();
+        var weight = Math.Max(1.15f, em * .08f);
+        Vector2 P(float x, float y) => center + new Vector2(x, y) * (em * .05f);
+        void Stroke(float x1, float y1, float x2, float y2) => d.AddLine(P(x1, y1), P(x2, y2), ink, weight);
+        switch (view)
         {
-            art.AddCircle(center, height * .46f, 0x99654F64, 52, 1f);
-            art.AddCircle(center, height * .41f, 0x85DAA18C, 52, 1f);
-            // The two intersecting arcs recall the compass. Leave the text and controls clear.
-            var span = start - 15 * em;
-            if (span > 2 * em)
-            {
-                var mid = p + new Vector2(14.5f * em + span * .5f, height * .5f);
-                var radius = Math.Min(span * .46f, em * 11f);
+            case View.Quests:
+                d.AddRect(P(-7,-9), P(7,9), ink, em * .10f, ImDrawFlags.None, weight);
+                Stroke(-3, -10, 3, -10);
+                Stroke(-4, 0, -1, 3); Stroke(-1, 3, 4, -3);
+                break;
+            case View.All:
                 for (var side = -1; side <= 1; side += 2)
                 {
-                    var previous = mid - new Vector2(radius, 0);
-                    for (var i = 1; i <= 32; i++)
-                    {
-                        var phi = i * MathF.PI / 32f;
-                        var point = mid + new Vector2(-MathF.Cos(phi) * radius, MathF.Sin(phi) * em * .57f * side);
-                        art.AddLine(previous, point, 0x654F4974, 1);
-                        previous = point;
-                    }
+                    Stroke(0, -6, side * 9, -8); Stroke(0, 8, side * 9, 6);
+                    Stroke(side * 9, -8, side * 9, 6);
                 }
-                art.AddCircle(mid, em * .62f, 0x968F6F8A, 26, 1);
-                Diamond(mid, em * .22f, 0xFFE8BCA4);
-                Diamond(mid + new Vector2(radius,0), em * .1f, 0xCCDFBFA7);
-                Diamond(mid - new Vector2(radius,0), em * .1f, 0xCCDFBFA7);
-            }
+                Stroke(0, -6, 0, 8);
+                break;
+            case View.Map:
+                Stroke(-9, -6, -3, -9); Stroke(-3, -9, 3, -6); Stroke(3, -6, 9, -9);
+                Stroke(-9, 9, -3, 6); Stroke(-3, 6, 3, 9); Stroke(3, 9, 9, 6);
+                Stroke(-9,-6,-9,9); Stroke(-3,-9,-3,6); Stroke(3,-6,3,9); Stroke(9,-9,9,6);
+                break;
+            case View.Settings:
+                for (var i = -1; i <= 1; ++i)
+                {
+                    var knob = i == 0 ? -4 : 3;
+                    Stroke(-9, i * 7, knob - 2, i * 7); Stroke(knob + 2, i * 7, 9, i * 7);
+                    d.AddCircle(P(knob, i * 7), em * .115f, ink, 12, weight);
+                }
+                break;
+            case View.Records:
+                d.AddCircle(center, em * .46f, ink, 24, weight);
+                Stroke(0,-6,0,0); Stroke(0,0,4,3);
+                break;
         }
-        if (textures != null && textures.GetFromManifestResource(typeof(Plugin).Assembly, "Wayfinder.Compass.png")
-            .GetWrapOrDefault() is { } emblem)
-        {
-            var pad = new Vector2(height * .045f);
-            art.AddImage(emblem.Handle, p + pad, p + new Vector2(height) - pad, Vector2.Zero, Vector2.One, 0xFFFFFFFF);
-        }
-        var state = passage != null ? (passage.CrossZone ? "跨区行程" : "本区行程") : MapActive && !BatchActive ? (following != null ? "后续任务" : "地图任务") : BatchActive && !run.Active ? "批量执行" : Stage(run.State);
-        ImGui.SetCursorScreenPos(rose - new Vector2(0, (wide ? 1.16f : .5f) * em));
-        ImGui.TextColored(Gold, "W A Y F I N D E R");
-        ImGui.SetCursorScreenPos(wide ? rose + new Vector2(0, .23f * em)
-            : p + new Vector2(width - 5.2f * em, height * .5f - .5f * em));
-        ImGui.TextColored(run.Active ? Teal : Violet, wide ? $"{state}   ·   {journal.Length} 项" : state);
-        ImGui.SetCursorScreenPos(p + new Vector2(start, wide ? height * .5f - em : height));
-        PageTab("已接任务", View.Quests, tab, em);
-        ImGui.SameLine();
-        PageTab("全部任务", View.All, tab, em);
-        ImGui.SameLine();
-        PageTab("当前地图", View.Map, tab, em);
-        ImGui.SameLine();
-        PageTab("设置", View.Settings, tab, em);
-        ImGui.SameLine();
-        PageTab("记录", View.Records, tab, em);
-        var y = p.Y + (wide ? height : height + 2 * em) + .31f * em;
-        art.AddLine(new(p.X, y), new(p.X + width, y), 0x78594B65);
-        art.AddLine(new(p.X, y), new(p.X + 3.65f * em, y), 0xFFE7A593, 1.5f);
-        ImGui.SetCursorScreenPos(new(p.X, y + .62f * em));
     }
 
-    private void PageTab(string label, View target, float width, float em)
+    private long compassRetry;
+
+    private void Compass(Vector2 center, float side)
     {
-        var active = page == target;
-        ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(0, ImGui.GetStyle().FramePadding.Y));
-        ImGui.PushStyleColor(ImGuiCol.Button, active ? new Vector4(.19f,.14f,.30f,1) : Vector4.Zero);
-        ImGui.PushStyleColor(ImGuiCol.Text, active ? Violet : Quiet);
-        try
+        var d = ImGui.GetWindowDrawList();
+        var lo = Pixel(center - new Vector2(side * .5f));
+        if (textures != null && Environment.TickCount64 >= compassRetry)
         {
-            if (ImGui.Button(label, new Vector2(width, 2 * em))) page = target;
-            if (active)
+            try
             {
-                var lo = ImGui.GetItemRectMin();
-                var hi = ImGui.GetItemRectMax();
-                ImGui.GetWindowDrawList().AddLine(new(lo.X,hi.Y), hi, 0xFFEE9FAD, 2);
+                if (textures.GetFromManifestResource(typeof(Plugin).Assembly, "Wayfinder.Compass.png")
+                    .GetWrapOrDefault() is { } emblem)
+                {
+                    d.AddImage(emblem.Handle, lo, lo + new Vector2(MathF.Round(side)), Vector2.Zero, Vector2.One, 0xFFFFFFFF);
+                    return;
+                }
             }
+            catch (Exception) { compassRetry = Environment.TickCount64 + 10000; }
         }
-        finally { ImGui.PopStyleColor(2); ImGui.PopStyleVar(); }
+        d.AddCircle(center, side * .43f, AccentInk, 36, 1.3f);
+        Diamond(center, side * .32f, AccentInk);
+        Diamond(center, side * .20f, 0xFF422E3E);
     }
 
-    private static void Section(string text)
+    private static void Section(string text, string? help = null)
     {
         var em = ImGui.GetFontSize();
         ImGui.Spacing();
         var pos = ImGui.GetCursorScreenPos();
         var end = pos.X + ImGui.GetContentRegionAvail().X;
-        Diamond(pos + new Vector2(.31f, .52f) * em, .23f * em, 0xFFEE9FB3);
-        ImGui.SetCursorPosX(ImGui.GetCursorPosX() + .93f * em);
-        ImGui.TextColored(Violet, text);
-        var left = ImGui.GetItemRectMax().X + em * .68f;
+        var draw = ImGui.GetWindowDrawList();
+        draw.AddRectFilled(Pixel(pos), Pixel(pos + new Vector2(Math.Max(2, em * .17f), em)), AccentInk);
+        ImGui.SetCursorPosX(ImGui.GetCursorPosX() + .67f * em);
+        ImGui.TextColored(Gold, text);
+        if (help != null) Help(help);
+        var left = ImGui.GetItemRectMax().X + em * .70f;
         if (end > left)
-            ImGui.GetWindowDrawList().AddLine(new(left, pos.Y + .54f * em), new(end, pos.Y + .54f * em), 0x6B857090);
+            draw.AddLine(new(left, pos.Y + .50f * em), new(end, pos.Y + .50f * em), RuleInk);
         ImGui.Spacing();
+    }
+
+    // The label and switch share one item for mouse and keyboard navigation.
+    // Use an ordinary text item so accessibility and ImGui text logs retain it.
+    private static bool Switch(string label, ref bool value)
+    {
+        var em = ImGui.GetFontSize();
+        var start = ImGui.GetCursorScreenPos();
+        var height = MathF.Ceiling(em * 1.48f);
+        var size = ImGui.CalcTextSize(label);
+        var width = Math.Min(ImGui.GetContentRegionAvail().X, 2.66f * em + size.X);
+        ImGui.PushStyleColor(ImGuiCol.Button, Vector4.Zero);
+        ImGui.PushStyleColor(ImGuiCol.ButtonHovered, Vector4.Zero);
+        ImGui.PushStyleColor(ImGuiCol.ButtonActive, Vector4.Zero);
+        bool toggle;
+        try { toggle = ImGui.Button("##switch" + label, new Vector2(width, height)); }
+        finally { ImGui.PopStyleColor(3); }
+        if (toggle) value = !value;
+        var hover = ImGui.IsItemHovered() || ImGui.IsItemFocused();
+        var d = ImGui.GetWindowDrawList();
+        var r = em * .54f;
+        var top = start + new Vector2(0, height * .5f - r);
+        var end = top + new Vector2(2.05f * em, 2 * r);
+        d.AddRectFilled(top, end, ImGui.GetColorU32(value ? new Vector4(.57f,.37f,.91f,1) :
+            new Vector4(.18f,.17f,.22f,1)), r);
+        d.AddRect(top, end, ImGui.GetColorU32(hover ? Violet : value ? new Vector4(.76f,.60f,1,.7f) :
+            new Vector4(.40f,.39f,.47f,.74f)), r);
+        d.AddCircleFilled(new(value ? end.X - r : top.X + r, top.Y + r),
+            r * .70f, ImGui.GetColorU32(value || hover ? Gold : Quiet), 20);
+        var after = ImGui.GetCursorScreenPos();
+        ImGui.SetCursorScreenPos(Pixel(start + new Vector2(2.65f * em, (height - size.Y) * .5f)));
+        ImGui.TextUnformatted(label);
+        ImGui.SetCursorScreenPos(after);
+        return toggle;
     }
 }

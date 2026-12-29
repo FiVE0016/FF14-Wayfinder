@@ -123,9 +123,9 @@ public sealed partial class Plugin
     {
         if (!compact)
         {
-            ImGui.TextColored(Gold, local && catalogArea != 0 ? $"{Region(catalogArea)} · 任务完成情况" :
-                local ? "当前地图 · 任务完成情况" : "全部任务 · 任务完成情况");
-            Help("按当前角色的完成记录统计，重复任务按任务编号只计一次。地图按任务接取点归属。可接取依据当前条件估算，以游戏现场为准。");
+            Section(local && catalogArea != 0 ? $"{Region(catalogArea)} · 任务完成情况" :
+                local ? "当前地图 · 任务完成情况" : "全部任务 · 任务完成情况",
+                "按当前角色的完成记录统计，重复任务按任务编号只计一次。地图按任务接取点归属。可接取依据当前条件估算，以游戏现场为准。");
         }
         if (catalog?.Ready != true || catalogOwner == 0 || local && catalogArea == 0)
         {
@@ -143,10 +143,6 @@ public sealed partial class Plugin
         if (!compact && ImGui.CalcTextSize(summary).X <= room.X) ImGui.TextColored(Quiet, summary);
         else if (ImGui.IsItemHovered()) ImGui.SetTooltip(summary);
         var wide = ImGui.GetContentRegionAvail().X > 34 * em;
-        ImGui.SetNextItemWidth(wide ? ImGui.GetContentRegionAvail().X - 20 * em : -1);
-        if (ImGui.InputTextWithHint("##search", "任务、编号、发放人或地图", ref view.Text, 96))
-        { view.Restart(); }
-        if (wide) ImGui.SameLine();
         ImGui.SetNextItemWidth(wide ? 8 * em : ImGui.GetContentRegionAvail().X * .43f);
         if (ImGui.BeginCombo("##status", CatalogStates[view.Status]))
         {
