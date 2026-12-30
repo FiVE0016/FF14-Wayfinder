@@ -14,7 +14,13 @@ namespace Wayfinder;
 // Only used for ranking landing points. The map marker has no height and does not
 // describe a walkable tile. Resume navigation from the actual player after loading.
 internal sealed record AetheryteQuote(uint Id, byte SubIndex, ushort Territory, Vector3 Position,
-    uint Cost, string Name, ushort Origin, uint Owner);
+    uint Cost, string Name, ushort Origin, uint Owner)
+{
+    // Kept only with the in-memory quote. Not a waypoint or a saved favorite.
+    internal ulong EstateId { get; init; }
+}
+
+internal enum Residence { None, Personal, Company, Apartment }
 
 internal sealed unsafe class AetheryteTravel(IDataManager data, IObjectTable objects,
     IClientState client, ICondition flags, IGameGui gui, IPartyList party)
@@ -146,7 +152,31 @@ internal sealed unsafe class AetheryteTravel(IDataManager data, IObjectTable obj
 
     // Framework thread only. Like IAetheryteList, refresh native prices but do it exactly
     // once per planning request, not once for every item. No native references escape.
-    internal AetheryteQuote[] Read()
+    internal AetheryteQuote[] Read() => ReadList(false);
+
+    // Housing aetherytes have no ordinary map marker or unlock bit. The
+    // game's current Telepo list is authoritative, including the sub-index.
+    internal static Residence HouseKind(uint id, byte subIndex, ushort territory)
+    {
+        var personal = (id, territory) is (59, 339) or (60, 340) or (61, 341) or (97, 641) or (165, 979);
+        var company = (id, territory) is (56, 339) or (57, 340) or (58, 341) or (96, 641) or (164, 979);
+        if (subIndex == 128 && (personal || company)) return Residence.Apartment;
+        if (subIndex != 0) return Residence.None;
+        return personal ? Residence.Personal : company ? Residence.Company : Residence.None;
+    }
+
+    internal static AetheryteQuote? HouseQuote(in TeleportInfo entry, uint owner, ushort origin)
+    {
+        if (entry.IsSharedHouse || entry.EstateType == EstateType.SharedEstate ||
+            entry.GilCost > 999_999_999 || origin == 0 || owner is 0 or 0xE0000000) return null;
+        var kind = HouseKind(entry.AetheryteId, entry.SubIndex, entry.TerritoryId);
+        if (kind == Residence.None || entry.IsApartment != (kind == Residence.Apartment)) return null;
+        var name = kind == Residence.Company ? "部队房屋" : kind == Residence.Personal ? "个人房屋" : "个人公寓";
+        return new(entry.AetheryteId, entry.SubIndex, entry.TerritoryId, Vector3.Zero,
+            entry.GilCost, name, origin, owner) { EstateId = entry.HouseId.Id };
+    }
+
+    internal AetheryteQuote[] ReadList(bool includeHousing)
     {
         if (Unstable || objects.LocalPlayer is not { } player || client.TerritoryType is 0 or > ushort.MaxValue ||
             Telepo.StaticAddressPointers.pInstance == null || Telepo.MemberFunctionPointers.UpdateAetheryteList == null)
@@ -166,6 +196,11 @@ internal sealed unsafe class AetheryteTravel(IDataManager data, IObjectTable obj
         for (var i = 0; i < entries.Count; i++)
         {
             ref readonly var info = ref entries[i];
+            if (HouseKind(info.AetheryteId, info.SubIndex, info.TerritoryId) != Residence.None)
+            {
+                if (includeHousing && HouseQuote(in info, owner, origin) is { } home) quotes.Add(home);
+                continue;
+            }
             if (!sites.TryGetValue(info.AetheryteId, out var site) ||
                 info.AetheryteId >= state->UnlockedAetherytes.Length * 8) continue;
             if (Quote(in info, site, owner, origin, state->IsAetheryteUnlocked(info.AetheryteId)) is { } quote)
@@ -185,7 +220,9 @@ internal sealed unsafe class AetheryteTravel(IDataManager data, IObjectTable obj
 
     internal static bool Verify(AetheryteQuote planned, ReadOnlySpan<AetheryteQuote> fresh, uint maxCost)
     {
-        if (planned.Cost > maxCost || planned.SubIndex != 0 || planned.Owner is 0 or 0xE0000000 ||
+        if (planned.Cost > maxCost || planned.SubIndex != 0 &&
+            HouseKind(planned.Id, planned.SubIndex, planned.Territory) != Residence.Apartment ||
+            planned.Owner is 0 or 0xE0000000 ||
             planned.Origin == 0 || planned.Id == 0 || planned.Territory == 0) return false;
         var found = false;
         foreach (var item in fresh)
@@ -226,7 +263,8 @@ internal sealed unsafe class AetheryteTravel(IDataManager data, IObjectTable obj
             }
         }
         reason = "目的地、解锁状态或实时报价变化，未请求传送。";
-        if (!Verify(quote, Read(), maxCost)) return false;
+        var house = HouseKind(quote.Id, quote.SubIndex, quote.Territory);
+        if (!Verify(quote, ReadList(house != Residence.None), maxCost)) return false;
         var travel = Telepo.Instance();
         if (travel == null || travel->ActiveTeleportRequest) return false;
         reason = "组队时不使用可能向队友发送邀请的大水晶传送。";

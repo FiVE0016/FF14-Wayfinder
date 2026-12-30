@@ -115,5 +115,27 @@ foreach (var changed in new[] {
     quote with { Cost = 324 }, quote with { Cost = 326 }, free
 })
     Check(!AetheryteTravel.Verify(quote, [changed], 500), "报价或身份变化未被拒绝");
+foreach (var (personal, company, area) in new (uint, uint, ushort)[] { (59, 56, 339), (60, 57, 340),
+    (61, 58, 341), (97, 96, 641), (165, 164, 979) })
+{
+    foreach (var (id, sub, label) in new (uint, byte, string)[] { (personal, 0, "个人房屋"),
+        (company, 0, "部队房屋"), (personal, 128, "个人公寓") })
+    {
+        var dest = sheet.GetRow(id);
+        Check(dest.Territory.RowId == area && (sub != 0 || dest.PlaceName.Value.Name.ToString() == label),
+            "国服住宅水晶 " + id);
+        var info = new TeleportInfo { AetheryteId = id, SubIndex = sub, TerritoryId = area, GilCost = 249 };
+        var home = AetheryteTravel.HouseQuote(info, 900, 132)!;
+        Check(home.Name == label && home.SubIndex == sub && AetheryteTravel.Verify(home, [home], 249) &&
+            !AetheryteTravel.Verify(home, [home], 0), "住宅地址与费用 " + label);
+        Check(AetheryteTravel.HouseQuote(info with { Ward = 1, Plot = 9 }, 900, 132) == null &&
+            AetheryteTravel.HouseQuote(info with { EstateType = FFXIVClientStructs.FFXIV.Client.Game.EstateType.SharedEstate }, 900, 132) == null &&
+            AetheryteTravel.HouseQuote(info with { SubIndex = 3 }, 900, 132) == null &&
+            AetheryteTravel.HouseQuote(info with { TerritoryId = 130 }, 900, 132) == null, "排除共享及不匹配住宅");
+        Check(!AetheryteTravel.Verify(home, [home with { EstateId = 1 }], 249) &&
+            !AetheryteTravel.Verify(home, [home with { Owner = 901 }], 249) &&
+            !AetheryteTravel.Verify(home, [home, home], 249), "二次核实住宅身份");
+    }
+}
 Console.WriteLine($"PASS WayfinderAetheryte · {sites.Count} 个普通大水晶 · {count} 项");
 return 0;
