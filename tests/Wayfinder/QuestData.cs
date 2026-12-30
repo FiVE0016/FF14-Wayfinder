@@ -224,12 +224,31 @@ internal static partial class Program
                 queue.Completed == 0 && accepted[0].Sequence == 1,
                 "地图和已接列表均连续暂放副本，不计为完成，接着执行普通任务");
         }
+        Lumina.Data.Files.LgbFile? LoadLayout(string name) =>
+            QuestReader.ValidQuestLayout(game.GetFile(name)?.Data) ? game.GetFile<Lumina.Data.Files.LgbFile>(name) : null;
+        foreach (var zone in new ushort[] { 130, 141 })
+        {
+            var bg = areas.GetRow(zone).Bg.ToString();
+            var prefix = "bg/" + bg[..(bg.LastIndexOf('/') + 1)];
+            var planner = game.GetFile(prefix + "planner.lgb")?.Data;
+            if (planner is { Length: >= 36 } && planner.AsSpan(32, 4).SequenceEqual("LGP1"u8))
+                Check(!QuestReader.ValidQuestLayout(planner), "拒绝把新版场景文件的分块标志读成层数");
+            var scene = game.GetFile(prefix + "planevent.lgb")!.Data;
+            Check(QuestReader.ValidQuestLayout(scene) && !QuestReader.ValidQuestLayout(scene.AsSpan(0, 35)),
+                "标准场景布置可以读取，头部截断时提前返回");
+            var invalid = scene.ToArray();
+            BitConverter.TryWriteBytes(invalid.AsSpan(32), int.MaxValue);
+            Check(!QuestReader.ValidQuestLayout(invalid), "拒绝异常层数");
+            invalid = scene.ToArray();
+            BitConverter.TryWriteBytes(invalid.AsSpan(36), int.MaxValue);
+            Check(!QuestReader.ValidQuestLayout(invalid), "拒绝越界场景图层");
+        }
         QuestReader.Site[] Search(uint id, byte step, bool missing = false, bool wrong = false)
         {
             var row = quests.GetRow(id);
             var raw = QuestReader.Resolve(row, step, levels, ReadScript, NpcName);
             return QuestReader.WithSingleArea(row, step, raw, levels, areas,
-                path => missing ? null : game.GetFile<Lumina.Data.Files.LgbFile>(path),
+                path => missing ? null : LoadLayout(path),
                 ReadScript, actor => wrong ? "其他人" : NpcName(actor),
                 actor => wrong ? "坏掉的探索辅助机？" : game.Excel.GetSheet<EObjName>().GetRowOrDefault(actor)?.Singular.ToString());
         }
@@ -263,7 +282,7 @@ internal static partial class Program
             var q = quests.GetRow(id);
             var sites = QuestReader.Resolve(q, seq, levels, ReadScript, NpcName);
             return QuestReader.WithInterviews(q, seq, sites, levels, areas,
-                path => missingScene ? null : game.GetFile<Lumina.Data.Files.LgbFile>(path), ReadScript);
+                path => missingScene ? null : LoadLayout(path), ReadScript);
         }
         QuestReader.Site[] Company(uint id, byte step)
         {
@@ -325,7 +344,7 @@ internal static partial class Program
             var q = quests.GetRow(id);
             var raw = QuestReader.Resolve(q, seq, levels, ReadScript, NpcName);
             Check(QuestReader.WithInterviews(q, seq, raw, levels, areas,
-                path => game.GetFile<Lumina.Data.Files.LgbFile>(path), ReadScript) == raw,
+                LoadLayout, ReadScript) == raw,
                 $"不把交物、特殊行为或附加条件当作逐人询问 {id}/{seq}");
         }
         foreach (var invalid in new[] { "在旅店展示凭证收集情报", "向店员询问情况，随后交付物品", "在街道使用道具打听情报",
@@ -400,7 +419,7 @@ internal static partial class Program
             "缺少场景、同名干扰和不明单件要求均保留搜索圈");
         Check(!QuestReader.SearchLayer("QST_JobNin3001_001", "QST_JobNin300") &&
             QuestReader.SearchLayer("QST_JOBNIN300_001", "QST_JobNin300"), "完整任务图层名边界");
-        foreach (var invalid in new[] { "寻找并使用", "调查并战斗", "调查后交付", "寻找后等待", "调查解开谜题", "调查后提交" })
+        foreach (var invalid in new[] { "寻找并使用", "调查并战斗", "调查后交付", "寻找后等待", "调查解开谜题", "寻找并解谜", "调查后提交" })
             Check(!QuestReader.SearchInstruction(invalid, false, null, false), "拒绝特殊指令 " + invalid);
         Check(!QuestReader.SearchInstruction("和佩利姆对话", true, "佩利姆", true) &&
             !QuestReader.SearchInstruction("寻找可疑目标后讨伐", false, null, false),
@@ -421,8 +440,81 @@ internal static partial class Program
         var ruins = quests.GetRow(69586);
         var search = QuestReader.Resolve(ruins, 1, levels);
         string? Background(ushort area) => game.Excel.GetSheet<TerritoryType>().GetRowOrDefault(area)?.Bg.ToString();
+        var zoo = quests.GetRow(70714);
+        var circle = QuestReader.Resolve(zoo, 2, levels);
+        var entryPoint = levels.GetRow(10500052);
+        var fight = QuestReader.WithFieldCombat(zoo, 2, circle, levels);
+        Check(fight is [{ Kind: GoalKind.Fight, BaseId: 0, Confidence: >= 80, LevelId: 10500064 }] &&
+            fight[0].Position == new System.Numerics.Vector3(entryPoint.X, entryPoint.Y, entryPoint.Z) &&
+            System.Numerics.Vector3.Distance(fight[0].Position, circle[0].Position) > 50 &&
+            QuestReader.EnemyBaseIds(zoo, 2, 1192, levels) is [17686] &&
+            QuestReader.EnemyBaseIds(zoo, 3, 1192, levels).Length == 0 &&
+            QuestReader.EnemyBaseIds(zoo, 2, 1186, levels).Length == 0,
+            "同一阶段三个怪物点交叉验证实际触发区，换区或推进后不再锁定");
+        Check(QuestReader.EnemyBaseIds(quests.GetRow(67398), 1, 400, levels) is [4036],
+            "普通野怪的名称编号不作为战斗对象编号");
+        QuestReader.Site[] CombatSites(uint id, byte step)
+        {
+            var q = quests.GetRow(id);
+            return QuestReader.Select(QuestReader.WithFieldCombat(q, step,
+                QuestReader.Resolve(q, step, levels, ReadScript, NpcName), levels), new());
+        }
+        var eggs = CombatSites(67378, 1);
+        Check(eggs.Length == 3 && eggs.All(s => s is { LevelId: 5887589, Kind: GoalKind.Fight,
+                Alternatives: true, Confidence: >= 80 }) && eggs.Select(s => s.Position).Distinct().Count() == 3,
+            "同一搜索圈可关联多个真实的刷怪触发区");
+        var machines = CombatSites(67482, 1);
+        Check(machines.Length == 3 && machines.Select(s => s.LevelId).Distinct().Count() == 3 &&
+            machines.All(s => s is { Kind: GoalKind.Fight, Alternatives: true, Confidence: >= 80 } &&
+                s.Position.Y > 77 && s.Position.Y < 79), "多个独立搜索区分别使用真实触发高度");
+        Check(CombatSites(67480, 1) is { Length: 3 } hunting &&
+            hunting.All(s => s is { Kind: GoalKind.Fight, Alternatives: true, Confidence: >= 80 }) &&
+            QuestReader.EnemyBaseIds(quests.GetRow(67480), 1, 399, levels) is [4033],
+            "同一种普通怪有多个活动区域时允许轮换");
+        Check(CombatSites(65561, 1) is [{ Kind: GoalKind.Fight, Confidence: >= 80 }] &&
+            QuestReader.EnemyBaseIds(quests.GetRow(65557), 2, 148, levels).Order().SequenceEqual([37u, 47u, 49u]) &&
+            QuestReader.EnemyBaseIds(quests.GetRow(65855), 3, 135, levels).Length == 0,
+            "低等级讨伐绑定各自的任务栏位，排除与实际刷怪记录不符的编号");
+        Check(CombatSites(65571, 1) is [{ Kind: GoalKind.Interact }] &&
+            QuestReader.EnemyBaseIds(quests.GetRow(65571), 1, 148, levels) is [142] &&
+            QuestReader.EnemyBaseIds(quests.GetRow(65571), 1, 135, levels).Length == 0,
+            "调查后刷怪保留原交互点，怪物记录只在该地点所在地图有效");
+        var papers = quests.GetRow(70715);
+        var areasToSearch = QuestReader.Resolve(papers, 1, levels);
+        var choices = QuestReader.WithEventObjects(papers, 1, areasToSearch, levels, Background,
+            LoadLayout, ReadScript);
+        Check(choices.Select(s => s.BaseId).SequenceEqual([2013913u, 2013914u, 2013915u]) &&
+            QuestReader.Select(choices, new()).All(s => s is { Kind: GoalKind.Interact, Confidence: >= 80,
+                Alternatives: true, AllRequired: false }) && Math.Abs(choices[0].Position.X - 226f) < .1f,
+            "多个搜索圈只需一张图纸，逐处前往纸片的真实位置");
+        Check(QuestReader.WithEventObjects(papers, 1, areasToSearch, levels, Background,
+            LoadLayout, _ => throw new InvalidDataException()) == areasToSearch,
+            "任务宏丢失不能把多个地点当成可任选");
+        var books = quests.GetRow(70711);
+        var volumes = QuestReader.WithEventObjects(books, 1, QuestReader.Resolve(books, 1, levels), levels, Background,
+            LoadLayout, ReadScript);
+        Check(volumes.Length == 3 && volumes.All(s => s is { AllRequired: true, Alternatives: false,
+            Kind: GoalKind.Interact, BaseId: >= 2013901 and <= 2013903 }), "三本书仍需全部回收");
+        var lamps = Search(70712, 2);
+        Check(Search(70712, 1) is [{ Kind: GoalKind.Interact, BaseId: 2013904 }] &&
+            lamps.Select(s => s.BaseId).Order().SequenceEqual([2013905u, 2013906u, 2013907u, 2013908u]) &&
+            lamps.All(s => s is { Alternatives: true, AllRequired: false, Kind: GoalKind.Interact }) &&
+            Search(70712, 3) is [{ Kind: GoalKind.Interact, BaseId: 2013909 }] &&
+            Search(70712, 255) is [{ Kind: GoalKind.TurnIn, BaseId: 1050622 }],
+            "寻找解谜线索按阶段定位木箱、候选街灯、花盆和最后的交付角色");
+        var fountain = quests.GetRow(70710);
+        var water = QuestReader.Resolve(fountain, 3, levels);
+        var items = game.Excel.GetSheet<EventItem>();
+        Check(QuestReader.WithEventItem(fountain, 3, water, levels, ReadScript, items) is
+            [{ Kind: GoalKind.Interact, BaseId: 2013899, EventItemId: 2003566, Confidence: >= 80 }],
+            "使用任务道具时原文地点和古老金币的宏都必须匹配");
+        Check(QuestReader.WithEventItem(fountain, 2, water, levels, ReadScript, items) == water &&
+            QuestReader.WithEventItem(fountain, 3, water, levels, _ => throw new InvalidDataException(), items) == water &&
+            QuestReader.WithEventItem(fountain, 3, water, levels,
+                _ => ReadScript($"quest/{(ushort)papers.RowId / 100:000}/{papers.Id}"), items) == water,
+            "道具条件跨阶段、缺失脚本或脚本不对应时都不使用");
         var salvage = QuestReader.WithEventObjects(ruins, 1, search, levels, Background,
-            name => game.GetFile<Lumina.Data.Files.LgbFile>(name));
+            LoadLayout);
         Check(salvage.Length == 2 && salvage.All(s => s.AllRequired && s.Territory == 896 &&
             s.Kind == GoalKind.Interact && s.Confidence >= 80) && salvage[0].BaseId == 2011456 &&
             salvage[1].BaseId == 2011457 && Math.Abs(salvage[0].Position.Z + 307.876f) < 0.05f &&

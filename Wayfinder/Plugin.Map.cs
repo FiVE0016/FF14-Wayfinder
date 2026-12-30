@@ -21,6 +21,8 @@ public sealed partial class Plugin
     private bool UnsettledMapTravel => issuingTransfer || mapDirect is { Submitted: true } ||
         mapRoute && remoteTransfer;
     private CrystalTrip? mapDirect;
+    private SpatialTrip? mapSpatial;
+    private GateTrip? mapGate;
     private long mapTick, mapWait, arrival, idleAfterOffer;
     private int waitVersion = -1;
     private string mapStatus = "";
@@ -105,11 +107,14 @@ public sealed partial class Plugin
 
     private void ClearOfferTrip()
     {
+        cityTrip = null;
         seeking = null;
         offerSession = null;
         mapRoute = triedTransport = registeredOffer = false;
         issuingTransfer = remoteTransfer = false;
         mapDirect = null;
+        mapSpatial = null;
+        mapGate = null;
         idleAfterOffer = arrival = 0;
     }
 
@@ -117,6 +122,8 @@ public sealed partial class Plugin
     // session across interruptions: it records callbacks sent before a load.
     private void RecoverMap(string reason, long now, bool defer)
     {
+        mapSpatial = null;
+        mapGate = null;
         mapRoute = triedTransport = issuingTransfer = remoteTransfer = false;
         mapDirect = null;
         arrival = idleAfterOffer = 0;
@@ -264,6 +271,22 @@ public sealed partial class Plugin
         {
             if (nav.Running) { Recover("接取途中遇敌，脱战后复核。", UnsettledMapTravel); return; }
             mapStatus = "遭遇战斗，脱战后核对任务";
+            return;
+        }
+        if (mapGate is { } walk)
+        {
+            if (seeking == null || reader.Completed(seeking.Id) || reader.ReadJournal().Any(q => q.Id == seeking.Id) ||
+                Unsafe(false, true) != null || now - mapWait > 600000)
+            { Recover("接取目标或地图条件变化，重新规划。"); return; }
+            FollowGate(walk, now, true);
+            return;
+        }
+        if (mapSpatial is { } path)
+        {
+            if (seeking == null || reader.Completed(seeking.Id) || reader.ReadJournal().Any(q => q.Id == seeking.Id) ||
+                Unsafe(false, true) != null || now - mapWait > 600000)
+            { Recover("接取目标或三维路线条件变化，重新规划。"); return; }
+            FollowSpatial(path, now, true);
             return;
         }
         if (mapRoute)
@@ -491,7 +514,7 @@ public sealed partial class Plugin
         var distance = Vector3.Distance(position, goal.Position);
         var live = local && goal.ObjectId != 0;
         var reachable = live && dialog.CanReach(goal);
-        if (local && (reachable || distance <= 3.5f && (ride.Mounted || !live)))
+        if (local && !ride.Flying && (reachable || distance <= 3.5f && (ride.Mounted || !live)))
         {
             if (!nav.CanReleaseAtGoal(position, now)) { Recover("路线已取消或被接管。"); return; }
             if (nav.Running || nav.GroundLeg) nav.StopForInteraction(now);
@@ -545,24 +568,24 @@ public sealed partial class Plugin
             var fly = local && ride.MayFly && WayRoute.FlightLeg(distance, goal.Position.Y - position.Y,
                 options.Mount, options.Flight, options.PreferFlight);
             var city = local && !fly && !ride.Mounted && crystals.FasterNetwork(zone, position, goal.Position);
-            if (!local || fly || city || ride.Flying || ride.InWater)
+            var wet = local && WaterRouting.NeedsGraph(ride.InWater, nav.Layer(zone, goal.Position, now));
+            if (!local || fly || city || ride.Flying || wet)
             {
                 if (!nav.FreeForInteraction(now)) return;
+                if ((city || !local) && nav.Inspect(now, out var fullRoute, out var basicRoute, out _) &&
+                    !fullRoute && basicRoute && BeginCity(goal, now, offer: true)) return;
+                if (local && nav.Inspect(now, out var travelReady, out _, out _) &&
+                    TryLocalPath(goal, now, wet, fly, travelReady, true))
+                {
+                    mapWait = now;
+                    return;
+                }
                 var grouped = !local && PartyTravel;
                 var fares = CurrentFares;
-                if (!local && !grouped && fares.Teleport && nav.Inspect(now, out var realm, out var ground, out var providers) &&
-                    providers.Realm.State == LocalToolkit.NavigationState.Missing &&
-                    WayRoute.DirectOnGround(realm, true, ground, fares.Teleport, ride.InWater, ride.Flying,
-                        ride.Mounted, ride.Stable))
+                if (!local && nav.Inspect(now, out var realm, out var ground, out var providers) && !realm && ground)
                 {
-                    if (data.GetExcelSheet<Lumina.Excel.Sheets.TerritoryType>().GetRowOrDefault(entry.Territory)
-                        is not { IsPvpZone: false, ContentFinderCondition.RowId: 0 } ||
-                        DirectRoute.Select(crystals.Read(), goal, fares.Strategy) is not { } quote)
-                    { DeferOffer("没有符合费用策略的直达水晶，未返回接取地。"); return; }
-                    triedTransport = true;
-                    mapDirect = new(identity.ContentId, goal, quote, fares.Strategy, ride.CurrentMount, now);
-                    mapStatus = $"直达{Region(entry.Territory)}接取任务";
-                    SubmitMapCrystal(mapDirect, now);
+                    if (!TryFieldRoute(goal, now, true, providers.Realm.State == LocalToolkit.NavigationState.Missing))
+                        DeferOffer("未找到符合费用和组队设置的出入口或水晶路线。");
                     return;
                 }
                 var preferred = options.MountId;
@@ -617,7 +640,7 @@ public sealed partial class Plugin
         var state = trip.Observe(identity.ContentId, catalogArea, loading || player == null, player?.Position ?? default, now);
         if (state == TravelState.Blocked) { Recover(trip.Detail, trip.Submitted); return; }
         if (loading || player == null || identity.ContentId == 0 || catalogArea == 0) return;
-        if (seeking == null || seeking.Territory != trip.Target.Territory || player.IsDead ||
+        if (seeking == null || seeking.Territory != trip.FinalArea || player.IsDead ||
             flags[ConditionFlag.InCombat] || nav.ManualMovement)
         { Recover("接取地或操作状态变化，已提交的传送仍可能生效。", trip.Submitted); return; }
         if (state == TravelState.Waiting || now < mapTick) return;
@@ -639,7 +662,8 @@ public sealed partial class Plugin
         }
         if (!trip.CanResume(zone, position)) return;
         mapDirect = null;
-        mapStatus = $"已抵达接取地，重新核实发放人 · {seeking.Name}";
+        triedTransport = false;
+        mapStatus = trip.Intermediate ? "已抵达中转地图，核实免费出口。" : $"已抵达接取地，重新核实发放人 · {seeking.Name}";
     }
 
     private void FollowIssuer(long now)
@@ -659,7 +683,17 @@ public sealed partial class Plugin
             return;
         }
         nav.Stop();
-        if (state == TravelState.Blocked) nav.AvoidRealmForWalk();
+        if (state == TravelState.Blocked)
+        {
+            nav.AvoidRealmForWalk();
+            if (ride.Flying && seeking.Territory == zone)
+            {
+                var goal = FindIssuer(seeking);
+                mapSpatial = new(identity.ContentId, zone, goal, now, false, failedRealm: true)
+                { Riding = true, Landing = WayRoute.NearLanding(position, goal.Position) };
+                mapWait = now;
+            }
+        }
         mapRoute = false;
         if (seeking.Territory != zone) { Recover("未能返回接取地，不重复传送。", uncertain: remoteTransfer); return; }
         mapStatus = $"核实发放人 · {seeking.Name}";

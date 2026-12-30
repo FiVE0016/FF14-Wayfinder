@@ -111,6 +111,7 @@ internal sealed unsafe class RideController(ICondition flags, IObjectTable objec
 
     internal TravelState Mount(long now) => Change(true, now);
     internal TravelState Dismount(long now) => Change(false, now);
+    internal TravelState DismountForCombat(long now) => Change(false, now, fieldCombat: true);
 
     private TravelState Halt(string message)
     {
@@ -118,10 +119,10 @@ internal sealed unsafe class RideController(ICondition flags, IObjectTable objec
         return TravelState.Blocked;
     }
 
-    private TravelState Change(bool mount, long now)
+    private TravelState Change(bool mount, long now, bool fieldCombat = false)
     {
         if (InWater || !client.IsLoggedIn || client.IsPvP || flags[ConditionFlag.BetweenAreas] || flags[ConditionFlag.BetweenAreas51] ||
-            flags[ConditionFlag.LoggingOut] || flags[ConditionFlag.InCombat] || flags[ConditionFlag.BoundByDuty] ||
+            flags[ConditionFlag.LoggingOut] || flags[ConditionFlag.InCombat] && (!fieldCombat || mount) || flags[ConditionFlag.BoundByDuty] ||
             flags[ConditionFlag.WatchingCutscene] || flags[ConditionFlag.WatchingCutscene78] ||
             flags[ConditionFlag.OccupiedInCutSceneEvent] || flags[ConditionFlag.OccupiedInQuestEvent] ||
             flags[ConditionFlag.OccupiedInEvent] || objects.LocalPlayer is not { Address: not 0, IsDead: false, CurrentHp: > 0 } p)

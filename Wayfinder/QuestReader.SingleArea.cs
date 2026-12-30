@@ -16,9 +16,9 @@ internal sealed unsafe partial class QuestReader
         ExcelSheet<TerritoryType> zones, Func<string, LgbFile?> load,
         Func<string, ExcelSheet<RawRow>> script, Func<uint, string?> npcName, Func<uint, string?> objectName)
     {
-        if (sequence is 0 or 255 || sites is not [{ Kind: GoalKind.Unknown, BaseId: 0 } site] ||
+        if (sequence == 0 || sites is not [{ Kind: GoalKind.Unknown, BaseId: 0 } site] ||
             levels.GetRowOrDefault(site.LevelId) is not { Type: 51 } level || level.Object.RowId != 0 ||
-            zones.GetRowOrDefault(site.Territory) is not { ContentFinderCondition.RowId: 0 } area ||
+            zones.GetRowOrDefault(site.Territory) is not { ContentFinderCondition.RowId: 0, IsPvpZone: false } area ||
             level.Territory.RowId != site.Territory || level.EventId.RowId != 0 && level.EventId.RowId != row.RowId)
             return sites;
         var index = -1;
@@ -48,8 +48,11 @@ internal sealed unsafe partial class QuestReader
                 l.Behavior != 0) return sites;
             if (!actors.Add(l.Listener)) return sites;
         }
-        if (actors.Count is 0 or > 8 || locations != actors.Count ||
+        if (actors.Count is 0 or > 8 || locations != actors.Count && (locations != 1 || quantity != 1) ||
             quantity != 1 && quantity != actors.Count) return sites;
+        var final = sequence == 255;
+        if (final && (actors.Count != 1 || !actors.Contains(row.TargetEnd.RowId) ||
+            row.TargetEnd.RowId is < 1000000 or >= 2000000)) return sites;
         var talk = actors.Any(id => id < 2000000);
         var group = talk && actors.Count > 1;
         if (group)
@@ -80,6 +83,7 @@ internal sealed unsafe partial class QuestReader
             var sheet = script($"quest/{(ushort)row.RowId / 100:000}/{name}");
             if (sheet.Count is 0 or > 2000) return sites;
             var match = false;
+            var alternatives = false;
             foreach (var line in sheet)
             {
                 if (!string.Equals(line.ReadStringColumn(0).ToString(), label, StringComparison.OrdinalIgnoreCase)) continue;
@@ -96,14 +100,25 @@ internal sealed unsafe partial class QuestReader
                     suffix = true;
                 }
                 var instruction = value.ToString();
-                if (group)
+                var clue = !suffix && ClueSearch(instruction);
+                if (final && !clue || locations != actors.Count && !clue) return sites;
+                if (clue && !group && quantity == 1 && (!talk || final))
+                {
+                    // Looking for a clue authorizes inspecting each verified
+                    // object, never choosing an answer or spending an item.
+                    foreach (var listener in row.QuestListenerParams)
+                        if (listener.ActorSpawnSeq == sequence && actors.Contains(listener.Listener) &&
+                            listener.ActorDespawnSeq != index) return sites;
+                    alternatives = actors.Count > 1;
+                }
+                else if (group)
                 {
                     if (!TalkInstruction(instruction, null, true) ||
                         instruction.IndexOfAny(['或', '任', '选', '先', '再', ' ']) >= 0) return sites;
                 }
                 else if (!SearchInstruction(instruction, talk, talk ? npcName(actors.Single()) : null, suffix)) return sites;
                 // If only one of several objects is needed, a search circle may contain decoys.
-                if (quantity == 1 && actors.Count > 1)
+                if (quantity == 1 && actors.Count > 1 && !alternatives)
                 {
                     if (suffix || !instruction.StartsWith("寻找", StringComparison.Ordinal)) return sites;
                     var noun = instruction[Math.Max(2, instruction.LastIndexOf('的') + 1)..];
@@ -147,10 +162,25 @@ internal sealed unsafe partial class QuestReader
             }
             if (points.Count != actors.Count || points.Values.Distinct().Count() != actors.Count) return sites;
             return points.Select(p => site with { BaseId = p.Key, Position = p.Value, Confidence = 88,
-                AllRequired = quantity > 1, Kind = talk ? GoalKind.Talk : GoalKind.Interact,
-                Reason = group ? $"同一区域逐一交谈，共 {quantity} 人" : quantity > 1 ? $"同一搜索区内需逐件调查，共 {quantity} 件" : "搜索区域、当前任务原文和场景对象一致" }).ToArray();
+                AllRequired = quantity > 1, Alternatives = alternatives,
+                Kind = final ? GoalKind.TurnIn : talk ? GoalKind.Talk : GoalKind.Interact,
+                Reason = alternatives ? "依次调查本区域内的线索，任务更新后停止" :
+                    group ? $"同一区域逐一交谈，共 {quantity} 人" : quantity > 1 ? $"同一搜索区内需逐件调查，共 {quantity} 件" : "搜索区域、当前任务原文和场景对象一致" }).ToArray();
         }
         catch (Exception) { return sites; }
+    }
+
+    private static bool ClueSearch(string instruction)
+    {
+        foreach (var prefix in new[] { "再次", "继续", "进一步" })
+            if (instruction.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                instruction = instruction[prefix.Length..];
+                break;
+            }
+        return instruction.StartsWith("寻找", StringComparison.Ordinal) &&
+            instruction.EndsWith("线索", StringComparison.Ordinal) &&
+            SearchInstruction(instruction, false, null, false);
     }
 
     internal static bool SearchLayer(string actual, string expected) =>
@@ -163,8 +193,13 @@ internal sealed unsafe partial class QuestReader
             return false;
         foreach (var token in new[] { "使用", "装备", "交给", "交付", "上交", "发言", "张望", "情感动作",
             "击败", "讨伐", "打倒", "消灭", "战斗", "击退", "救助", "捕获", "等待", "放弃", "突破", "挑战",
-            "过场", "剧情", "动画", "交还", "还给", "提交", "交予", "缴纳", "击杀", "击破", "解谜", "解开" })
+            "过场", "剧情", "动画", "交还", "还给", "提交", "交予", "缴纳", "击杀", "击破", "解开" })
             if (text.Contains(token, StringComparison.Ordinal)) return false;
+        // A puzzle can be the subject of a clue search. Solving one is a
+        // different action and never licenses an arbitrary inspection.
+        if (text.Contains("解谜", StringComparison.Ordinal) &&
+            (talk || suffix || !text.StartsWith("寻找", StringComparison.Ordinal) ||
+             !text.EndsWith("的线索", StringComparison.Ordinal))) return false;
         if (talk)
         {
             if (suffix || string.IsNullOrWhiteSpace(name)) return false;

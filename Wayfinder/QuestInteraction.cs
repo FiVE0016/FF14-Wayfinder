@@ -43,6 +43,7 @@ internal sealed unsafe partial class QuestInteraction(IGameGui gui, IObjectTable
     private HashSet<string>? script;
     private bool seen, completeSent, requestSent, gateSent, responded;
     private float confirmedRange;
+    internal bool Submitted => requestSent || completeSent || gateSent;
     internal bool Observed => responded || seen || pages != 0 || completeSent || requestSent || gateSent;
     private (uint Quest, uint Window, uint Job, long At)? rewardChoice;
     private readonly HashSet<int> menus = [];
@@ -307,7 +308,9 @@ internal sealed unsafe partial class QuestInteraction(IGameGui gui, IObjectTable
         var events = EventFramework.Instance();
         bool? allowed = events != null && EventFramework.MemberFunctionPointers.CheckInteractRange != null
             ? events->CheckInteractRange((GameObject*)me.Address, native, 1, false) : null;
-        if (!Eligible(goal.Kind, goal.Confidence, obj.ObjectKind, distance, allowed)) return false;
+        // Key items have their own action range. Type-1 checks test plain
+        // right-click interaction and can reject a location intended for an item.
+        if (!Eligible(goal.Kind, goal.Confidence, obj.ObjectKind, distance, goal.EventItemId == 0 ? allowed : null)) return false;
         target = native;
         return true;
     }
@@ -422,6 +425,32 @@ internal sealed unsafe partial class QuestInteraction(IGameGui gui, IObjectTable
         return Advance(box, page) ? step.Sent(OfferAction.Advanced, page, now) : OfferAction.Waiting;
     }
 
+    internal static bool VerifiedItemTarget(Objective goal, byte sequence, int count) =>
+        sequence is > 0 and < 255 && count > 0 && goal.Kind == GoalKind.Interact && goal.Confidence is >= 80 and <= 100 &&
+        goal.EventItemId is >= 2000000 and < 3000000 && goal.DataId is >= 2000000 and < 3000000 &&
+        goal.ObjectId is not (0 or 0xE0000000 or ulong.MaxValue) && goal.GateTo == 0;
+
+    private bool UseQuestItem(QuestEntry quest, Objective goal)
+    {
+        var bag = InventoryManager.Instance();
+        var actions = ActionManager.Instance();
+        if (bag == null || actions == null || ActionManager.MemberFunctionPointers.GetActionStatus == null ||
+            ActionManager.MemberFunctionPointers.UseAction == null || actions->ActionQueued ||
+            actions->AreaTargetingActionId != 0 || actions->AnimationLock > 0)
+            return Refuse("等待已有动作结束，再核对任务道具。");
+        if (!VerifiedItemTarget(goal, quest.Sequence, bag->GetItemCountInContainer(goal.EventItemId, InventoryType.KeyItems)))
+            return Refuse("未在任务道具栏确认当前步骤所需的道具，稍后复核。");
+        var code = actions->GetActionStatus(ActionType.EventItem, goal.EventItemId, goal.ObjectId);
+        if (code != 0) return Refuse($"任务道具暂不可用，游戏状态码 {code}。");
+        // Never fall through to a generic interaction, ordinary inventory item
+        // or current target when the original object has disappeared.
+        if (!Current(quest) || !ResolveTarget(goal, out _, out _) ||
+            !actions->UseAction(ActionType.EventItem, goal.EventItemId, goal.ObjectId, 0xFFFF))
+            return Refuse("游戏未接受本次任务道具请求，稍后重新核实。");
+        Status = $"已请求使用任务道具 {goal.EventItemId}，等待游戏确认进度。";
+        return true;
+    }
+
     internal bool Begin(QuestEntry quest, Objective goal, long now)
     {
         if (active != null) return false;
@@ -433,7 +462,7 @@ internal sealed unsafe partial class QuestInteraction(IGameGui gui, IObjectTable
         if (!ResolveTarget(goal, out var native, out var distance))
             return Refuse("目标变化或暂时无法交互，重新核对站位。");
         var target = TargetSystem.Instance();
-        if (target == null || TargetSystem.MemberFunctionPointers.InteractWithObject == null ||
+        if (goal.EventItemId == 0 && (target == null || TargetSystem.MemberFunctionPointers.InteractWithObject == null) ||
             native->GetGameObjectId().Id != goal.ObjectId || !native->GetIsTargetable())
             return Refuse("原生交互入口或目标不可用。");
 
@@ -443,6 +472,14 @@ internal sealed unsafe partial class QuestInteraction(IGameGui gui, IObjectTable
         movie = new(now, !InEvent);
         started = changed = submitted = now;
         Status = "已请求交互，等待游戏界面或任务进度变化。";
+        if (goal.EventItemId != 0)
+        {
+            if (!UseQuestItem(quest, goal)) return false;
+            if (Diagnostics?.Invoke() != false)
+                log.Information("[WAYFINDER] 任务 {Quest} 阶段 {Seq} 对象 {Base} 已请求使用任务道具 {Item}。",
+                    quest.Id, quest.Sequence, goal.DataId, goal.EventItemId);
+            return true;
+        }
         // The return value is not a quest acknowledgement.
         target->InteractWithObject(native, false);
         if (Diagnostics?.Invoke() != false) log.Information("[WAYFINDER] 交互请求 任务 {Quest} 阶段 {Seq} 目标表号 {Base}。", quest.Id, quest.Sequence, goal.DataId);

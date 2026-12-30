@@ -138,6 +138,13 @@ public sealed partial class Plugin
         }
         finally { ImGui.EndDisabled(); }
 
+        Section("野外战斗");
+        Toggle("自动处理寻路途中遭遇的敌人", options.AutoEncounter, static (s,v) => s.AutoEncounter = v,
+            "骑行或飞行中优先继续赶路。无法脱离时应战正在攻击自己的敌人，脱战后重新核对路线。");
+        Toggle("自动完成野外战斗任务", options.AutoFieldCombat, static (s,v) => s.AutoFieldCombat = v,
+            "接近任务要求的战斗地点，核实目标后攻击。优先借用 WrathCombo 自动循环，无法使用时尝试普通攻击。仅带路不接管战斗。");
+        Toggle("战斗结束后恢复原有循环设置", options.RestoreRotation, static (s,v) => s.RestoreRotation = v,
+            "开启时脱战即交还循环。关闭时同一阶段连续交战最多保留 2 秒。停止执行、切换角色或失去有效目标时立即交还。");
         Section("交付与记录");
         Toggle("自动交付任务并选择奖励", options.HandIn, static (s,v) => s.HandIn = v,
             "确认属于当前任务后，优先当前职业可用的装备，其次为可兑换金币的奖励，最后选首个可领取项。物品交付遵守当前游戏窗口的要求。");

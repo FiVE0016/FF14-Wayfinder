@@ -104,6 +104,11 @@ internal static unsafe class Program
             Write(legacy, "KeepRunningWhenHidden", false);
             Check(Read(legacy, "ContinueChain") is true, "连续执行默认接取后续");
             Check(Read(legacy, "FollowManualHandIns") is true, "待命时交付默认接续同系列");
+            Check(Read(legacy, "AutoEncounter") is true && Read(legacy, "AutoFieldCombat") is true &&
+                Read(legacy, "RestoreRotation") is true, "未保存过的三个野外战斗选项默认开启");
+            Write(legacy, "AutoEncounter", false);
+            Write(legacy, "AutoFieldCombat", advance);
+            Write(legacy, "RestoreRotation", !advance);
             Write(legacy, "FollowManualHandIns", false);
             Write(legacy, "ContinueChain", false);
             Write(legacy, "StartOnAccept", false);
@@ -121,6 +126,8 @@ internal static unsafe class Program
                 "关闭自动处理或关窗继续后升级仍保留");
             Check(Read(updated, "PluginStopOnly") is true && Read(updated, "KeepRunningWhenHidden") is false,
                 "仅从插件停止独立保留原关窗偏好");
+            Check(Read(updated, "AutoEncounter") is false && Read(updated, "AutoFieldCombat").Equals(advance) &&
+                Read(updated, "RestoreRotation").Equals(!advance), "野外三个开关可独立保存");
             Check(Read(updated, "FollowManualHandIns") is false, "保留待命时交付的开关");
             Check(Read(updated, "ContinueChain") is false, "后续任务开关可单独关闭并保留");
             Check(Read(updated, "StartOnAccept") is false, "关闭接取后启动后升级与复制仍保留");
@@ -352,7 +359,8 @@ internal static unsafe class Program
                             lastText.Contains("自动翻页阅读速度") && lastText.Contains("20 字") && lastText.Contains("40 字") &&
                             lastText.Contains("自动对话翻页") && lastText.Contains("自动选择对话选项") &&
                             lastText.Contains("自动选择选项") && lastText.Contains("传送与换区") &&
-                            lastText.Contains("坐骑与飞行"), $"设置页两组控件均可见 {width}");
+                            lastText.Contains("自动处理寻路途中遭遇的敌人") && lastText.Contains("自动完成野外战斗任务") &&
+                            lastText.Contains("战斗结束后恢复原有循环设置") && lastText.Contains("坐骑与飞行"), $"设置页两组控件均可见 {width}");
                     if (name == "Records")
                         Check(lastText.Contains("卫月插件安装器") && lastText.Contains("MappingTheRealm") &&
                             lastText.Contains("vnavmesh") && lastText.Contains("直达水晶"), $"记录页提供寻路插件指引 {width}");

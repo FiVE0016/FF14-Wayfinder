@@ -118,7 +118,6 @@ internal sealed partial class WayNavigation : IDisposable
     internal string? PluginHint(long now, NavigationNeed need, NavigationSnapshot? current = null)
     {
         if (need == NavigationNeed.None || Running || Stopping || disposed) return null;
-        var observe = false;
         try
         {
             bool installedRealm = false, installedVnav = false, installedNavex = false;
@@ -126,21 +125,15 @@ internal sealed partial class WayNavigation : IDisposable
             {
                 var name = plugin.InternalName;
                 if (name is not ("MappingTheRealm" or "vnavmesh" or "Navex")) continue;
-                if (plugin.IsLoaded)
-                {
-                    if (name == "MappingTheRealm" || NavigationGuide.AllowsGround(need))
-                        return null;
-                    observe = true;
-                }
+                if (plugin.IsLoaded) return null;
                 else if (name == "MappingTheRealm") installedRealm = true;
                 else if (name == "vnavmesh") installedVnav = true;
                 else if (name == "Navex") installedNavex = true;
             }
-            var state = current ?? (observe ? Snapshot(now) : default);
+            var state = current ?? default;
             return NavigationGuide.Missing(state, need, installedRealm, installedVnav, installedNavex);
         }
         catch (Exception) { return null; }
-        finally { if (observe && current == null) ForgetProviders(); }
     }
 
     internal bool FreeForInteraction(long now)
@@ -339,11 +332,72 @@ internal sealed partial class WayNavigation : IDisposable
             (state.CanContinue(selected, false, GroundDriver.Owns(issuedBy, route)) || AtEnd(state, player));
     }
 
+    private NavigationEngine SpatialEngine(NavigationSnapshot s, bool allowVnav, bool triedNx = false, bool triedVn = false)
+    {
+        var ready = false;
+        try { ready = nx != null && s.CanSubmit(NavigationEngine.Navex) && navex.SpatialReady(nx); }
+        catch (Exception) { /* A missing optional flight query does not disable ground movement. */ }
+        return WayRoute.Spatial(s, ready, allowVnav, triedNx, triedVn);
+    }
+
+    internal bool CanMoveSpatial(long now, bool allowVnav) => !Running && !Stopping && !disposed &&
+        SpatialEngine(Snapshot(now), allowVnav) != NavigationEngine.None;
+
+    private bool spatial, waterPath;
+    private long navexLanding, descending;
+    private NavigationChannel? floorQuery;
+    internal bool Descending => descending != 0;
+
+    // vnavmesh has a three-dimensional executor but doesn't append a Land
+    // action. Use it for a short vertical descent only above a verified floor.
+    // The caller still has to observe the game's real flight flag clearing.
+    internal bool Descend(Vector3 player, Vector3 target, long now)
+    {
+        if (disposed || Stopping || ManualMovement || (Territory?.Invoke() ?? 0) == 0) return false;
+        if (Descending)
+        {
+            if (selected == NavigationEngine.Vnav && route != null && issuedBy != null &&
+                Territory?.Invoke() == zone && WayRoute.DescentActive(player, lastPosition, now - descending) &&
+                Snapshot(now).CanContinue(selected, false, issuedBy == vnm && vnav.Owns(issuedBy, route)))
+                return true;
+            Stop(); // Stop rechecks identity. Never cancel a replacement plan.
+            return false;
+        }
+        if (Running || GroundLeg || !WayRoute.NearLanding(player, target) ||
+            !Snapshot(now).CanSubmit(NavigationEngine.Vnav) || vnm == null) return false;
+        floorQuery ??= new(pi.GetIpcSubscriber<Vector3, bool, float, Vector3?>("vnavmesh.Query.Mesh.PointOnFloor"));
+        if (!floorQuery.Matches(vnm) || floorQuery.Handler is not Func<Vector3, bool, float, Vector3?> find ||
+            find(player + Vector3.UnitY * .25f, false, .5f) is not { } floor ||
+            WayRoute.Descent(player, target, floor) is not { } end) return false;
+        try
+        {
+            selected = NavigationEngine.Vnav;
+            issuedBy = vnm;
+            zone = Territory!.Invoke();
+            lastPosition = player;
+            descending = now;
+            route = [end];
+            vnav.MoveSpatial(vnm, route);
+            return true;
+        }
+        catch (NavigationDeclined) { Stop(); return false; }
+    }
+
+    private string MovementKind => !spatial ? "地面" : waterPath ? "水域" : "飞行";
+    private Task<IReadOnlyList<Vector3>> Calculate(Vector3 start, Vector3 end) =>
+        !spatial ? GroundDriver.Calculate(issuedBy!, start, end, cancel!.Token) :
+        selected == NavigationEngine.Navex ? navex.CalculateSpatial(issuedBy!, start, end, cancel!.Token, waterPath) :
+            vnav.CalculateSpatial(issuedBy!, start, end, cancel!.Token);
+
+    internal TravelState MoveSpatial(Vector3 player, Vector3 target, float tolerance, long now, bool water, bool allowVnav,
+        bool airborne) => Move(player, target, tolerance, now, approach: false, threeDimensional: true, water: water,
+            allowVnav: allowVnav, airborne: airborne);
+
     internal TravelState Move(Vector3 player, Objective target, long now, bool adjust = false) =>
         Move(player, target.Position, Expedition.Tolerance(target), now, WayRoute.CanApproach(target), adjust);
 
     internal TravelState Move(Vector3 player, Vector3 destination, float tolerance, long now, bool approach = false,
-        bool adjust = false)
+        bool adjust = false, bool threeDimensional = false, bool water = false, bool allowVnav = false, bool airborne = false)
     {
         Exhausted = false;
         if (disposed || Stopping) return TravelState.Blocked;
@@ -356,6 +410,16 @@ internal sealed partial class WayNavigation : IDisposable
             if (!adjust && Vector3.DistanceSquared(player, destination) <= tolerance * tolerance)
             {
                 if (!CanReleaseAtGoal(player, now)) return Halt("导航已暂停、取消或被接管。");
+                if (airborne && spatial && !water && selected == NavigationEngine.Navex &&
+                    route != null && issuedBy != null && nx == issuedBy)
+                {
+                    if (navexLanding == 0) navexLanding = now;
+                    if (WayRoute.KeepLanding(airborne, selected, navex.Owns(issuedBy, route), now - navexLanding))
+                    {
+                        Status = "已到目标附近，等待 Navex 原路线完成降落。";
+                        return TravelState.Moving;
+                    }
+                }
                 Stop();
                 Status = "已进入目标范围";
                 return TravelState.Arrived;
@@ -363,9 +427,12 @@ internal sealed partial class WayNavigation : IDisposable
             if (zone == 0)
             {
                 zone = current;
+                spatial = threeDimensional;
+                waterPath = water;
                 goal = destination;
                 waitStart = now;
             }
+            if (spatial != threeDimensional || waterPath != water) return Halt("路线维度变化，重新核对导航。");
             if (Vector3.DistanceSquared(goal, destination) > 2.25f)
             {
                 goal = destination;
@@ -403,17 +470,24 @@ internal sealed partial class WayNavigation : IDisposable
                     lastPosition = player;
                 }
                 if (now - lastMoved > 8000) return Retry(now, "连续 8 秒没有位移");
-                Status = selected == NavigationEngine.Realm ? "MTR 正在沿地面导航" : $"{GroundName} 正在沿地面导航";
+                Status = selected == NavigationEngine.Realm ? "MTR 正在沿地面导航" : $"{GroundName} 正在沿{MovementKind}路线导航";
                 return TravelState.Moving;
             }
 
             // Select only when submitting a new route. Crossing the distance
             // threshold during movement does not interrupt a healthy provider.
-            var preferred = WayRoute.Select(snapshot, skipNavex, skipVnav,
+            var preferred = spatial ? SpatialEngine(snapshot, allowVnav, skipNavex, skipVnav)
+                : WayRoute.Select(snapshot, skipNavex, skipVnav,
                 adjust ? 0 : Vector3.Distance(player, goal), skipRealm, transportFailed);
             if (preferred == NavigationEngine.None)
             {
                 if (snapshot.Yield) return Halt("已有导航、暂停或接口状态不明，未接管移动");
+                if (spatial)
+                {
+                    var exhausted = Halt("当前三维路线不可达，重新核对落点和交通方式。");
+                    Exhausted = true;
+                    return exhausted;
+                }
                 if (skipRealm && snapshot.Navex.State != NavigationState.Loading &&
                     snapshot.Vnav.State != NavigationState.Loading)
                 {
@@ -455,9 +529,9 @@ internal sealed partial class WayNavigation : IDisposable
             {
                 issuedBy = GroundProvider!;
                 cancel = new();
-                query = GroundDriver.Calculate(issuedBy, player, requested, cancel.Token);
+                query = Calculate(player, requested);
                 Observe(query);
-                Status = $"{GroundName} 正在计算地面路线";
+                Status = $"{GroundName} 正在计算{MovementKind}路线";
             }
             if (adjust) Status = $"{(preferred == NavigationEngine.Realm ? "MTR" : GroundName)} 正在调整交互站位（{standIndex}）";
             if (Diagnostics?.Invoke() != false) log.Information("[寻路] {Engine} 第 {Attempt} 次规划，距离 {Distance} 米。", preferred, retries + 1, MathF.Round(Vector3.Distance(player, goal), 1));
@@ -513,7 +587,7 @@ internal sealed partial class WayNavigation : IDisposable
                 WayRoute.ApproachPoint(lastPosition, goal, tolerance, approachIndex) is not { } point)
                 return Retry(now, "路线无法到达目标范围");
             approachIndex++;
-            query = GroundDriver.Calculate(issuedBy!, player, point, cancel!.Token);
+            query = Calculate(player, point);
             Observe(query);
             Status = $"{GroundName} 正在寻找可以靠近任务角色的位置（{approachIndex}）";
             return TravelState.Waiting;
@@ -524,12 +598,13 @@ internal sealed partial class WayNavigation : IDisposable
         // Preserve the complete calculated path and keep the exact list used for
         // submission as the local identity for ownership and cancellation.
         route = [.. points];
-        GroundDriver.Move(issuedBy!, route).GetAwaiter().GetResult();
+        if (spatial && selected == NavigationEngine.Vnav) vnav.MoveSpatial(issuedBy!, route);
+        else GroundDriver.Move(issuedBy!, route).GetAwaiter().GetResult();
         cancel!.Dispose();
         cancel = null;
         query = null;
         lastMoved = now;
-        Status = $"{GroundName} 正在沿地面导航";
+        Status = $"{GroundName} 正在沿{MovementKind}路线导航";
         return TravelState.Moving;
     }
 
@@ -610,6 +685,7 @@ internal sealed partial class WayNavigation : IDisposable
             route = null;
             issuedBy = null;
             selected = NavigationEngine.None;
+            navexLanding = descending = 0;
             MayTeleport = false;
             local = null;
         }
@@ -654,7 +730,7 @@ internal sealed partial class WayNavigation : IDisposable
         ForgetProviders();
         zone = 0;
         retries = standIndex = 0;
-        adjusting = false;
+        spatial = waterPath = adjusting = false;
         landing = default;
         skipNavex = skipVnav = skipRealm = transportFailed = false;
         retryAt = waitStart = 0;

@@ -1,6 +1,7 @@
 using System.Numerics;
 using Wayfinder;
 
+FieldCombatTests.Run();
 var count = 0;
 void Check(bool ok, string description)
 {
@@ -159,6 +160,66 @@ foreach (var m in new[] { RouteMode.Lead, RouteMode.OneStep, RouteMode.Continuou
         "空中或骑乘起步，零距离也先交给三维路线降落");
     Check(fly.Arrive(132, 2800) && Step(fly, 3500).Intent == Intent.Wait, "稳定落地再复核");
     Check(m == RouteMode.Lead ? !fly.Active : Step(fly, 4100).Intent == Intent.Use, "带路不点人，任务落地才交互");
+}
+
+{
+    var actor = npc with { Kind = GoalKind.TurnIn };
+    var hand = q with { Sequence = 255 };
+    foreach (var submitted in new[] { false, true })
+    {
+        var turn = new Expedition();
+        turn.Start(hand, 1, 132, RouteMode.Continuous, 1000);
+        Decision At(long t) => turn.Tick(hand, 1, false, 132, actor.Position, [actor], t);
+        Check(At(1500).Intent == Intent.Wait && At(2050).Intent == Intent.Use, "首次联系交付人");
+        turn.ObserveResponse();
+        if (submitted) turn.MarkSubmitted();
+        turn.AfterDialogue(6500, false);
+        Check(At(9500).Intent == Intent.Wait && At(10600).Intent == Intent.Wait, "已关闭的交付对话留出回执时间");
+        Check(At(11200).Intent == (submitted ? Intent.Wait : Intent.Use), "仅未提交物品和奖励时重新找交付人");
+        if (submitted) continue;
+        turn.AfterDialogue(16000, true);
+        Check(At(22500).Intent == Intent.Wait && At(24000).Intent == Intent.Wait &&
+            At(24600).Intent == Intent.Use, "第二次未交付延长核对间隔");
+        turn.AfterDialogue(30000, true);
+        Check(At(40000).Intent == Intent.Wait && At(55000).Intent == Intent.Wait &&
+            turn.Locked == null, "批量执行留给队列暂放，不无限重复联系");
+    }
+
+    var absent = npc with { Kind = GoalKind.Interact, ObjectId = 0, DataId = 2013913, Alternatives = true };
+    var secondSite = absent with { DataId = 2013914, Position = remote };
+    var sites = new[] { absent, secondSite };
+    var search = Start();
+    Step(search, 1600, goals: sites);
+    Step(search, 7600, goals: sites);
+    Check(Step(search, 8800, goals: sites) is { Intent: Intent.Travel, Goal.DataId: 2013914 },
+        "三选一的现场对象未出现时尝试下一处");
+    var loaded = secondSite with { ObjectId = 245 };
+    Check(Expedition.Choose([absent, loaded], 132, npc.Position) == loaded, "优先有现场实物的候选点");
+    var trigger = npc with { Kind = GoalKind.Fight, ObjectId = 0, DataId = 0, Confidence = 88 };
+    var field = Start();
+    Check(Step(field, 1500, goals: [trigger], position: remote).Intent == Intent.Travel &&
+        Step(field, 2000, goals: [trigger]).Intent == Intent.Wait &&
+        Step(field, 3000, goals: [trigger]).Intent == Intent.Wait &&
+        field.State == Journey.AwaitProgress && field.Locked == trigger, "任务触发区域只进入待战，不当作对象点击");
+    var fields = new[] { trigger with { Alternatives = true },
+        trigger with { Alternatives = true, Position = remote } };
+    field = Start();
+    Step(field, 1500, goals: fields);
+    Step(field, 14000, goals: fields);
+    Check(Step(field, 15200, goals: fields) is { Intent: Intent.Travel, Goal: { } nextSite } &&
+        nextSite.Position == remote, "同类任务怪有多处出没地点时依次搜寻");
+    var item = loaded with { Alternatives = false, EventItemId = 2003566, Position = npc.Position };
+    var action = Start();
+    Step(action, 1500, goals: [item]);
+    Check(Step(action, 2100, goals: [item]).Intent == Intent.Use, "现场任务道具动作");
+    action.ItemUnavailable(2150, "动作未就绪", false);
+    Check(Step(action, 3500, goals: [item]).Intent == Intent.Wait && Step(action, 3800, goals: [item]).Intent == Intent.Wait &&
+        Step(action, 4400, goals: [item]).Intent == Intent.Use, "游戏拒绝道具请求后有间隔地重新核实");
+    action.MarkSubmitted();
+    action.AfterDialogue(11000, false);
+    Check(Step(action, 13000, goals: [item]).Intent == Intent.Wait &&
+        Step(action, 20000, goals: [item]).Intent == Intent.Wait && action.Locked == null,
+        "已提交的任务道具不因交互结束重复使用");
 }
 
 // The original incident ended a successful walk 2.9 m from the NPC.

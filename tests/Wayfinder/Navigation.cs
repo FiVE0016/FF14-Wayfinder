@@ -196,11 +196,11 @@ internal static partial class Program
             (NavigationGuide.Need(goal, 129, point, false, false, false, false), "跨区"),
         })
         {
-            var message = NavigationGuide.Missing(vnav, need);
+            var message = NavigationGuide.Missing(default, need);
             Check(message != null && message.Contains(label) && message.Contains("MappingTheRealm") &&
-                !message.Contains("vnavmesh") && !message.Contains("Navex") && NavigationGuide.Missing(nav, need) == null &&
-                NavigationGuide.Missing(navex, need) == message,
-                $"仅 MTR 可满足的行程提示正确插件，{label}");
+                message.Contains("vnavmesh") && message.Contains("Navex") && NavigationGuide.Missing(nav, need) == null &&
+                NavigationGuide.Missing(navex, need) == null && NavigationGuide.Missing(vnav, need) == null,
+                $"单装引擎不误报依赖，{label}");
         }
         foreach (var (need, realm, vnm, provider) in new[]
         {
@@ -212,8 +212,56 @@ internal static partial class Program
             Check(message != null && message.Contains(provider + " 已安装但未加载") &&
                 message.Contains("检查启用和加载状态") && !message.Contains("下载"), $"引导启用已有插件 {provider}");
         }
-        Check(NavigationGuide.Missing(default, NavigationNeed.Water, false, true)?.Contains("搜索 MappingTheRealm") == true,
-            "水域不提示启用无法满足需求的 vnavmesh");
+        Check(NavigationGuide.Missing(default, NavigationNeed.Water, false, true)?.Contains("vnavmesh 已安装") == true,
+            "水下已有 vnavmesh 时提示启用");
+        Check(WayRoute.Spatial(navex, true, true) == NavigationEngine.Navex &&
+            WayRoute.Spatial(vnav, false, true) == NavigationEngine.Vnav &&
+            WayRoute.Spatial(navex, false, true) == NavigationEngine.None &&
+            WayRoute.Spatial(vnav, true, false) == NavigationEngine.None, "三维路径按实际网格和水层选择单引擎");
+        Check(WayRoute.Spatial(nav, true, true, skipNavex: true) == NavigationEngine.Vnav &&
+            WayRoute.Spatial(nav, false, true, skipVnav: true) == NavigationEngine.None &&
+            WayRoute.Spatial(nav with { Realm = new(NavigationState.Moving) }, true, true) == NavigationEngine.None,
+            "三维失败时切换备用引擎，不抢其他路线");
+        var near = new Vector3(-572.44147f, -3.5231957f, -701.07745f);
+        var tree = new Vector3(-573.14417f, -1.0529175f, -702.05237f);
+        Check(WayRoute.NearLanding(near, tree) && !WayRoute.NearLanding(near + 12 * Vector3.UnitY, tree) &&
+            !WayRoute.NearLanding(near + 10 * Vector3.UnitX, tree), "目标附近浮空时可原地降落，不把上下层当作同一落点");
+        Check(Enumerable.Range(0, 4).Select(i => WayRoute.LandingPoint(near, tree, i)).Distinct().Count() == 4 &&
+            WayRoute.LandingPoint(near, tree, 4) == null, "四个备用落点有界且不修改原目标");
+        Check(WayRoute.KeepLanding(true, NavigationEngine.Navex, true, 3499) &&
+            !WayRoute.KeepLanding(true, NavigationEngine.Navex, true, 3500) &&
+            !WayRoute.KeepLanding(true, NavigationEngine.Navex, false, 100) &&
+            !WayRoute.KeepLanding(false, NavigationEngine.Navex, true, 100) &&
+            !WayRoute.KeepLanding(true, NavigationEngine.Vnav, true, 100), "Navex 仅保留同一条自有飞行路线的落地步骤");
+        var floor = near - Vector3.UnitY;
+        Check(WayRoute.Descent(near, tree, floor) is { } end && end.Y < floor.Y && end.X == near.X && end.Z == near.Z &&
+            WayRoute.Descent(near, tree, floor + Vector3.UnitZ) == null &&
+            WayRoute.Descent(near, tree, floor - Vector3.UnitY * 10) == null &&
+            WayRoute.Descent(near, tree, near + Vector3.UnitY) == null &&
+            WayRoute.Descent(near, tree, new(float.NaN, 0, 0)) == null, "vnavmesh 仅可对准已核实的脚下近地面垂直短降");
+        Check(WayRoute.DescentActive(floor, near, 1799) && !WayRoute.DescentActive(floor, near, 1800) &&
+            !WayRoute.DescentActive(floor + Vector3.UnitX * 2, near, 400) &&
+            !WayRoute.DescentActive(floor - Vector3.UnitY * 10, near, 400), "短降有时限并核对横移与高度");
+        if (Environment.GetEnvironmentVariable("FFXIV_SQPACK") is { } sq && Directory.Exists(sq))
+        {
+            using var files = new Lumina.GameData(sq, new Lumina.LuminaOptions
+                { DefaultExcelLanguage = Lumina.Data.Language.ChineseSimplified });
+            var graph = new FieldGates(files.Excel.GetSheet<Lumina.Excel.Sheets.TerritoryType>());
+            Check(graph.Load(p => files.GetFile<Lumina.Data.FileResource>(p)?.Data, 4096), "加载国服免费地图出口");
+            var steps = graph.Distances(141, 20);
+            var gate = graph.Next(130, Vector3.Zero, steps, 20);
+            Check(gate is { To: 141 } && steps[130] == 1 && !steps.ContainsKey(1224) &&
+                graph.Next(141, Vector3.Zero, steps, 20) == null, "本地地图解析有效，剔除副本及自循环");
+            graph.Failed(gate!.Value, 20);
+            Check(graph.Next(130, Vector3.Zero, graph.Distances(141, 22), 22) != gate &&
+                graph.Next(130, Vector3.Zero, graph.Distances(141, 130020), 130020) == gate, "出口失败后临时改道");
+            var nextMap = new AetheryteQuote(9, 0, 130, default, 30, "中转", 1192, 10);
+            Check(FieldGates.Via([nextMap], steps, 1192, FareMode.Fastest, false, true) == nextMap &&
+                FieldGates.Via([nextMap], steps, 1192, FareMode.Fastest, true, true) == null &&
+                FieldGates.Via([nextMap], steps, 1192, FareMode.FreeOnly, false, true) == null &&
+                FieldGates.Via([nextMap], steps, 1192, FareMode.Cheapest, false, false) == null,
+                "跨区中转遵守组队、禁传和禁付费设置");
+        }
         foreach (var state in new[] { NavigationState.Loading, NavigationState.Idle, NavigationState.Unknown })
             Check(NavigationGuide.Missing(new(default, new(state), default), ground) == null &&
                 NavigationGuide.Missing(new(new(state), default, default), NavigationNeed.Transfer) == null,

@@ -30,14 +30,14 @@ internal static class NavigationGuide
         bool vnavInstalled = false, bool navexInstalled = false)
     {
         if (state.Yield || state.Realm.State != NavigationState.Missing || need == NavigationNeed.None ||
-            AllowsGround(need) && (state.Navex.State != NavigationState.Missing || state.Vnav.State != NavigationState.Missing)) return null;
+            state.Navex.State != NavigationState.Missing || state.Vnav.State != NavigationState.Missing) return null;
         var reason = need switch
         {
             NavigationNeed.Flight => "空中出发需要飞行和降落导航。",
-            NavigationNeed.Riding => "骑着坐骑跨区需要完整行程和落地导航。",
+            NavigationNeed.Riding => "骑着坐骑跨区需要可用的地图出口或个人交通。",
             NavigationNeed.Water => "当前水域需要三维寻路。",
-            NavigationNeed.Transfer => "本次行程需要完整跨区寻路。",
-            NavigationNeed.Direct => "完整跨区可用 MappingTheRealm。有合规的直达水晶时，也可用 Navex 或 vnavmesh 走地面。",
+            NavigationNeed.Transfer => "跨区需要可用的地图出口或个人交通。",
+            NavigationNeed.Direct => "可按组队和费用设置使用直达水晶、中转或免费出口。",
             _ => "同图带路需要地面寻路插件。",
         };
         if (AllowsGround(need))
@@ -46,7 +46,8 @@ internal static class NavigationGuide
             if (vnavInstalled) return reason + "vnavmesh" + CheckLoaded;
         }
         if (realmInstalled) return reason + "MappingTheRealm" + CheckLoaded;
-        if (!AllowsGround(need)) return reason + "请在卫月插件安装器搜索 MappingTheRealm，下载安装并启用。";
+        if (navexInstalled) return reason + "Navex" + CheckLoaded;
+        if (vnavInstalled) return reason + "vnavmesh" + CheckLoaded;
         return reason + "请在卫月插件安装器搜索 Navex、vnavmesh 或 MappingTheRealm，下载安装并启用其中一个。";
     }
 }

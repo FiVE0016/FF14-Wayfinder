@@ -11,7 +11,7 @@ internal sealed unsafe partial class QuestReader
 {
     internal readonly record struct Site(uint LevelId, uint BaseId, ushort Territory,
         Vector3 Position, GoalKind Kind, int Confidence, string Reason, bool AllRequired = false,
-        byte CompletionMask = 0, bool ProgressVerified = false);
+        byte CompletionMask = 0, bool ProgressVerified = false, uint EventItemId = 0, bool Alternatives = false);
 
     // Batch runs can reach a mandatory instance before the route planner has a
     // usable coordinate. Inspect the current objective in the game tables first.
@@ -230,24 +230,34 @@ internal sealed unsafe partial class QuestReader
     }
 
     // A search circle may be several floors away from its actual item. Bind
-    // only unique scene objects matched to all required areas in this step.
+    // only unique scene objects matched to the current areas. Alternatives are
+    // a search order, not a requirement to interact with every object.
     internal static Site[] WithEventObjects(Quest row, byte sequence, Site[] sites, ExcelSheet<Level> levels,
-        Func<ushort, string?> background, Func<string, Lumina.Data.Files.LgbFile?> load)
+        Func<ushort, string?> background, Func<string, Lumina.Data.Files.LgbFile?> load,
+        Func<string, ExcelSheet<RawRow>>? script = null)
     {
         if (sequence is 0 or 255 || sites.Length is < 2 or > 8 ||
             sites.Any(s => s.Kind != GoalKind.Unknown || s.BaseId != 0 || s.Territory != sites[0].Territory ||
                 levels.GetRowOrDefault(s.LevelId)?.Type != 51)) return sites;
-        var count = 0;
-        foreach (var todo in row.TodoParams)
+        var slot = -1;
+        var alternatives = false;
+        for (var i = 0; i < row.TodoParams.Count; i++)
         {
+            var todo = row.TodoParams[i];
             if (todo.ToDoCompleteSeq != sequence) continue;
-            if (++count != 1 || todo.ToDoQty != sites.Length) return sites;
+            if (slot >= 0 || todo.ToDoQty != 1 && todo.ToDoQty != sites.Length ||
+                !todo.ToDoLocation.Where(l => l.RowId != 0).Select(l => l.RowId).SequenceEqual(sites.Select(s => s.LevelId)))
+                return sites;
+            slot = i;
+            alternatives = todo.ToDoQty == 1;
         }
-        if (count != 1) return sites;
+        if (slot < 0 || alternatives && (script == null || !SearchForEventItem(row, slot, script))) return sites;
         HashSet<uint> ids = [];
         foreach (var l in row.QuestListenerParams)
         {
-            if (l.ActorSpawnSeq != sequence || l.Listener is < 2000000 or >= 3000000) continue;
+            if (l.ActorSpawnSeq != sequence || l.Listener == 0) continue;
+            if (alternatives && (l.ActorDespawnSeq != slot || l.QualifiedBool)) return sites;
+            if (l.Listener is < 2000000 or >= 3000000) continue;
             if (l.ActorDespawnSeq == 255 || l.QuestUInt8A != 1 || l.ItemBool || l.BehaviorBool ||
                 l.AcceptBool || l.ConditionType != 0 || l.ConditionValue != 0 || l.Behavior != 0 ||
                 !ids.Add(l.Listener)) return sites;
@@ -263,12 +273,16 @@ internal sealed unsafe partial class QuestReader
             if (bg == null || bg.LastIndexOf('/') < 0) return sites;
             var layout = load("bg/" + bg[..(bg.LastIndexOf('/') + 1)] + "planevent.lgb");
             if (layout == null) return sites;
+            var name = row.Id.ToString();
+            var split = name.LastIndexOf('_');
+            if (alternatives && split < 1) return sites;
             Dictionary<uint, Vector3> points = [];
             foreach (var layer in layout.Layers)
             foreach (var obj in layer.InstanceObjects)
             {
                 if (obj.Object is not Lumina.Data.Parsing.Layer.LayerCommon.EventInstanceObject e ||
                     !ids.Contains(e.ParentData.BaseId)) continue;
+                if (alternatives && !SearchLayer(layer.Name, "QST_" + name[..split])) return sites;
                 var p = obj.Transform.Translation;
                 Vector3 pos = new(p.X, p.Y, p.Z);
                 if (!Valid(pos) || pos == default || !points.TryAdd(e.ParentData.BaseId, pos)) return sites;
@@ -285,7 +299,8 @@ internal sealed unsafe partial class QuestReader
                 if (distance > 64 * 64 || distance >= Vector3.DistanceSquared(nearest[1].Value, site.Position) ||
                     !assigned.Add(id)) return sites;
                 result[i] = site with { BaseId = id, Position = position, Kind = GoalKind.Interact,
-                    Confidence = 90, AllRequired = true, Reason = "任务区域、场景布置与本阶段调查对象一致" };
+                    Confidence = 90, AllRequired = !alternatives, Alternatives = alternatives,
+                    Reason = alternatives ? "逐处寻找任务道具，找到一件即可" : "任务区域、场景布置与本阶段调查对象一致" };
             }
             return result;
         }
@@ -343,7 +358,7 @@ internal sealed unsafe partial class QuestReader
             return npc ? (GoalKind.Talk, 90, "当前步骤与对话对象一致")
                        : (GoalKind.Interact, 90, "当前步骤与场景调查物一致");
         }
-        if (combat) return (GoalKind.Fight, 60, "区域关联战斗条件，请手动处理");
+        if (combat) return (GoalKind.Fight, 60, "区域关联战斗条件，正在核对讨伐目标");
         return (GoalKind.Unknown, 50, "只有区域线索，不能确定具体操作");
     }
 }

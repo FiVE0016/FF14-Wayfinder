@@ -102,9 +102,128 @@ public sealed partial class Plugin
         uint mount, long now) : Passage(Transport.Direct, character, quote.Origin, goal, now)
     {
         internal AetheryteQuote Quote { get; } = quote;
+        internal ushort FinalArea { get; init; } = goal.Territory;
+        internal bool Intermediate => FinalArea != Target.Territory;
         internal FareMode Fare { get; } = fare;
         internal uint Mount { get; } = mount;
         internal bool Submitted { get; set; }
+    }
+
+    private FieldGates? fieldGates;
+    private sealed class GateTrip(ulong id, Objective goal, FieldGates.Exit exit, long now)
+        : Passage(Transport.Ride, id, exit.From, goal, now)
+    {
+        internal FieldGates.Exit Exit { get; } = exit;
+        internal bool AtApproach;
+        internal long AtExit;
+    }
+
+    // Native travel is composed of one verified leg at a time. In a party,
+    // build only a free walking route and do not even refresh teleport prices.
+    private bool TryFieldRoute(Objective goal, long now, bool offer, bool canTeleport)
+    {
+        if (goal.Territory == zone || !options.CrossZones || ride.InWater || ride.Transition ||
+            ride.Restricted || identity.ContentId == 0 || nav.ManualMovement || crystals.ConfirmPending ||
+            data.GetExcelSheet<TerritoryType>().GetRowOrDefault(goal.Territory)
+                is not { IsPvpZone: false, ContentFinderCondition.RowId: 0 }) return false;
+        if (ride.Flying)
+        {
+            var start = new SpatialTrip(identity.ContentId, zone, goal with { Territory = zone, Position = position },
+                now, false) { Riding = true, Landing = true, BeforeTransfer = true };
+            if (offer) { mapSpatial = start; mapWait = now; }
+            else passage = start;
+            Note("先在当前地图降落，再核实跨区通路。");
+            return true;
+        }
+        var fares = CurrentFares;
+        var grouped = PartyTravel;
+        var useCrystals = canTeleport && fares.Teleport && !grouped;
+        var quotes = useCrystals ? crystals.Read() : [];
+        var direct = DirectRoute.Select(quotes, goal, fares.Strategy);
+        if (direct != null && (direct.Cost == 0 || fares.Strategy == FareMode.Fastest))
+            return Transfer(direct);
+
+        fieldGates ??= new(data.GetExcelSheet<TerritoryType>());
+        if (!fieldGates.Load(path => data.GetFile<Lumina.Data.FileResource>(path)?.Data))
+        {
+            Note("正在核对本地地图之间的免费出入口。");
+            return true;
+        }
+        var steps = fieldGates.Distances(goal.Territory, now);
+        if (fieldGates.Next(zone, position, steps, now) is { } exit)
+        {
+            var walk = new GateTrip(identity.ContentId, goal, exit, now);
+            if (offer) { mapGate = walk; mapWait = now; }
+            else passage = walk;
+            Note($"经免费地图出口 {zone} → {exit.To}，抵达后按实际位置重新规划。");
+            return true;
+        }
+        var via = FieldGates.Via(quotes, steps, zone, fares.Strategy, grouped, useCrystals);
+        if (direct != null && (via == null || fares.Strategy != FareMode.Cheapest || direct.Cost <= via.Cost))
+            return Transfer(direct);
+        return via != null && Transfer(via);
+
+        bool Transfer(AetheryteQuote quote)
+        {
+            var leg = new CrystalTrip(identity.ContentId, goal with { Territory = quote.Territory }, quote, fares.Strategy,
+                ride.CurrentMount, now) { FinalArea = goal.Territory };
+            if (offer)
+            {
+                triedTransport = true;
+                mapDirect = leg;
+                mapStatus = $"经{Region(quote.Territory)}前往接取地";
+                SubmitMapCrystal(leg, now);
+            }
+            else { passage = leg; SubmitCrystal(leg, now); }
+            return true;
+        }
+    }
+
+    private void ReplanFromHere(long now)
+    {
+        if (!run.Reroute(zone, now)) { Recover("正在重新核对原任务。"); return; }
+        ResetInputs(keepDive: true);
+        initialMount = ride.Stable ? ride.CurrentMount : 0;
+        goals = [];
+        next = 0;
+        Note($"按实际落点重新规划，当前地图 {zone}。");
+    }
+
+    private void FollowGate(GateTrip trip, long now, bool offer)
+    {
+        var gate = trip.Exit;
+        if (zone != gate.From)
+        {
+            nav.Stop();
+            if (zone != gate.To) { Recover("实际地图与预计出口不同，重新规划。", failure: false); return; }
+            if (offer) { mapGate = null; triedTransport = false; mapWait = now; }
+            else ReplanFromHere(now);
+            return;
+        }
+        if (!options.CrossZones || ride.Flying || ride.InWater || ride.Restricted || nav.ManualMovement ||
+            crystals.ConfirmPending || dialog.InEvent || dialog.RecoveryWindow || ferry.Occupied)
+        { Recover("地图出口或通行条件变化，重新核对。", failure: false); return; }
+        if (!ReadyAfterStop(now) || ride.Transition || dialog.ReadInput() != QuestInteraction.InputState.Clear) return;
+        // Approach the verified return spawn first. The second segment runs
+        // into the actual exit volume. Completion requires a real area change.
+        if (trip.AtExit == 0)
+        {
+            var result = nav.Move(position, trip.AtApproach ? gate.Point : gate.Approach,
+                trip.AtApproach ? 1.3f : 3f, now);
+            if (result == TravelState.Blocked)
+            {
+                if (!nav.Exhausted) { Recover(nav.Status); return; }
+                fieldGates?.Failed(gate, now);
+                Recover("该地图出口不可达，改查其他出口。");
+                return;
+            }
+            if (result != TravelState.Arrived) { Note(nav.Status); return; }
+            if (!trip.AtApproach) { trip.AtApproach = true; return; }
+            trip.AtExit = now;
+        }
+        if (now - trip.AtExit < 4500) { Note("已到出口，等待游戏确认换区。"); return; }
+        fieldGates?.Failed(gate, now);
+        Recover("此处未能换区，暂时排除这个出口，重新规划。");
     }
 
     private void SubmitCrystal(CrystalTrip leg, long now)
@@ -136,6 +255,208 @@ public sealed partial class Plugin
             return;
         }
         Note($"{FareName(leg.Fare)} · 水晶 {quote.Id} · {reason}");
+    }
+
+    // This local lease never requests a teleport, even when it is resuming
+    // the final section of a failed cross-zone itinerary.
+    private sealed class SpatialTrip(ulong character, ushort area, Objective goal, long now, bool wet,
+        bool failedRealm = false) : Passage(Transport.Ride, character, area, goal, now)
+    {
+        internal readonly bool Water = wet;
+        internal bool BeforeTransfer, TriedDescent;
+        internal bool RealmFailed = failedRealm, Landing, RealmLeg, Ground;
+        internal long LandingSince, LastAction;
+        internal int Adjustments;
+        internal Vector3 Point = goal.Position;
+    }
+
+    private bool TryLocalPath(Objective goal, long now, bool wet, bool flight, bool realm, bool offer)
+    {
+        if (goal.Territory != zone || ride.Restricted || (!wet && !flight && !ride.Flying)) return false;
+        if (!wet && (!options.Mount || !options.Flight || !ride.MayFly)) return false;
+        var near = ride.Flying && !wet && WayRoute.NearLanding(position, goal.Position);
+        // Navex has explicit dive entry, takeoff and landing steps. vnavmesh
+        // supports 3D travel when already diving, not a forced dive from land.
+        if (!near && !nav.CanMoveSpatial(now, !realm && (!wet || ride.Diving))) return false;
+        ride.MountId = options.MountId != 0 && RideController.Unlocked(options.MountId) ? options.MountId : 0;
+        var trip = new SpatialTrip(identity.ContentId, zone, goal, now, wet)
+            { Riding = ride.Mounted, Landing = near };
+        if (offer) mapSpatial = trip;
+        else passage = trip;
+        Note(near ? "已在目标附近，优先原地降落。" : wet ? "按实际水深规划三维路线。" : "准备本区飞行，落地后重新核对目标。");
+        return true;
+    }
+
+    private unsafe void RequestLanding()
+    {
+        if (!ride.Flying || !ride.Stable || ride.InWater || ride.Restricted || nav.ManualMovement ||
+            objects.LocalPlayer is not { IsCasting: false, IsDead: false } || Unsafe(false, true) != null) return;
+        var manager = FFXIVClientStructs.FFXIV.Client.Game.ActionManager.Instance();
+        const FFXIVClientStructs.FFXIV.Client.Game.ActionType type = FFXIVClientStructs.FFXIV.Client.Game.ActionType.GeneralAction;
+        if (manager == null || manager->ActionQueued || manager->AreaTargetingActionId != 0 ||
+            manager->AnimationLock > 0 || FFXIVClientStructs.FFXIV.Client.Game.ActionManager.MemberFunctionPointers.GetActionStatus == null ||
+            FFXIVClientStructs.FFXIV.Client.Game.ActionManager.MemberFunctionPointers.UseAction == null ||
+            manager->GetActionStatus(type, 23, 0xE0000000) != 0) return;
+        // The game decides whether a descent can start. Never infer touchdown
+        // from a submitted action or try to dismount during the transition.
+        manager->UseAction(type, 23, 0xE0000000);
+    }
+
+    private void FollowSpatial(SpatialTrip trip, long now, bool offer)
+    {
+        if (trip.Target.Territory != zone || nav.ManualMovement || ride.Restricted ||
+            crystals.ConfirmPending || ferry.Occupied || dialog.InEvent || dialog.RecoveryWindow)
+        { Recover("三维行程环境已变化，重新核对当前目标。", failure: false); return; }
+        if (!ReadyAfterStop(now) || ride.Transition || dialog.ReadInput() != QuestInteraction.InputState.Clear) return;
+        var wet = trip.Water;
+        var target = trip.Target;
+        if (trip.RealmLeg)
+        {
+            var leg = nav.CheckRoute(now, out var reason);
+            if (leg == TravelState.Moving) return;
+            if (leg == TravelState.Blocked && !nav.FailedRoute) { Recover(reason); return; }
+            trip.RealmLeg = false;
+            trip.RealmFailed = true;
+            nav.Stop();
+            trip.Landing = !ride.Flying || WayRoute.NearLanding(position, target.Position);
+            return;
+        }
+        if (trip.Landing && wet && ride.InWater)
+        {
+            if (Vector3.Distance(position, target.Position) <= Expedition.Tolerance(target)) FinishLocal();
+            else trip.Landing = false;
+            return;
+        }
+        if (trip.Landing)
+        {
+            if (!wet && ride.Flying && ride.Stable && !ride.InWater &&
+                objects.LocalPlayer is { IsCasting: false, IsDead: false } && (!trip.TriedDescent || nav.Descending))
+            {
+                trip.TriedDescent = true;
+                if (nav.Descend(position, trip.Point, now))
+                {
+                    Note("已核实脚下地面，沿 vnavmesh 自有路线短距离降落。");
+                    return;
+                }
+            }
+            if (nav.Running || nav.GroundLeg) nav.StopForInteraction(now);
+            if (!ReadyAfterStop(now) || !nav.FreeForInteraction(now)) return;
+            if (!ride.Flying)
+            {
+                if (ride.Mounted || ride.Pending)
+                {
+                    var down = ride.Dismount(now);
+                    if (down == TravelState.Blocked) { Recover(ride.Status); return; }
+                    if (down != TravelState.Arrived) { Note(ride.Status); return; }
+                }
+                FinishLocal();
+                return;
+            }
+            if (trip.LandingSince == 0) trip.LandingSince = now;
+            if (now - trip.LandingSince < 2800)
+            {
+                if (now - trip.LastAction >= 1200)
+                {
+                    trip.LastAction = now;
+                    RequestLanding();
+                    Note("已到目标附近，等待游戏确认着地。");
+                }
+                return;
+            }
+            if (WayRoute.LandingPoint(position, target.Position, trip.Adjustments++) is not { } offset)
+            { Fail("附近落点均未确认，按当前位置重新规划。"); return; }
+            trip.Point = offset;
+            trip.Landing = false;
+            trip.LandingSince = 0;
+            trip.TriedDescent = false;
+            Note($"落点暂不可用，正在改从侧面降落（{trip.Adjustments}/4）。");
+            // Only an adjusted same-zone point can be sent back to MTR.
+            if (!nav.CanMoveSpatial(now, true) &&
+                nav.Launch(target with { Position = offset }, true, FareMode.FreeOnly, true, true, false, now))
+            {
+                trip.RealmLeg = true;
+                return;
+            }
+        }
+        if (trip.Ground)
+        {
+            var walk = nav.Move(position, target, now);
+            if (walk == TravelState.Arrived) trip.Landing = true;
+            else if (walk == TravelState.Blocked) Fail(nav.Status);
+            else Note(nav.Status);
+            return;
+        }
+        if (!wet && (!options.Mount || !options.Flight || !ride.MayFly))
+        { Recover("飞行条件变化，重新选择行程。", failure: false); return; }
+        if (!wet && !trip.Riding)
+        {
+            if (!nav.FreeForInteraction(now)) return;
+            var mount = ride.Mount(now);
+            if (mount == TravelState.Blocked)
+            {
+                if (ride.Mounted || ride.Flying || ride.InWater) { Recover(ride.Status); return; }
+                ride.Reset();
+                trip.Ground = true;
+                Note("当前无法上马，改走地面。");
+                return;
+            }
+            if (mount != TravelState.Arrived) { Note(ride.Status); return; }
+            trip.Riding = true;
+        }
+        if (!wet && !ride.Stable && !ride.Flying)
+        {
+            if (nav.Running || nav.GroundLeg) nav.StopForInteraction(now);
+            trip.Ground = !WayRoute.NearLanding(position, target.Position);
+            trip.Landing = !trip.Ground;
+            return;
+        }
+        var tolerance = wet ? Expedition.Tolerance(target) : trip.Adjustments == 0 ? 2.85f : 1.4f;
+        var move = nav.MoveSpatial(position, trip.Point, tolerance, now, wet, !wet || ride.Diving, ride.Flying);
+        if (move == TravelState.Arrived)
+        {
+            if (wet && ride.InWater) FinishLocal();
+            else if (wet && !ride.Mounted && !ride.Flying) FinishLocal();
+            else trip.Landing = true;
+            return;
+        }
+        if (move != TravelState.Blocked) { Note(nav.Status); return; }
+        if (!nav.Exhausted) { Recover(nav.Status); return; }
+        if (!wet && ride.Flying && WayRoute.NearLanding(position, target.Position))
+        { trip.Landing = true; return; }
+        if (!trip.RealmFailed && nav.Launch(target, true, FareMode.FreeOnly, !wet, !wet, false, now,
+            swim: wet && nav.Layer(zone, target.Position, now) == WaterLayer.Open))
+        {
+            trip.RealmLeg = true;
+            Note("本段三维路线未能抵达，改由 MTR 继续同图行程。");
+            return;
+        }
+        if (!wet && !ride.Flying && !ride.InWater)
+        {
+            trip.Ground = true;
+            nav.AvoidRealmForWalk();
+            Note("三维路线未能抵达，已在地面，改走地面路线。");
+            return;
+        }
+        Fail("暂时找不到通往目标的三维路线。");
+
+        void Fail(string reason)
+        {
+            if (offer) DeferOffer(reason);
+            else RouteFailure(now, reason, exhausted: true);
+        }
+
+        void FinishLocal()
+        {
+            if (offer)
+            {
+                mapSpatial = null;
+                triedTransport = !trip.BeforeTransfer;
+                ride.Reset();
+                mapStatus = "按实际位置核对发放人";
+            }
+            else if (trip.BeforeTransfer) ReplanFromHere(now);
+            else Resume(now);
+        }
     }
 
     private void Travel(Objective goal, long now)
@@ -177,10 +498,14 @@ public sealed partial class Plugin
                 return;
             }
 
+            if (!realm && ground && (cityCandidate || remote) && BeginCity(goal, now, offer: false)) return;
             // A mismatched MTR installation can still leave local ground paths
             // usable. It must not silently bypass full cross-zone fare comparison.
+            if (!realm && remote && ground &&
+                TryFieldRoute(goal, now, false, state.Realm.State == LocalToolkit.NavigationState.Missing)) return;
             if (!realm && remote && state.Realm.State != LocalToolkit.NavigationState.Missing)
-            { Recover("MTR 跨区接口不兼容，未发起传送。"); return; }
+            { Recover("当前无法核实跨区接口，也未找到可用免费出口。"); return; }
+            if (!remote && TryLocalPath(goal, now, wet, preferFlight, realm, false)) return;
             if (WayRoute.UseGroundRide(realm, remote, wet, ride.Flying, continuingRide, ride.Stable))
             {
                 // A ground-only provider can carry the initial mount. The
@@ -192,23 +517,21 @@ public sealed partial class Plugin
             var grouped = remote && PartyTravel;
             var fares = CurrentFares;
             var allowDirect = fares.Teleport && options.CrossZones && !grouped;
-            var groundDirect = WayRoute.DirectOnGround(realm, remote, ground, allowDirect,
-                wet, ride.Flying, continuingRide, ride.Stable);
-            if (!realm && (wet || continuingRide && !groundDirect))
+            if (!realm && (wet || ride.Flying))
             {
                 var need = ride.Flying ? NavigationNeed.Flight : wet ? NavigationNeed.Water : NavigationNeed.Riding;
-                Recover(nav.PluginHint(now, need, state) ?? "三维导航未就绪，未改用地面路径。");
+                Recover(nav.PluginHint(now, need, state) ?? "当前水层或飞行网格尚不可用，等待合适的三维路线。");
                 return;
             }
             if (!remote && wet && layer == WaterLayer.Unknown)
             {
                 if (waterWait == 0) waterWait = now;
-                if (now - waterWait >= 12_000) Recover("未能核实当前水域网格，请确认 MTR 已就绪。");
-                else Note("正在等待 MTR 水域网格，保留目标高度。");
+                if (now - waterWait >= 12_000) Recover("未能核实当前水域网格，等待可用三维路线。");
+                else Note("正在等待可用的水域网格，保留目标高度。");
                 return;
             }
             waterWait = 0;
-            if (groundDirect || realm && !continuingRide && remote && allowDirect && fares.Strategy == FareMode.FreeOnly)
+            if (realm && !continuingRide && remote && allowDirect && fares.Strategy == FareMode.FreeOnly)
             {
                 // With MTR, paid routes always go through its full route comparison.
                 // A zero-gil direct destination also works in strict free mode.
@@ -361,14 +684,14 @@ public sealed partial class Plugin
             return;
         }
         if (Unsafe(false, true) is { } blocked) { Recover(blocked, failure: false); return; }
-        if (!taxi && (ride.Restricted || !WaterRouting.MayContinue(trip.Mode == Transport.Realm, ride.Diving,
+        if (!taxi && (ride.Restricted || !WaterRouting.MayContinue(trip.Mode == Transport.Realm || trip is SpatialTrip, ride.Diving,
                 flags[ConditionFlag.RidingPillion], flags[ConditionFlag.OperatingSiegeMachine] || flags[ConditionFlag.PilotingMech],
                 flags[ConditionFlag.Transformed])))
-        { Recover("等待搭乘、特殊载具或非 MTR 潜水状态结束。", failure: false); return; }
+        { Recover("等待搭乘、特殊载具或潜水状态稳定。", failure: false); return; }
         if (wasDiving != ride.Diving)
         {
             wasDiving = ride.Diving;
-            Note(wasDiving ? "已进入潜水层，保留 MTR 原路线。" : "已离开潜水层，继续核对实际落点。");
+            Note(wasDiving ? "已进入潜水层，保留三维路线。" : "已离开潜水层，继续核对实际落点。");
         }
         if (trip.Mode == Transport.Direct && crystals.ConfirmPending)
         {
@@ -392,12 +715,7 @@ public sealed partial class Plugin
         {
             if (!ReadyAfterStop(now) || taxi || actor.IsCasting || ride.Transition || crystals.ConfirmPending ||
                 ferry.Occupied || dialog.InEvent) return;
-            if (!run.Reroute(area, now)) { Recover("正在重新核对原任务。"); return; }
-            ResetInputs(keepDive: true);
-            initialMount = ride.Stable ? ride.CurrentMount : 0;
-            goals = [];
-            next = 0;
-            Note("已撤销原路线，按当前位置重新核对任务。");
+            ReplanFromHere(now);
             return;
         }
         if (trip is CrystalTrip { Submitted: false } prepared)
@@ -462,11 +780,22 @@ public sealed partial class Plugin
             if (dialog.ReadInput() == QuestInteraction.InputState.Clear) FollowFerry(trip, now);
             return;
         }
+        if (trip is GateTrip walking)
+        {
+            FollowGate(walking, now, false);
+            return;
+        }
+        if (trip is SpatialTrip path)
+        {
+            FollowSpatial(path, now, false);
+            return;
+        }
         if (!trip.Arrived)
         {
             if (trip.Mode == Transport.Direct)
             {
                 if (!destination) return;
+                if (trip is CrystalTrip { Intermediate: true }) { ReplanFromHere(now); return; }
                 Note("已确认直达水晶换区，将以实际落点重算路线。");
             }
             else if (trip.Mode == Transport.Realm)
@@ -479,6 +808,19 @@ public sealed partial class Plugin
                 var result = nav.CheckRoute(now, out var reason);
                 if (result == TravelState.Blocked)
                 {
+                    // An itinerary that has already delivered us to the right
+                    // map must not issue another teleport to fix its landing.
+                    if (destination && nav.FailedRoute && !taxi && !ride.Transition && !actor.IsCasting &&
+                        !crystals.ConfirmPending && !ferry.Occupied && selected != null &&
+                        run.Current(selected, reader.ReadProgress(selected)) && ride.Flying && !ride.InWater &&
+                        options.Mount && options.Flight && ride.MayFly)
+                    {
+                        nav.Stop();
+                        passage = new SpatialTrip(journeyOwner, area, trip.Target, now, false, failedRealm: true)
+                        { Riding = true, Landing = WayRoute.NearLanding(position, trip.Target.Position) };
+                        Note("已在目标地图，原飞行路线未能落地，改用本地三维路线和附近落点。");
+                        return;
+                    }
                     // On a remote trip the water volumes only become available
                     // after changing areas. A missing floor can then be correct.
                     if (!swimmingRoute && destination && nav.MissingFloor &&
@@ -665,6 +1007,7 @@ public sealed partial class Plugin
                 }
                 // This is the same live goal and the same territory. No
                 // cross-zone journey, ticket or teleport may be resubmitted.
+                if (TryLocalPath(trip.Target, now, false, true, false, false)) return false;
                 if (!nav.Launch(trip.Target, true, FareMode.FreeOnly, true, true, false, now))
                 {
                     Note("MTR 飞行接口暂不可用，落地后自动继续地面寻路。");

@@ -62,6 +62,9 @@ public sealed class Settings : IPluginConfiguration
         ReadingSpeed = Math.Clamp(ReadingSpeed, QuestInteraction.MinReadingSpeed, QuestInteraction.MaxReadingSpeed);
         if (MountId != 0) UseRoulette = false;
     }
+    public bool AutoEncounter { get; set; } = true;
+    public bool AutoFieldCombat { get; set; } = true;
+    public bool RestoreRotation { get; set; } = true;
     public bool HandIn { get; set; } = true;
     public bool Diagnostics { get; set; } = true;
     public bool CoordinateDaily { get; set; } = true;
@@ -129,6 +132,7 @@ public sealed partial class Plugin : IDisposable
         options = pi.GetPluginConfig() as Settings ?? new();
         options.Upgrade();
         this.identity = identity;
+        combatTargets = targets;
         daily = new(pi, log);
         run.CrossZones = options.CrossZones;
         crystals = new(data, objects, client, flags, gui, party);
@@ -316,7 +320,7 @@ public sealed partial class Plugin : IDisposable
             quest.Id, quest.Sequence, goals.Length, summary);
     }
 
-    private void Note(string note)
+    private void Note(string note, uint? questId = null)
     {
         if (note == lastEvent) return;
         lastEvent = note;
@@ -326,12 +330,13 @@ public sealed partial class Plugin : IDisposable
         {
             var id = MapActive && !BatchActive ? seeking?.Id ?? following?.Source ?? chosen :
                 !run.Active && acceptance.Active ? acceptance.Quest : chosen;
-            log.Information("[WAYFINDER] 任务 {Id}，{Note}", id, note);
+            log.Information("[WAYFINDER] 任务 {Id}，{Note}", questId ?? id, note);
         }
     }
 
     private void Stop(string reason)
     {
+        ResetCombat();
         // A late completion or acceptance must not revive a stopped chain.
         if (run.QuestId != 0) handIns.Ignore(journeyOwner, run.QuestId);
         if (seeking != null) handIns.Ignore(ExecutionOwner, seeking.Id);
@@ -356,6 +361,7 @@ public sealed partial class Plugin : IDisposable
     {
         nav.Stop();
         passage = null;
+        cityTrip = null;
         initialMount = keepDive && options.Mount && ride.Diving && ride.Stable ? ride.CurrentMount : 0;
         pendingInteraction = transportConfirm = mountGrace = waterWait = 0;
         swimmingRoute = wasDiving = false;
@@ -389,10 +395,21 @@ public sealed partial class Plugin : IDisposable
         }
         else if (!dialog.Begin(quest, goal, now))
         {
+            if (!dialog.Active && goal.EventItemId != 0)
+            {
+                run.ItemUnavailable(now, dialog.Status, BatchActive);
+                ResetInputs(keepDive: true);
+                Note(run.Status);
+                return;
+            }
             if (!dialog.Active) run.NotSent();
             Recheck(now, dialog.Status);
         }
-        else Note(dialog.Status);
+        else
+        {
+            if (goal.EventItemId != 0) run.MarkSubmitted();
+            Note(dialog.Status);
+        }
     }
 
     private DialogState Talk(long now, bool cinematic)
@@ -402,6 +419,7 @@ public sealed partial class Plugin : IDisposable
         var outcome = dialog.Poll(now, playback.Advance, !dialog.Accepting && options.HandIn, playback.Rapid,
             options.SelectOptions, options.AnswerStyle, cinematic, trustedCinematic: !cinematic || cutscene.TrustedDialog,
             allowHidden: options.AutoHandleScenes, crossZones: options.CrossZones, reading: playback.Reading);
+        if (dialog.Submitted && run.State == Journey.Verifying) run.MarkSubmitted();
         if (outcome == DialogState.Waiting && (dialog.ReadingPage || dialog.LastProgress == now))
             run.ReadingPage(now);
         return outcome;
@@ -704,8 +722,9 @@ public sealed partial class Plugin : IDisposable
             if (now < readBackoff) return;
             nav.SampleMovement(now < typingUntil, pluginStopOnly: false, cinematic: InMovie);
             ObserveTransfer(now);
-            if (YieldControl(now)) return;
+            if (YieldControl(now)) { ResetCombat(); return; }
             CheckPartyTravel(now);
+            if (UpdateCity(now) || UpdateCombat(now)) return;
             if (recovery.Pending) return;
             UpdateCatalog(now);
             // All three completion paths (normal, travel and scene change)
@@ -919,7 +938,13 @@ public sealed partial class Plugin : IDisposable
                     }
                     if (dialogEnd != 0)
                     {
-                        if (now - dialogEnd >= 3500) Recheck(now, "交互已结束，重新核对任务目标。");
+                        if (now - dialogEnd >= 3500 && !dialog.InEvent && !dialog.RecoveryWindow &&
+                            selected != null && run.Current(selected, reader.ReadProgress(selected)))
+                        {
+                            run.AfterDialogue(now, BatchActive);
+                            ResetInputs(keepDive: true);
+                            Note(run.Status);
+                        }
                         break;
                     }
                     var outcome = Talk(now, false);
@@ -943,6 +968,7 @@ public sealed partial class Plugin : IDisposable
         }
         catch (Exception error)
         {
+            ResetCombat();
             readBackoff = now + 1500;
             if (Executing) Recover("数据读取异常，稍后重试。");
             else { dialog.Free.Stop(); dialog.CancelUnlocks(); HoldAcceptance(now); nextAcceptance = now + 1500; }
@@ -960,6 +986,7 @@ public sealed partial class Plugin : IDisposable
     {
         if (disposed) return;
         disposed = true;
+        ResetCombat();
         UnregisterOptions();
         framework.Update -= Update;
         lifecycle.UnregisterListener(OnDockWindow);

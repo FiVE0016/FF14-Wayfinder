@@ -6,6 +6,6 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../../Wayfinder/Models.cs;../../Wayfinder/Expedition.cs;../../Wayfinder/Passage.cs" />
+    <Compile Include="../../Wayfinder/FieldCombatPolicy.cs;../../Wayfinder/Models.cs;../../Wayfinder/Expedition.cs;../../Wayfinder/Passage.cs" />
   </ItemGroup>
 </Project>

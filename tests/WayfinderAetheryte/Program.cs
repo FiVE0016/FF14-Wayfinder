@@ -50,6 +50,9 @@ Check(sites[217].Position == Vector3.Zero, "九号解决方案的原点应当合
 Check(Vector3.Distance(sites[216].Position, new(-24.44444f, 0, 7.22222f)) < .01f, "图莱尤拉地图偏移");
 Check(sites[238].Position == new Vector3(788, 0, -236), "水果码头");
 
+var town = game.Excel.GetSheet<Lumina.Excel.RawRow>(name: "transport/Aetheryte").GetRow(1);
+Check(town.ReadStringColumn(0).ToString() == "TEXT_AETHERYTE_TOWN_WARP" &&
+    town.ReadStringColumn(1).ToString().Trim() == "都市传送网", "只选都市传送网菜单");
 var maps = game.Excel.GetSheet<Lumina.Excel.Sheets.Map>();
 var cities = sheet.Where(c => c.AethernetGroup != 0 && !c.Invisible && c.Territory.RowId is > 0 and <= ushort.MaxValue)
     .GroupBy(c => (ushort)c.Territory.RowId).Where(g => g.Count() > 1).ToArray();
@@ -61,6 +64,23 @@ foreach (var city in cities)
         $"城内水晶标记缺失或混入其他地图 {city.Key}");
     Check(nodes.All(n => n.Group != 0 && float.IsFinite(n.Point.LengthSquared())), "城内节点有效");
 }
+{
+    var from = AetheryteTravel.Network(132, sheet, maps, markers).Single(n => n.Id == 2);
+    var to = AetheryteTravel.Network(133, sheet, maps, markers).First(n => n.Group == from.Group);
+    var transfer = AetheryteHop.Best([from], [to], 132, 133, Vector3.One, Vector3.One);
+    Check(transfer == new AetheryteHop(from.Id, to.Id, 133) &&
+        AetheryteHop.Best([from], [to with { Group = 99 }], 132, 133, Vector3.One, Vector3.One) == null,
+        "单导航从格里达尼亚新街经同一传送网到旧街，排除其他网络");
+    var a = new FFXIVClientStructs.FFXIV.Client.UI.Agent.AgentTelepotTownData.AetheryteEntry
+        { AetheryteId = from.Id, TerritoryTypeId = 132, IsCurrent = true };
+    var b = new FFXIVClientStructs.FFXIV.Client.UI.Agent.AgentTelepotTownData.AetheryteEntry
+        { AetheryteId = to.Id, TerritoryTypeId = 133 };
+    var hop = transfer!.Value;
+    Check(hop.Index([a, b]) == 1 && hop.Index([b, a]) == 0 &&
+        hop.Index([b]) < 0 && hop.Index([a, b, b]) < 0 &&
+        hop.Index([a, b with { IsLocked = true }]) < 0 && hop.Index([a, b with { IsUnusable = true }]) < 0 &&
+        hop.Index([a, b with { TerritoryTypeId = 132 }]) < 0, "从当前列表确定唯一解锁目的地，拒绝不匹配的地点");
+}
 var solution = AetheryteTravel.Network(1186, sheet, maps, markers);
 var centre = solution.Single(n => n.Id == 217);
 Check(centre.Point == Vector2.Zero && solution.Length >= 8, "九号解决方案零点与城内水晶");
@@ -68,6 +88,8 @@ var east = solution.MaxBy(n => n.Point.X);
 var west = solution.MinBy(n => n.Point.X);
 var start = new Vector3(west.Point.X, 3, west.Point.Y);
 var end = new Vector3(east.Point.X, -1, east.Point.Y);
+Check(AetheryteHop.Best([west], [west, east], 1186, 1186, start, end)?.To == east.Id &&
+    AetheryteHop.Best([west], [east], 1186, 1186, end, end) == null, "同区只有节省时间才使用免费水晶");
 Check(AetheryteTravel.FasterNetwork([west, east], start, end), "长途优先比较可用城内水晶");
 Check(AetheryteTravel.FasterNetwork([west with { Point = Vector2.Zero }, east with { Point = new(36, 0) }],
     Vector3.Zero, new Vector3(36, 0, 0)), "不足五十米仍比较明显省时的城内水晶");

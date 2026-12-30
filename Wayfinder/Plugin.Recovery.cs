@@ -128,7 +128,7 @@ public sealed partial class Plugin
                 offerSession != null ? "正在核对任务接取进度。" : "已恢复任务检查。";
             Note($"手动移动已结束，{status}");
         }
-        if (recovery.Pending) return PollRecovery(now, loading);
+        if (recovery.Pending && !flags[ConditionFlag.InCombat]) return PollRecovery(now, loading);
         if (current == 0 && !loading) return true;
         return false;
     }

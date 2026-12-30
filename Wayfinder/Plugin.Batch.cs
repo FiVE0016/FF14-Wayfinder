@@ -68,7 +68,7 @@ public sealed partial class Plugin
         deferredFollows.Clear();
         batch = queue;
         nextBatch = 0;
-        Note($"开始连续执行列表内的 {queue.Total} 项已接任务。");
+        Note($"开始连续执行列表内的 {queue.Total} 项已接任务。", queue.Current.Id);
     }
 
     // Moving to another item never abandons a quest or resets its game progress.
@@ -86,7 +86,7 @@ public sealed partial class Plugin
         handIns.Ignore(queue.Owner, completedId);
         checkedCompletion = run.Revision;
         queue.Finish(completed);
-        Note($"{(completed ? "已完成" : "暂放")}「{title}」 · {reason}");
+        Note($"{(completed ? "已完成" : "暂放")}「{title}」 · {reason}", completedId);
         if (completed && BeginFollow(queue.Owner, completedId, now)) return;
         ContinueBatch(now);
     }
@@ -193,6 +193,13 @@ public sealed partial class Plugin
 
     private void RouteFailure(long now, string reason, bool exhausted)
     {
+        if (exhausted && !ride.Flying && !ride.Transition && !dialog.InEvent && !UnsettledTravel &&
+            run.TryAnotherSite(goals, now))
+        {
+            ResetInputs(keepDive: true);
+            Note(run.Status);
+            return;
+        }
         if (exhausted && BatchActive && !ride.Transition && !ride.Flying && !dialog.InEvent &&
             !dialog.RecoveryWindow && !crystals.ConfirmPending && !ferry.Occupied && !nav.ManualMovement)
             FinishBatchItem(now, false, reason);

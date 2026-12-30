@@ -149,6 +149,47 @@ namespace Wayfinder
                 ? next : snapshot.SelectFor(scene, excludeRealm: skipRealm);
         }
 
+        // A caller must have verified flight capability and permission separately.
+        // Never submit a flat path while airborne or at diving depth.
+        internal static NavigationEngine Spatial(NavigationSnapshot snapshot, bool navexReady, bool vnavReady,
+            bool skipNavex = false, bool skipVnav = false) =>
+            !skipNavex && navexReady && snapshot.CanSubmit(NavigationEngine.Navex) ? NavigationEngine.Navex :
+            !skipVnav && vnavReady && snapshot.CanSubmit(NavigationEngine.Vnav) ? NavigationEngine.Vnav : NavigationEngine.None;
+
+        internal static bool NearLanding(Vector3 position, Vector3 target)
+        {
+            var delta = position - target;
+            return MathF.Abs(delta.Y) <= 8 && delta.X * delta.X + delta.Z * delta.Z <= 25;
+        }
+
+        internal static bool KeepLanding(bool airborne, NavigationEngine engine, bool own, long elapsed) =>
+            airborne && engine == NavigationEngine.Navex && own && elapsed is >= 0 and < 3500;
+
+        internal static Vector3? Descent(Vector3 player, Vector3 target, Vector3 floor)
+        {
+            if (!NearLanding(player, target) || !Valid(player, floor, 1)) return null;
+            var delta = player - floor;
+            if (delta.Y is < -.2f or > 7 || delta.X * delta.X + delta.Z * delta.Z > .25f ||
+                MathF.Abs(target.Y - floor.Y) > 6) return null;
+            // Aim vertically, a small amount beyond the projected floor so
+            // waypoint tolerance cannot end a descent just above the ground.
+            return player with { Y = floor.Y - .65f };
+        }
+
+        internal static bool DescentActive(Vector3 player, Vector3 start, long elapsed) =>
+            elapsed is >= 0 and < 1800 && Vector2.DistanceSquared(new(player.X, player.Z),
+                new(start.X, start.Z)) <= 1 && player.Y - start.Y is >= -8 and <= .5f;
+
+        internal static Vector3? LandingPoint(Vector3 player, Vector3 goal, int attempt)
+        {
+            if (!Valid(player, goal, 1) || attempt is < 0 or >= 4) return null;
+            // A prop can occupy its own interaction coordinate. Plan to a new
+            // point on the ring, then reacquire the real target after landing.
+            var delta = player - goal;
+            var angle = MathF.Atan2(delta.Z, delta.X) + (attempt + 1) * MathF.PI / 2;
+            return goal + new Vector3(MathF.Cos(angle), 0, MathF.Sin(angle)) * (attempt < 2 ? 2.2f : 3.8f);
+        }
+
         internal static bool GroundReady(NavigationSnapshot snapshot) =>
             snapshot.CanSubmit(NavigationEngine.Navex) || snapshot.CanSubmit(NavigationEngine.Vnav);
 

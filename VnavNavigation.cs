@@ -6,7 +6,7 @@ using Dalamud.Plugin.Ipc;
 
 namespace LocalToolkit;
 
-internal sealed class VnavNavigation : INavigationDriver
+internal sealed partial class VnavNavigation : INavigationDriver
 {
     private readonly ICallGateSubscriber<bool> ready, finding, simple, running, allowed;
     private readonly ICallGateSubscriber<Vector3, Vector3, bool, CancellationToken, Task<List<Vector3>>> calculate;

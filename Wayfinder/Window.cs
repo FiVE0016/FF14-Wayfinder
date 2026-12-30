@@ -371,8 +371,8 @@ public sealed partial class Plugin
         Section("使用说明");
         ImGui.TextWrapped("已接任务支持按搜索结果批量执行。「当前地图」按接取地统计，自动执行覆盖整张地图，不受浏览筛选影响。");
         ImGui.TextWrapped("选择一项已接任务，查看地点和判断依据。「仅带路」到达后停止，「单步执行」推进一次任务进度，「连续执行」可自动接续后续任务。");
-        ImGui.TextWrapped("查看任务或在目标旁交互无需寻路插件。短途步行优先 Navex，其次 vnavmesh，最后 MappingTheRealm（MTR）。50 米及以上地面路线优先 MTR，无法通行时依次尝试 Navex 和 vnavmesh。请在卫月插件安装器中搜索并启用可用的导航插件。");
-        ImGui.TextWrapped("同区地面骑乘可使用任一导航插件。飞行、水域和完整跨区需要 MTR。没有 MTR 时，跨区需要有符合费用策略的直达水晶。");
+        ImGui.TextWrapped("查看任务、在目标旁交互无需寻路插件。自动带路可在卫月插件安装器中任选 Navex、vnavmesh 或 MappingTheRealm（MTR）。按已加载的插件、距离、地形和当前路线选择，遇阻时换位或更换引擎。");
+        ImGui.TextWrapped("同区可骑乘、飞行或走免费都市传送网。跨区会核对费用、队伍、直达水晶和可用出口。特殊水域、渡船和驿站受当前导航能力与地图限制。野外遇敌和任务战斗可在设置中分别开关。");
         ImGui.TextWrapped("进度以游戏任务日志为准。接取后默认自动连续执行，可在设置中关闭。" + StopHelp + "已提交的操作仍可能完成。");
         ImGui.TextWrapped(alias ? "/wf 打开任务，/wf settings 打开设置，/wf stop 停止。" : "请使用 /wayfinder、/wayfinder settings 或 /wayfinder stop。");
     }
@@ -423,20 +423,20 @@ public sealed partial class Plugin
         Section("坐骑与飞行");
         var mount = prefs.Mount;
         if (Switch("长途自动骑乘", ref mount)) { prefs.Mount = mount; Save(prefs); }
-        Help("同图长途、跨区或优先飞行越过高差时允许自动上马。可以骑着自己的坐骑启动，允许飞行时也可以在空中启动。MTR 会沿用当前坐骑，抵达时负责降落，下次召唤才按下方设置选择。");
+        Help("同图长途、跨区或优先飞行越过高差时可自动上马。可以骑着自己的坐骑启动，允许飞行时也可在空中启动。到达后核对落点再下马，下次召唤才使用指定坐骑。");
         ImGui.BeginDisabled(!mount);
         try
         {
             MountPicker();
             var flight = prefs.Flight;
             if (Switch("允许飞行", ref flight)) { prefs.Flight = flight; Save(prefs); }
-            Help("自动飞行需要 MappingTheRealm（MTR）和当前区域的飞行权限。可在卫月插件安装器搜索插件名，检查安装和启用状态。仅使用 Navex 或 vnavmesh 时仍走地面。手动停止后不会在空中强制下马。");
+            Help("在已解锁飞行的区域，根据 Navex、vnavmesh 和 MappingTheRealm 当前可用的三维路线飞行。目标旁无法降落时尝试附近落点。手动停止后不会在空中强制下马。");
             ImGui.BeginDisabled(!flight);
             try
             {
                 var preferFlight = prefs.PreferFlight;
                 if (Switch("优先飞行接近目标", ref preferFlight)) { prefs.PreferFlight = preferFlight; Save(prefs); }
-                Help("默认开启。同图距离至少 50 米或高差至少 8 米时，能飞就优先通过 MTR 骑乘飞行，到目标附近落地下马。近距离平地和禁飞区沿用地面寻路顺序。");
+                Help("默认开启。同图距离至少 50 米或高差至少 8 米时，能飞就优先骑乘飞行，到目标附近落地下马。近距离平地和禁飞区按地面路线选择。");
             }
             finally { ImGui.EndDisabled(); }
         }

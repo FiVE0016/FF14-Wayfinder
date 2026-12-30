@@ -89,21 +89,25 @@ internal sealed unsafe partial class QuestReader(IDataManager data, IObjectTable
                 cachedSites = Resolve(row, quest.Sequence, data.GetExcelSheet<Level>(),
                     name => data.GetExcelSheet<Lumina.Excel.RawRow>(null, name),
                     id => data.GetExcelSheet<ENpcResident>().GetRowOrDefault(id)?.Singular.ToString());
+                cachedSites = WithFieldCombat(row, quest.Sequence, cachedSites, data.GetExcelSheet<Level>());
                 cachedSites = WithEventObjects(row, quest.Sequence, cachedSites, data.GetExcelSheet<Level>(),
                     zone => data.GetExcelSheet<TerritoryType>().GetRowOrDefault(zone)?.Bg.ToString(),
-                    path => data.GetFile<Lumina.Data.Files.LgbFile>(path));
+                    ReadLayout,
+                    name => data.GetExcelSheet<Lumina.Excel.RawRow>(null, name));
                 cachedSites = WithNamedTalkers(row, quest.Sequence, cachedSites,
                     name => data.GetExcelSheet<Lumina.Excel.RawRow>(null, name),
                     id => data.GetExcelSheet<ENpcResident>().GetRowOrDefault(id)?.Singular.ToString());
                 cachedSites = WithInterviews(row, quest.Sequence, cachedSites, data.GetExcelSheet<Level>(),
-                    data.GetExcelSheet<TerritoryType>(), path => data.GetFile<Lumina.Data.Files.LgbFile>(path),
+                    data.GetExcelSheet<TerritoryType>(), ReadLayout,
                     name => data.GetExcelSheet<Lumina.Excel.RawRow>(null, name));
                 cachedSites = WithSingleArea(row, quest.Sequence, cachedSites, data.GetExcelSheet<Level>(),
                     data.GetExcelSheet<TerritoryType>(),
-                    path => data.GetFile<Lumina.Data.Files.LgbFile>(path),
+                    ReadLayout,
                     name => data.GetExcelSheet<Lumina.Excel.RawRow>(null, name),
                     id => data.GetExcelSheet<ENpcResident>().GetRowOrDefault(id)?.Singular.ToString(),
                     id => data.GetExcelSheet<EObjName>().GetRowOrDefault(id)?.Singular.ToString());
+                cachedSites = WithEventItem(row, quest.Sequence, cachedSites, data.GetExcelSheet<Level>(),
+                    name => data.GetExcelSheet<Lumina.Excel.RawRow>(null, name), data.GetExcelSheet<EventItem>());
                 cachedSites = WithDelivery(row, quest.Sequence, cachedSites, data.GetExcelSheet<Level>(),
                     name => data.GetExcelSheet<Lumina.Excel.RawRow>(null, name),
                     id => data.GetExcelSheet<ENpcResident>().GetRowOrDefault(id)?.Singular.ToString());
@@ -129,6 +133,30 @@ internal sealed unsafe partial class QuestReader(IDataManager data, IObjectTable
         }
         return result.OrderByDescending(x => x.Territory == territory).ThenByDescending(x => x.Confidence)
             .ThenBy(x => Vector3.DistanceSquared(player, x.Position)).ToArray();
+    }
+
+    // The CN client also ships a second layout header. With that header,
+    // Lumina would read the LGP1 marker as a very large layer count. Check
+    // bounds on the raw resource before requesting the typed parser.
+    private Lumina.Data.Files.LgbFile? ReadLayout(string path) =>
+        ValidQuestLayout(data.GetFile(path)?.Data) ? data.GetFile<Lumina.Data.Files.LgbFile>(path) : null;
+
+    internal static bool ValidQuestLayout(ReadOnlySpan<byte> bytes)
+    {
+        if (!FieldGates.ValidLayout(bytes)) return false;
+        var count = BitConverter.ToInt32(bytes[32..]);
+        var remaining = 65536;
+        for (var i = 0; i < count; ++i)
+        {
+            var offset = BitConverter.ToInt32(bytes[(36 + 4 * i)..]);
+            if (offset < 4 * count || offset > bytes.Length - 68) return false;
+            var layer = bytes[(36 + offset)..];
+            var table = BitConverter.ToInt32(layer[8..]);
+            var size = BitConverter.ToInt32(layer[12..]);
+            if (size < 0 || size > remaining || table < 0 || table > layer.Length - size * 4) return false;
+            remaining -= size;
+        }
+        return true;
     }
 
     private Objective MakeObjective(Site site, ushort territory, string source)
@@ -170,6 +198,7 @@ internal sealed unsafe partial class QuestReader(IDataManager data, IObjectTable
             }
         }
         return new(site.BaseId, id, title, site.Territory, best, site.Kind, score, evidence,
-            source is "任务栏" or "地图标记", site.AllRequired, site.ProgressVerified);
+            source is "任务栏" or "地图标记", site.AllRequired, site.ProgressVerified,
+            EventItemId: site.EventItemId, Alternatives: site.Alternatives);
     }
 }

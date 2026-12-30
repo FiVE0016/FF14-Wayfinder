@@ -9,7 +9,7 @@ namespace LocalToolkit;
 
 // Navex 1.0.4: Move.CurrentPlanID can be zero during a direct path or a separate
 // query. Observe the live provider's public state instead of copying its route.
-internal sealed class NavexNavigation(IDalamudPluginInterface pi) : INavigationDriver
+internal sealed partial class NavexNavigation(IDalamudPluginInterface pi) : INavigationDriver
 {
     private readonly NavigationChannel currentPlan = new(pi.GetIpcSubscriber<ulong>("Navex.Move.CurrentPlanID"));
     private static readonly ConditionalWeakTable<Delegate, Reader> Readers = new();

@@ -56,7 +56,9 @@ internal sealed class Expedition
     private bool sawDialogue, observed;
     private Objective? unconfirmed;
     private (Objective Target, Vector3 Position)? sidestep;
-    private int retries;
+    private int retries, reopened;
+    private bool submitted;
+    internal void MarkSubmitted() => submitted = true;
     private bool interruptedTravel;
     private bool replanAfterLoad;
 
@@ -112,7 +114,8 @@ internal sealed class Expedition
         }
         used.Clear();
         unconfirmed = null;
-        retries = 0;
+        retries = reopened = 0;
+        submitted = false;
         interruptedTravel = replanAfterLoad = false;
         Plan(quest.Sequence, stamp, now);
         if (waitForUi)
@@ -128,6 +131,12 @@ internal sealed class Expedition
         Locked = null;
         sawDialogue = observed = false;
         sidestep = null;
+        if (sequence != seq || progress != stamp)
+        {
+            reopened = 0;
+            submitted = false;
+            used.RemoveAll(g => g.Alternatives);
+        }
         if (sequence != seq) used.Clear();
         sequence = seq;
         progress = stamp;
@@ -146,6 +155,15 @@ internal sealed class Expedition
             used.RemoveAll(g => Same(g, target));
     }
 
+    internal void ItemUnavailable(long now, string reason, bool batch)
+    {
+        if (State != Journey.Verifying || submitted || Locked is not { EventItemId: > 0 }) return;
+        if (!batch || reopened < 2) NotSent();
+        Recheck(now, reason);
+        reopened = Math.Min(5, reopened + 1);
+        next = now + (1500 << (reopened - 1));
+    }
+
     internal void ObserveResponse()
     {
         if (State == Journey.Verifying) observed = true;
@@ -158,6 +176,33 @@ internal sealed class Expedition
         var canRetry = retries < 2;
         Recheck(now, "对话未收到反馈。", retry: true);
         if (canRetry) sidestep = (target, from);
+    }
+
+    // A closed NPC conversation is not a hand-in. Only release this actor
+    // after the UI has closed and a live journal recheck found no progress.
+    internal Decision AfterDialogue(long now, bool batch)
+    {
+        if (!submitted && State == Journey.Verifying && Mode == RouteMode.Continuous &&
+            Locked is { Kind: GoalKind.TurnIn, GateTo: 0 } actor && (!batch || reopened < 2))
+        {
+            used.RemoveAll(g => Same(g, actor));
+            Plan(sequence, progress, now);
+            reopened = Math.Min(5, reopened + 1);
+            var seconds = Math.Min(60, 4 << (reopened - 1));
+            next = now + seconds * 1000;
+            return Wait($"对话已结束，尚未提交交付。{seconds} 秒后重新核实交付人和任务条件。");
+        }
+        return Recheck(now, submitted ? "已提交操作，等待游戏进度更新。" : "交互已结束，重新核对任务目标。");
+    }
+
+    internal bool TryAnotherSite(Objective[] goals, long now)
+    {
+        if (Mode == RouteMode.Lead || !Active || Locked is not { Alternatives: true, Kind: GoalKind.Interact or GoalKind.Fight } old ||
+            !goals.Any(g => g.Alternatives && g.Territory == old.Territory && CanAct(g, old.Territory) &&
+                !Same(g, old) && !AlreadyUsed(used, g))) return false;
+        if (!AlreadyUsed(used, old)) used.Add(old);
+        Recheck(now, "当前位置未找到目标，改查同一阶段的其他候选。");
+        return true;
     }
 
     // Keep control of the same journal entry during recoverable gaps. An
@@ -192,7 +237,8 @@ internal sealed class Expedition
                 QuestId = quest;
                 sequence = 0;
                 progress = 0;
-                Steps = retries = 0;
+                Steps = retries = reopened = 0;
+                submitted = false;
                 used.Clear();
                 Locked = null;
             }
@@ -224,7 +270,7 @@ internal sealed class Expedition
         {
             // Only a fresh interaction may be planned. A verified multi-actor
             // list and journal progress remain authoritative across retries.
-            if (Locked is { } prior) used.RemoveAll(g => Same(g, prior));
+            if (!submitted && Locked is { } prior) used.RemoveAll(g => Same(g, prior));
             unconfirmed = null;
             retries = 0;
             Plan(item.Sequence, stamp, now);
@@ -257,10 +303,11 @@ internal sealed class Expedition
     internal static bool CanAct(Objective o, ushort territory) =>
         o.Confidence is >= 80 and <= 100 && territory != 0 && o.Territory == territory &&
         Valid(o.Position) && o.Position != Vector3.Zero &&
-        (o.Kind == GoalKind.Visit || o.DataId != 0 && o.Kind is GoalKind.Talk or GoalKind.TurnIn or GoalKind.Interact);
+        (o.Kind == GoalKind.Visit || o is { Kind: GoalKind.Fight, DataId: 0, ObjectId: 0 } ||
+         o.DataId != 0 && o.Kind is GoalKind.Talk or GoalKind.TurnIn or GoalKind.Interact);
 
     internal static bool Same(Objective a, Objective b) =>
-        a.Territory == b.Territory && a.Kind == b.Kind && a.DataId == b.DataId &&
+        a.Territory == b.Territory && a.Kind == b.Kind && a.DataId == b.DataId && a.EventItemId == b.EventItemId &&
         (a.ObjectId != 0 && b.ObjectId != 0 ? a.ObjectId == b.ObjectId :
             Vector3.DistanceSquared(a.Position, b.Position) <= 36);
 
@@ -278,7 +325,8 @@ internal sealed class Expedition
             {
                 if (!o.Marked) continue;
             }
-            else if (best is { AllRequired: true, Kind: GoalKind.Interact } && o.AllRequired &&
+            else if (best is { Kind: GoalKind.Interact } && (best.AllRequired && o.AllRequired ||
+                best.Alternatives && o.Alternatives) &&
                 o.Kind == GoalKind.Interact && (best.ObjectId == 0) != (o.ObjectId == 0))
             {
                 // Previously collected items can still have a map marker but no usable object.
@@ -313,10 +361,10 @@ internal sealed class Expedition
                 (Locked != null && !Same(g, Locked)) || (Active && AlreadyUsed(used, g))) continue;
             if (remote != null)
             {
-                // Only a single, fully required group can justify choosing an
-                // entry point. Never rank positions in two different zones.
-                if (!remote.AllRequired || !g.AllRequired || remote.Territory != g.Territory ||
-                    remote.Kind != g.Kind || g.Kind is not (GoalKind.Talk or GoalKind.Interact)) return null;
+                // A set of alternatives also shares one verified destination.
+                if (!(remote.AllRequired && g.AllRequired || remote.Alternatives && g.Alternatives) ||
+                    remote.Territory != g.Territory ||
+                    remote.Kind != g.Kind || g.Kind is not (GoalKind.Talk or GoalKind.Interact or GoalKind.Fight)) return null;
                 if (remote.Marked != g.Marked ? remote.Marked : remote.DataId <= g.DataId) continue;
             }
             remote = g;
@@ -571,6 +619,11 @@ internal sealed class Expedition
         if (now < next) return Wait(Status);
         if (State == Journey.AwaitProgress)
         {
+            if (Locked is { Kind: GoalKind.Fight } fight && goals.Any(g => Same(g, fight)))
+            {
+                if (now < limit) return Wait(Status);
+                if (TryAnotherSite(goals, now)) return Wait(Status);
+            }
             if (Choose(goals, zone, player, exclude: used) != null)
                 return Recheck(now, "现场目标已出现。");
             if (now < limit && Locked != null && goals.Any(g => Same(Locked, g))) return Wait(Status);
@@ -627,6 +680,13 @@ internal sealed class Expedition
             return new(Intent.Travel, current, Status, Adjust: near);
         }
         if (Mode == RouteMode.Lead) return Stop("已带到目标附近，后续操作由你完成。");
+        if (current.Kind == GoalKind.Fight && CanAct(current, zone))
+        {
+            State = Journey.AwaitProgress;
+            limit = now + 12_000;
+            Revision++;
+            return Wait("已到任务战斗区域，正在核对讨伐目标和任务进度。");
+        }
         if (!CanAct(current, zone))
         {
             // A marker is sufficient to move close, never to submit a special
@@ -640,9 +700,14 @@ internal sealed class Expedition
         if (now - atGoal < 450) return Wait("已到附近，复核目标身份。");
         if (current.ObjectId == 0 || current.Kind == GoalKind.Visit)
         {
-            if (now - atGoal > 5500) return Recheck(now, "等待触发或对象加载。");
+            if (now - atGoal > 5500)
+            {
+                if (TryAnotherSite(goals, now)) return Wait(Status);
+                return Recheck(now, "等待触发或对象加载。");
+            }
             return Wait("等待位置触发或目标加载。");
         }
+        submitted = false;
         used.Add(current);
         State = Journey.Verifying;
         Status = "等待本次交互结果";

@@ -115,7 +115,7 @@ internal sealed unsafe partial class QuestReader
         }
         // Multiple ordinary interaction candidates still need an exact local
         // object match. A missing marker alone cannot authorize a remote click.
-        if (pending.Length > 1 && !journal && !map)
+        if (pending.Length > 1 && !journal && !map && !pending.All(s => s.Alternatives))
             return pending.Select(s => s with { Confidence = Math.Min(s.Confidence, 65), Reason = "多个候选地点，正在核对现场对象" }).ToArray();
         if (pending.Length == 1 && pending[0].Kind == GoalKind.Visit && (journal || map))
             pending[0] = pending[0] with { Confidence = 86, Reason = "任务标记和本阶段空间触发区重合" };

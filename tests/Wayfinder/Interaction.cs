@@ -10,6 +10,14 @@ internal static partial class Program
 {
     private static void Acceptance()
     {
+        var itemGoal = new Objective(2013899, 17, "指定地点", 1192, new(1, 2, 3), GoalKind.Interact, 90,
+            "任务道具", EventItemId: 2003566);
+        Check(VerifiedItemTarget(itemGoal, 3, 1) && !VerifiedItemTarget(itemGoal, 3, 0) &&
+            !VerifiedItemTarget(itemGoal with { ObjectId = 0 }, 3, 1) &&
+            !VerifiedItemTarget(itemGoal with { EventItemId = 1234 }, 3, 1) &&
+            !VerifiedItemTarget(itemGoal with { Kind = GoalKind.Talk }, 3, 1) &&
+            !VerifiedItemTarget(itemGoal with { Confidence = 60 }, 3, 1) &&
+            !VerifiedItemTarget(itemGoal, 255, 1), "只在当前任务地点向现场对象使用已持有的任务道具");
         EmoteAliases();
         FreeDialogueChecks();
         LongAcceptanceScene();
