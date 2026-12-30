@@ -49,7 +49,7 @@ internal sealed class LicenseGate : IDisposable
         {
             foreach (var alias in aliases)
                 if (commands.AddHandler(alias, new CommandInfo((_, _) => Open())
-                    { HelpMessage = "查看机灵、德瑞捷与 WAYFINDER 的使用许可" }))
+                    { HelpMessage = "查看 AETHER GHOST、DREDGEN 与 WAYFINDER 的使用许可" }))
                     registered.Add(alias);
             pi.UiBuilder.OpenMainUi += Open;
             pi.UiBuilder.OpenConfigUi += Open;
@@ -104,7 +104,7 @@ internal sealed class LicenseGate : IDisposable
         ImGui.SetNextWindowSize(size, ImGuiCond.Appearing);
         ImGui.SetNextWindowPos(viewport.WorkPos + viewport.WorkSize * .5f, ImGuiCond.Appearing, new Vector2(.5f));
         var open = true;
-        var shown = ImGui.Begin("机灵、德瑞捷与 WAYFINDER · 使用许可###LocalToolkitConsent", ref open,
+        var shown = ImGui.Begin("AETHER GHOST、DREDGEN 与 WAYFINDER · 使用许可###LocalToolkitConsent", ref open,
             ImGuiWindowFlags.NoCollapse | ImGuiWindowFlags.NoSavedSettings);
         try
         {
