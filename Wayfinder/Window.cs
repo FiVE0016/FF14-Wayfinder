@@ -371,7 +371,7 @@ public sealed partial class Plugin
         Section("使用说明");
         ImGui.TextWrapped("已接任务支持按搜索结果批量执行。「当前地图」按接取地统计，自动执行覆盖整张地图，不受浏览筛选影响。");
         ImGui.TextWrapped("选择一项已接任务，查看地点和判断依据。「仅带路」到达后停止，「单步执行」推进一次任务进度，「连续执行」可自动接续后续任务。");
-        ImGui.TextWrapped("查看任务、在目标旁交互无需寻路插件。自动带路可在卫月插件安装器中任选 Navex、vnavmesh 或 MappingTheRealm（MTR）。按已加载的插件、距离、地形和当前路线选择，遇阻时换位或更换引擎。");
+        ImGui.TextWrapped("查看任务、在目标旁交互无需寻路插件。同图移动优先使用已加载且允许外部控制的 SPARROW。也可在卫月插件安装器中任选 Navex、vnavmesh 或 MappingTheRealm（MTR）。路线失败时会检查其他可用导航，手动取消时不切换。");
         ImGui.TextWrapped("同区可骑乘、飞行或走免费都市传送网。跨区会核对费用、队伍、直达水晶和可用出口。特殊水域、渡船和驿站受当前导航能力与地图限制。野外遇敌和任务战斗可在设置中分别开关。");
         ImGui.TextWrapped("进度以游戏任务日志为准。接取后默认自动连续执行，可在设置中关闭。" + StopHelp + "已提交的操作仍可能完成。");
         ImGui.TextWrapped(alias ? "/wf 打开任务，/wf settings 打开设置，/wf stop 停止。" : "请使用 /wayfinder、/wayfinder settings 或 /wayfinder stop。");
@@ -430,7 +430,7 @@ public sealed partial class Plugin
             MountPicker();
             var flight = prefs.Flight;
             if (Switch("允许飞行", ref flight)) { prefs.Flight = flight; Save(prefs); }
-            Help("在已解锁飞行的区域，根据 Navex、vnavmesh 和 MappingTheRealm 当前可用的三维路线飞行。目标旁无法降落时尝试附近落点。手动停止后不会在空中强制下马。");
+            Help("在已解锁飞行的区域，根据 SPARROW、Navex、vnavmesh 和 MappingTheRealm 当前可用的三维路线飞行。目标旁无法降落时尝试附近落点。手动停止后不会在空中强制下马。");
             ImGui.BeginDisabled(!flight);
             try
             {

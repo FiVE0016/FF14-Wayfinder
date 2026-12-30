@@ -46,8 +46,8 @@ internal sealed partial class WayNavigation
         state = default;
         if (disposed || Running || Stopping) return false;
         state = Snapshot(now);
-        if (state.Yield) return false;
-        groundReady = WayRoute.LocalReady(state);
+        if (state.Yield || sparrow.Busy(sp)) return false;
+        groundReady = WayRoute.LocalReady(state) || !skipSparrow && sparrow.Ready(sp);
         if (mtr == null) return state.Realm.State == NavigationState.Missing;
         world ??= new(pi);
         realmReady = world.Available(mtr) && mineChannel.Matches(mtr) && stopChannel.Matches(mtr)
@@ -61,7 +61,7 @@ internal sealed partial class WayNavigation
     internal bool TryGroundHandoff(long now, float remaining)
     {
         if (selected != NavigationEngine.Realm || Stopping || local is not { IsCompleted: false } ||
-            issuedBy == null || !WayRoute.CanSwitchToGround(Snapshot(now), remaining) || mtr != issuedBy ||
+            issuedBy == null || !WayRoute.CanSwitchToGround(Snapshot(now), remaining) || mtr != issuedBy || sparrow.Busy(sp) ||
             !mineChannel.Matches(issuedBy) || !stopChannel.Matches(issuedBy) || !mine.InvokeFunc())
             return false;
         StopForInteraction(now);
@@ -100,7 +100,7 @@ internal sealed partial class WayNavigation
     internal bool MissingFloor => local is { IsFaulted: true } &&
         local.Exception?.GetBaseException().Message.StartsWith("Could not reach ground within ", StringComparison.Ordinal) == true;
 
-    internal bool AvailableForTransfer(long now) => !disposed && !Running && !Stopping && !Snapshot(now).Yield;
+    internal bool AvailableForTransfer(long now) => !disposed && !Running && !Stopping && !Snapshot(now).Yield && !sparrow.Busy(sp);
 
     internal bool TryFailure(out string report, out string message)
     {
@@ -134,7 +134,7 @@ internal sealed partial class WayNavigation
         Scan(now);
         if (issuedBy != mtr || !mineChannel.Matches(issuedBy) || !mine.InvokeFunc())
             return local.IsCompletedSuccessfully ? TravelState.Arrived : TravelState.Blocked;
-        if (navex.Read(nx).Yield || vnav.Read(vnm).Yield)
+        if (navex.Read(nx).Yield || vnav.Read(vnm).Yield || sparrow.Busy(sp))
         {
             reason = "等待其他导航服务释放移动。";
             return TravelState.Blocked;

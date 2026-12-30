@@ -27,7 +27,7 @@ internal static class NavigationGuide
     internal static bool AllowsGround(NavigationNeed need) => need is NavigationNeed.Ground or NavigationNeed.Direct;
 
     internal static string? Missing(NavigationSnapshot state, NavigationNeed need, bool realmInstalled = false,
-        bool vnavInstalled = false, bool navexInstalled = false)
+        bool vnavInstalled = false, bool navexInstalled = false, bool sparrowInstalled = false)
     {
         if (state.Yield || state.Realm.State != NavigationState.Missing || need == NavigationNeed.None ||
             state.Navex.State != NavigationState.Missing || state.Vnav.State != NavigationState.Missing) return null;
@@ -42,12 +42,16 @@ internal static class NavigationGuide
         };
         if (AllowsGround(need))
         {
+            if (sparrowInstalled) return reason + "SPARROW" + CheckLoaded;
             if (navexInstalled) return reason + "Navex" + CheckLoaded;
             if (vnavInstalled) return reason + "vnavmesh" + CheckLoaded;
         }
         if (realmInstalled) return reason + "MappingTheRealm" + CheckLoaded;
         if (navexInstalled) return reason + "Navex" + CheckLoaded;
         if (vnavInstalled) return reason + "vnavmesh" + CheckLoaded;
-        return reason + "请在卫月插件安装器搜索 Navex、vnavmesh 或 MappingTheRealm，下载安装并启用其中一个。";
+        if (sparrowInstalled && need is NavigationNeed.Flight or NavigationNeed.Water)
+            return reason + "SPARROW" + CheckLoaded;
+        var local = AllowsGround(need) ? "已加载且允许外部控制的 SPARROW 可用于同图移动。" : "";
+        return reason + local + "请在卫月插件安装器搜索 Navex、vnavmesh 或 MappingTheRealm，下载安装并启用其中一个。";
     }
 }
