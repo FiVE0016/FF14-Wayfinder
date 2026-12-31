@@ -10,6 +10,16 @@ internal sealed partial class WayNavigation
     private readonly SparrowLink sparrow;
     private ulong sparrowToken;
     private bool skipSparrow;
+    private long sparrowRetryAfter;
+    private uint failedArea;
+    private Vector3 failedDestination;
+    private bool failedSpatial, failedWater;
+
+    // The task runner recreates legs after checking progress. A technical failure
+    // should not poison other destinations or be forgotten on that first recheck.
+    private bool RecentSparrowFailure(long now) => now < sparrowRetryAfter &&
+        zone == failedArea && failedSpatial == spatial && failedWater == waterPath &&
+        Vector3.DistanceSquared(goal, failedDestination) <= 9f;
 
     // Local movement only. The shared three-provider policy still owns mesh
     // selection and the MTR transport itinerary.
@@ -106,6 +116,11 @@ internal sealed partial class WayNavigation
     private TravelState SparrowFailed(long now)
     {
         if (sparrow.Busy(sp)) return Halt("SPARROW 正在执行其他路线，已让出控制。");
+        failedArea = zone;
+        failedDestination = goal;
+        failedSpatial = spatial;
+        failedWater = waterPath;
+        sparrowRetryAfter = now + 30000;
         // Do not consume one of the original providers' two retries.
         Release();
         skipSparrow = true;

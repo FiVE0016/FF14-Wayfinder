@@ -4,6 +4,7 @@ using Dalamud.Game.ClientState.Objects.Enums;
 using Dalamud.Game.ClientState.Objects.SubKinds;
 using Dalamud.Game.ClientState.Objects.Types;
 using Dalamud.Plugin.Services;
+using Dalamud.Plugin.Ipc;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.Game.UI;
 using GameObject = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject;
@@ -14,7 +15,28 @@ public sealed partial class Plugin
 {
     private readonly ITargetManager combatTargets;
     private readonly FieldCombatPolicy combatPolicy = new();
-    private FieldRotation? fieldRotation;
+    private FieldRotations? fieldRotation;
+    private ICallGateProvider<bool>? fieldCombatApi;
+
+    private void RegisterFieldCombat()
+    {
+        try
+        {
+            var api = pi.GetIpcProvider<bool>("Wayfinder.FieldCombat.Armed");
+            api.RegisterFunc(() => !disposed && framework.IsInFrameworkUpdateThread &&
+                fight is { } f && f.ArmedUntil > Environment.TickCount64 &&
+                combatTargets.Target?.GameObjectId == f.Enemy && combatTargets.SoftTarget == null &&
+                !client.IsPvP && client.TerritoryType == f.Territory && objects.LocalPlayer?.EntityId == f.Player);
+            fieldCombatApi = api;
+        }
+        catch (Exception e) { log.Warning("[WAYFINDER] 野外战斗状态联动未启用。{Error}", e.GetType().Name); }
+    }
+
+    private void UnregisterFieldCombat()
+    {
+        try { fieldCombatApi?.UnregisterFunc(); }
+        catch (Exception e) { log.Warning("[WAYFINDER] 注销野外战斗状态失败。{Error}", e.GetType().Name); }
+    }
     private FieldFight? fight;
     private (uint Id, byte Sequence, ushort Territory) combatStage;
     private uint[] enemyBases = [];
@@ -26,7 +48,8 @@ public sealed partial class Plugin
     {
         internal readonly uint Player = player, Territory = territory, Job = job;
         internal readonly ulong Enemy = enemy;
-        internal long Progress = now, NextAttack, LastEngaged;
+        internal long Progress = now, NextAttack, LastEngaged, NextSkill, ArmedUntil, NextReason;
+        internal string LastReason = "";
         internal uint Hp = uint.MaxValue;
         internal bool Borrowed, AutoAttack, Pursuing;
         internal ulong Previous;
@@ -128,7 +151,6 @@ public sealed partial class Plugin
     // normal movement and interaction. Live quest progress remains the only completion signal.
     private bool UpdateCombat(long now)
     {
-        fieldRotation?.RetryRelease(now);
         if (!FieldAvailable() || objects.LocalPlayer is not { IsDead: false, CurrentHp: > 0, Address: not 0,
                 ClassJob.IsValid: true } actor || !Expedition.Valid(actor.Position))
         {
@@ -185,7 +207,11 @@ public sealed partial class Plugin
             if (defer) FinishBatchItem(now, false, "本阶段战斗目标持续不可达。");
             return true;
         }
-        if (nav.Stopping && nav.AwaitStop(now) != TravelState.Arrived) return true;
+        if (nav.Stopping && nav.AwaitStop(now) != TravelState.Arrived)
+        {
+            CombatWait(f, now, "等待上一路线释放移动。");
+            return true;
+        }
         if (ride.Mounted)
         {
             var change = ride.DismountForCombat(now);
@@ -202,8 +228,17 @@ public sealed partial class Plugin
         else if (!FieldCombatPolicy.RetainRotation(options.RestoreRotation, now, f.LastEngaged, questEnemy))
             fieldRotation?.End(reset: f.LastEngaged == 0);
         if (actor.IsCasting || flags[ConditionFlag.Casting] || flags[ConditionFlag.Casting87]) return true;
-        if (!inRange)
+        var job = actor.ClassJob.RowId;
+        var distant = FieldCombatPolicy.Starter(job, true);
+        var rangedJob = distant != 0 && distant == FieldCombatPolicy.Starter(job, false);
+        var canReach = !inRange && distant != 0 && SkillInRange(actor, enemy, distant);
+        // Approach remains mandatory for melee. A ranged opener during a stalled
+        // approach must not turn a melee job into a permanent throwing rotation.
+        if (!inRange && !(canReach && rangedJob))
         {
+            if (canReach && (!engaged || now - f.Progress >= 2000) && now >= f.NextSkill &&
+                BindFieldTarget(enemy, f, now) && TryFieldSkill(actor, enemy, f, distant, now))
+                return true;
             var distance = Vector3.Distance(actor.Position, enemy.Position);
             var radius = FieldCombatPolicy.ApproachRadius(actor.ClassJob.RowId, enemy.HitboxRadius);
             // A close enemy may still be behind terrain. Request a closer stand.
@@ -211,7 +246,7 @@ public sealed partial class Plugin
             f.Pursuing = true;
             var move = nav.Move(actor.Position, enemy.Position, radius, now, approach: true);
             if (move == TravelState.Blocked) nextCombatScan = now + 1200;
-            Note(move == TravelState.Blocked ? nav.Status : "正在接近已确认的战斗目标。");
+            CombatWait(f, now, move == TravelState.Blocked ? nav.Status : "正在接近已确认的战斗目标。");
             return true;
         }
         if (f.Pursuing)
@@ -220,42 +255,102 @@ public sealed partial class Plugin
             f.Pursuing = false;
             return true;
         }
-        if (!nav.FreeForInteraction(now)) return true;
-        if (!StartFieldAttack(actor, enemy, f, now)) return true;
-        // A normal attack starts the encounter. Do not turn on a rotation
-        // while out of combat merely because a hostile actor is nearby.
+        // Another provider can still be processing a cancelled movement. Never
+        // let its occupancy prevent attacking a confirmed, reachable enemy.
+        if (!BindFieldTarget(enemy, f, now)) return true;
+        f.ArmedUntil = now + 500;
         if (engaged)
         {
             fieldRotation ??= new(pi, log);
-            fieldRotation.Engage(now);
-            Note(fieldRotation.Status);
+            fieldRotation.Engage(now, options.FieldRotationPreference);
         }
-        else Note("已向指定任务目标发起普攻，等待交战。");
+        if (inRange) StartFieldAttack(f, now);
+        if (FieldCombatPolicy.CanOpen(now, f.Progress, f.NextSkill, fieldRotation?.Active == true, engaged) &&
+            TryFieldSkill(actor, enemy, f, FieldCombatPolicy.Starter(job, false), now)) return true;
+        CombatWait(f, now, engaged ? fieldRotation!.Status : "正在向已确认的任务目标发起攻击。");
         return true;
     }
 
-    private unsafe bool StartFieldAttack(IPlayerCharacter actor, IBattleNpc enemy, FieldFight f, long now)
+    private void CombatWait(FieldFight f, long now, string reason)
+    {
+        if (f.LastReason == reason && now < f.NextReason) return;
+        f.LastReason = reason;
+        f.NextReason = now + 4000;
+        Note(reason);
+        if (options.Diagnostics && now - f.Progress >= 3200)
+            log.Information("[WAYFINDER] 战斗等待 {Reason}，无伤害进度 {Elapsed} 秒，已临时选敌 {Target}，已提交普攻 {Auto}，循环 {Active}。",
+                reason, (now - f.Progress) / 1000, f.Borrowed, f.AutoAttack, fieldRotation?.Active == true);
+    }
+
+    private unsafe bool BindFieldTarget(IBattleNpc enemy, FieldFight f, long now)
+    {
+        var current = combatTargets.Target;
+        if (combatTargets.SoftTarget != null || !LiveEnemy(enemy) || enemy.GameObjectId != f.Enemy) return false;
+        if (current?.GameObjectId == f.Enemy) return true;
+        var ui = UIState.Instance();
+        if (ui == null || !FieldCombatPolicy.CanBind(f.Borrowed, ui->WeaponState.AutoAttackState.IsAutoAttacking,
+                current is IBattleNpc npc && LiveEnemy(npc)))
+        {
+            CombatWait(f, now, "正在普攻其他有效目标，保留当前选敌。");
+            return false;
+        }
+        f.Previous = current?.GameObjectId ?? 0;
+        combatTargets.Target = enemy;
+        if (combatTargets.Target?.GameObjectId != f.Enemy)
+        {
+            CombatWait(f, now, "游戏尚未确认战斗目标，将重试。");
+            return false;
+        }
+        f.Borrowed = true;
+        return true;
+    }
+
+    private unsafe void StartFieldAttack(FieldFight f, long now)
     {
         var ui = UIState.Instance();
         var manager = ActionManager.Instance();
-        if (ui == null || manager == null || manager->ActionQueued || manager->AreaTargetingActionId != 0 ||
-            combatTargets.SoftTarget != null || !LiveEnemy(enemy) || !AttackAllowed(actor, enemy, out var ready) ||
-            !ready) return false;
-        ref var attack = ref ui->WeaponState.AutoAttackState;
-        if (combatTargets.Target?.GameObjectId != f.Enemy)
+        if (ui == null || manager == null || combatTargets.Target?.GameObjectId != f.Enemy ||
+            combatTargets.SoftTarget != null || ui->WeaponState.AutoAttackState.IsAutoAttacking ||
+            now < f.NextAttack || manager->ActionQueued || manager->AreaTargetingActionId != 0) return;
+        f.NextAttack = now + 1200;
+        if (SetFieldAttack(ui, true)) f.AutoAttack = true;
+        else CombatWait(f, now, "游戏暂未允许开启普攻，继续核对基础技能与循环。");
+    }
+
+    private static unsafe bool SkillInRange(IPlayerCharacter actor, IBattleNpc enemy, uint skill) =>
+        ActionManager.MemberFunctionPointers.CanUseActionOnTarget != null &&
+        ActionManager.MemberFunctionPointers.GetActionInRangeOrLoS != null &&
+        ActionManager.CanUseActionOnTarget(skill, (GameObject*)enemy.Address) &&
+        ActionManager.GetActionInRangeOrLoS(skill, (GameObject*)actor.Address, (GameObject*)enemy.Address) == 0;
+
+    private unsafe bool TryFieldSkill(IPlayerCharacter actor, IBattleNpc enemy, FieldFight f, uint basic, long now)
+    {
+        var manager = ActionManager.Instance();
+        if (basic == 0 || manager == null || manager->ActionQueued || manager->AreaTargetingActionId != 0 ||
+            manager->AnimationLock > 0 || combatTargets.SoftTarget != null ||
+            combatTargets.Target?.GameObjectId != f.Enemy || !LiveEnemy(enemy) ||
+            ActionManager.MemberFunctionPointers.UseAction == null ||
+            ActionManager.MemberFunctionPointers.GetActionStatus == null ||
+            ActionManager.MemberFunctionPointers.GetAdjustedActionId == null) return false;
+        f.NextSkill = now + 700;
+        var action = manager->GetAdjustedActionId(basic);
+        if (action == 0 || data.GetExcelSheet<Lumina.Excel.Sheets.Action>().GetRowOrDefault(action) is not
+                { IsPvP: false, CanTargetHostile: true, CanTargetSelf: false, TargetArea: false, EffectRange: 0 } row ||
+            row.ActionCategory.RowId is not (2 or 3) || row.ClassJobLevel > actor.Level ||
+            !SkillInRange(actor, enemy, action)) return false;
+        var status = manager->GetActionStatus(ActionType.Action, action, f.Enemy);
+        if (status != 0)
         {
-            if (f.Borrowed || attack.IsAutoAttacking) return false;
-            f.Previous = combatTargets.Target?.GameObjectId ?? 0;
-            combatTargets.Target = enemy;
-            if (combatTargets.Target?.GameObjectId != f.Enemy) return false;
-            f.Borrowed = true;
+            if (options.Diagnostics && now - f.Progress >= 3500)
+                CombatWait(f, now, $"基础技能 {action} 暂不可用，游戏返回 {status}。");
+            return false;
         }
-        if (!attack.IsAutoAttacking && now >= f.NextAttack)
-        {
-            f.NextAttack = now + 1200;
-            if (SetFieldAttack(ui, true)) f.AutoAttack = true;
-        }
-        return attack.IsAutoAttacking || f.AutoAttack || flags[ConditionFlag.InCombat];
+        if (combatTargets.Target?.GameObjectId != f.Enemy ||
+            !manager->UseAction(ActionType.Action, action, f.Enemy)) return false;
+        f.NextSkill = now + 2500;
+        f.ArmedUntil = now + 500;
+        Note($"已向核实的战斗目标请求单体技能 {action}，等待生效。");
+        return true;
     }
 
     private static unsafe bool SetFieldAttack(UIState* ui, bool enable)

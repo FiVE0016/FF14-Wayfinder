@@ -7,14 +7,14 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>Wayfinder</AssemblyName>
     <RootNamespace>Wayfinder</RootNamespace>
-    <Version>1.0.0.47</Version>
-    <AssemblyVersion>1.0.0.47</AssemblyVersion>
-    <FileVersion>1.0.0.47</FileVersion>
+    <Version>1.0.0.48</Version>
+    <AssemblyVersion>1.0.0.48</AssemblyVersion>
+    <FileVersion>1.0.0.48</FileVersion>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../UiAppearance.cs;../LicenseAcceptance.cs;../LicenseGate.cs" LinkBase="Shared" />
+    <Compile Include="../RotationSolverLink.cs;../UiAppearance.cs;../RecommendedPreset.cs;../TravelActivity.cs;../LicenseAcceptance.cs;../LicenseGate.cs" LinkBase="Shared" />
     <EmbeddedResource Include="../LICENSE" LogicalName="LocalToolkit.License" WithCulture="false" />
     <Compile Include="../NavigationPolicy.cs;../NavexNavigation.cs;../VnavNavigation.cs;../RealmNavigation.cs" LinkBase="Shared" />
     <EmbeddedResource Include="images/icon.png" LogicalName="Wayfinder.Compass.png" />

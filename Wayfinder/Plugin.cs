@@ -59,11 +59,13 @@ public sealed class Settings : IPluginConfiguration
         if (Version < 4) AutoUnlockDuties = FreeChoices;
         Version = Math.Max(4, Version);
         if (AnswerStyle is < 0 or > 2) AnswerStyle = 0;
+        if (FieldRotationPreference is < 0 or > 2) FieldRotationPreference = 0;
         ReadingSpeed = Math.Clamp(ReadingSpeed, QuestInteraction.MinReadingSpeed, QuestInteraction.MaxReadingSpeed);
         if (MountId != 0) UseRoulette = false;
     }
     public bool AutoEncounter { get; set; } = true;
     public bool AutoFieldCombat { get; set; } = true;
+    public int FieldRotationPreference { get; set; } // 0 automatic, 1 WC, 2 RSR
     public bool RestoreRotation { get; set; } = true;
     public bool HandIn { get; set; } = true;
     public bool Diagnostics { get; set; } = true;
@@ -156,6 +158,7 @@ public sealed partial class Plugin : IDisposable
             WatchDockWindows();
             WatchAcceptance();
             RegisterOptions();
+            RegisterFieldCombat();
             framework.Update += Update;
             if (options.Diagnostics) log.Information("[WAYFINDER] 窗口鼠标拦截接口可用 {Supported}。", WindowCapture.Supported);
             pi.UiBuilder.Draw += Draw;
@@ -362,6 +365,8 @@ public sealed partial class Plugin : IDisposable
         nav.Stop();
         passage = null;
         cityTrip = null;
+        ticketTrip = null;
+        nav.ClearWaterKey();
         initialMount = keepDive && options.Mount && ride.Diving && ride.Stable ? ride.CurrentMount : 0;
         pendingInteraction = transportConfirm = mountGrace = waterWait = 0;
         swimmingRoute = wasDiving = false;
@@ -713,18 +718,22 @@ public sealed partial class Plugin : IDisposable
         if (typing) typingUntil = Environment.TickCount64 + 100;
     }
 
+    private readonly LocalToolkit.TravelActivity travelActivity = new("Wayfinder");
     private void Update(IFramework f)
     {
         if (disposed || f.IsFrameworkUnloading) return;
+        travelActivity.Set(Executing || acceptance.Active || nav.Running || recovery.Pending);
         var now = Environment.TickCount64;
         try
         {
+            fieldRotation?.RetryRelease(now);
             if (now < readBackoff) return;
+            nav.ClearWaterKey();
             nav.SampleMovement(now < typingUntil, pluginStopOnly: false, cinematic: InMovie);
             ObserveTransfer(now);
             if (YieldControl(now)) { ResetCombat(); return; }
             CheckPartyTravel(now);
-            if (UpdateCity(now) || UpdateCombat(now)) return;
+            if (UpdateCity(now) || UpdateTransport(now) || UpdateCombat(now)) return;
             if (recovery.Pending) return;
             UpdateCatalog(now);
             // All three completion paths (normal, travel and scene change)
@@ -987,8 +996,10 @@ public sealed partial class Plugin : IDisposable
         if (disposed) return;
         disposed = true;
         ResetCombat();
+        UnregisterFieldCombat();
         UnregisterOptions();
         framework.Update -= Update;
+        travelActivity.Dispose();
         lifecycle.UnregisterListener(OnDockWindow);
         lifecycle.UnregisterListener(OnAcceptWindow);
         ResetAcceptance();
@@ -998,6 +1009,7 @@ public sealed partial class Plugin : IDisposable
         if (main) commands.RemoveHandler("/wayfinder");
         if (alias) commands.RemoveHandler("/wf");
         dialog.Reset();
+        nav.ClearWaterKey();
         nav.Dispose();
     }
 }

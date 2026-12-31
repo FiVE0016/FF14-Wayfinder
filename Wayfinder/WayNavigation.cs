@@ -512,6 +512,11 @@ internal sealed partial class WayNavigation : IDisposable
 
             // Select only when submitting a new route. Crossing the distance
             // threshold during movement does not interrupt a healthy provider.
+            if (!skipSparrow && RecentSparrowFailure(now) && !snapshot.Yield &&
+                (spatial ? SpatialEngine(snapshot, allowVnav, skipNavex, skipVnav) != NavigationEngine.None :
+                 WayRoute.Select(snapshot, skipNavex, skipVnav, adjust ? 0 : Vector3.Distance(player, goal),
+                    skipRealm, transportFailed) != NavigationEngine.None))
+                skipSparrow = true;
             var useSparrow = !skipSparrow && !snapshot.Yield && (!water || allowVnav) && sparrow.Ready(sp);
             var preferred = useSparrow ? NavigationEngine.None :
                 spatial ? SpatialEngine(snapshot, allowVnav, skipNavex, skipVnav)

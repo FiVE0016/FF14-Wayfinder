@@ -32,6 +32,12 @@ internal static unsafe class Program
         var finish = T("WindowCapture").GetMethod("Finish", all)!.CreateDelegate<Func<bool>>();
         var plugin = RuntimeHelpers.GetUninitializedObject(T("Plugin"));
         void Set(string name, object obj) => T("Plugin").GetField(name, all)!.SetValue(plugin, obj);
+        // This test bypasses the real plugin constructor. Supply the closed
+        // preset editor without pulling the live game's saved configuration.
+        var presetType = T("Plugin").GetField("recommended", all)!.FieldType;
+        var presetCtor = presetType.GetConstructors(all).Single(c => !c.IsStatic);
+        var entryType = presetCtor.GetParameters()[0].ParameterType.GetElementType()!;
+        Set("recommended", presetCtor.Invoke([Array.CreateInstance(entryType, 0)]));
         var options = Activator.CreateInstance(T("Settings"))!;
         T("Settings").GetProperty("Diagnostics", all)!.SetValue(options, false);
         var expedition = Activator.CreateInstance(T("Expedition"))!;
@@ -352,7 +358,8 @@ internal static unsafe class Program
                         Check(lastText.Contains("本地样例") && lastText.Contains("跨区样例") == (name == "All") &&
                             lastText.Contains(name == "Map" ? "0 / 1" : "1 / 2"), $"完成率和地图范围 {name} {width}");
                     if (name == "Settings")
-                        Check(lastText.Contains("过场或界面隐藏时自动处理") && lastText.Contains("关闭窗口后继续执行") &&
+                        Check(lastText.Contains("推荐预设") && lastText.Contains("野外战斗循环") &&
+                            lastText.Contains("过场或界面隐藏时自动处理") && lastText.Contains("关闭窗口后继续执行") &&
                             lastText.Contains("接取任务后立刻开始做接取的任务") &&
                             lastText.Contains("接取任务后自动跳过一切") && lastText.Contains("自动进行接取阶段的剧情") && lastText.Contains("回复偏好") &&
                             lastText.Contains("自动进行对话") && lastText.Contains("自动跳过所有动画 CG") &&

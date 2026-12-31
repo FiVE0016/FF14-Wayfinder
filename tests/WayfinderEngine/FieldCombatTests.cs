@@ -10,6 +10,19 @@ internal static class FieldCombatTests
             if (!result) throw new InvalidOperationException(text);
         }
 
+        Check(FieldCombatPolicy.CanBind(false, true, false) && !FieldCombatPolicy.CanBind(false, true, true) &&
+            !FieldCombatPolicy.CanBind(true, false, false), "普攻残留不阻止重新选敌，正在攻击有效目标时不抢目标");
+        Check(FieldCombatPolicy.Starter(19, true) == 24 && FieldCombatPolicy.Starter(19, false) == 9 &&
+            FieldCombatPolicy.Starter(20, true) == 0 && FieldCombatPolicy.Starter(20, false) == 53,
+            "有远程开怪技的近战先开怪，武僧直接接近");
+        foreach (var job in new uint[] { 19,20,21,22,23,24,25,27,28,30,31,32,33,34,35,36,37,38,39,40,41,42 })
+            Check(FieldCombatPolicy.Starter(job, false) > 8, "各战斗职业都有基础技能");
+        Check(FieldCombatPolicy.Starter(0, false) == 0 && FieldCombatPolicy.Starter(16, true) == 0,
+            "未知和采集职业不发出战斗指令");
+        Check(FieldCombatPolicy.CanOpen(1000, 1000, 0, false, true) &&
+            !FieldCombatPolicy.CanOpen(5199, 1000, 0, true, true) &&
+            FieldCombatPolicy.CanOpen(5200, 1000, 0, true, true) &&
+            !FieldCombatPolicy.CanOpen(5250, 1000, 6750, true, false), "循环停手才补基础技，提交后不重复");
         var policy = new FieldCombatPolicy();
         var start = new Vector3(20, 5, 100);
         Check(policy.KeepRiding(100, start, false, true), "已在骑乘导航时优先脱离");

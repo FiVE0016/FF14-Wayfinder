@@ -103,6 +103,21 @@ internal sealed class FieldGates
         return [.. result];
     }
 
+    internal IEnumerable<(ushort From, ushort To, uint Id, Vector3 Approach, Vector3 Landing, Exit Gate)> Available(long now)
+    {
+        foreach (var exits in gates.Values)
+        foreach (var g in exits)
+        {
+            if (failed.GetValueOrDefault((g.From, g.Id)) > now || !gates.TryGetValue(g.To, out var reverse)) continue;
+            foreach (var back in reverse)
+            {
+                if (back.To != g.From || back.Arrival != g.Return || back.Return != g.Arrival) continue;
+                yield return (g.From, g.To, g.Id, g.Approach, back.Approach, g);
+                break;
+            }
+        }
+    }
+
     internal void Failed(Exit exit, long now) => failed[(exit.From, exit.Id)] = now + 120_000;
 
     // Reverse BFS keeps the count strictly decreasing after each area change.

@@ -108,6 +108,7 @@ public sealed partial class Plugin
     private void ClearOfferTrip()
     {
         cityTrip = null;
+        ticketTrip = null;
         seeking = null;
         offerSession = null;
         mapRoute = triedTransport = registeredOffer = false;
@@ -569,6 +570,9 @@ public sealed partial class Plugin
                 options.Mount, options.Flight, options.PreferFlight);
             var city = local && !fly && !ride.Mounted && crystals.FasterNetwork(zone, position, goal.Position);
             var wet = local && WaterRouting.NeedsGraph(ride.InWater, nav.Layer(zone, goal.Position, now));
+            if (local && !fly && !wet && !city && distance >= LongLeg &&
+                nav.Inspect(now, out var complete, out var canWalk, out _) && !complete && canWalk &&
+                TryTicket(goal, now, true)) return;
             if (!local || fly || city || ride.Flying || wet)
             {
                 if (!nav.FreeForInteraction(now)) return;
@@ -622,6 +626,7 @@ public sealed partial class Plugin
         if (ride.Flying || ride.InWater) { Recover("需要可用的三维路线才能前往接取地。"); return; }
         var move = nav.Move(position, goal, now, adjust: live && distance <= 4.5f);
         if (move != TravelState.Blocked) return;
+        if (nav.Exhausted && TryTicket(goal, now, true, failedWalk: true)) return;
         if (nav.Exhausted) DeferOffer(nav.Status);
         else Recover(nav.Status);
     }

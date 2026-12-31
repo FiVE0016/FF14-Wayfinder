@@ -15,7 +15,7 @@ public sealed partial class Plugin
 
     // Read before releasing navigation or clearing passage. A submitted
     // transfer belongs to the game even after the caller cancels movement.
-    private bool UnsettledTravel => ferry.Submitted || passage is CrystalTrip { Submitted: true }
+    private bool UnsettledTravel => ticketTrip is { Submitted: true, Leg.Cost: > 0 } || ferry.Submitted || passage is CrystalTrip { Submitted: true }
         or { MayCharge: true } or { FerryActive: true, TicketWindow: not 0 };
 
     // A route planned while solo might cast only after several legs. Revoke
@@ -149,6 +149,7 @@ public sealed partial class Plugin
             Note("正在核对本地地图之间的免费出入口。");
             return true;
         }
+        if (TryTicket(goal, now, offer, directCost: direct?.Cost)) return true;
         var steps = fieldGates.Distances(goal.Territory, now);
         if (fieldGates.Next(zone, position, steps, now) is { } exit)
         {
@@ -263,6 +264,7 @@ public sealed partial class Plugin
         bool failedRealm = false) : Passage(Transport.Ride, character, area, goal, now)
     {
         internal readonly bool Water = wet;
+        internal DiveLeg? Change;
         internal bool BeforeTransfer, TriedDescent;
         internal bool RealmFailed = failedRealm, Landing, RealmLeg, Ground;
         internal long LandingSince, LastAction;
@@ -275,12 +277,16 @@ public sealed partial class Plugin
         if (goal.Territory != zone || ride.Restricted || (!wet && !flight && !ride.Flying)) return false;
         if (!wet && (!options.Mount || !options.Flight || !ride.MayFly)) return false;
         var near = ride.Flying && !wet && WayRoute.NearLanding(position, goal.Position);
-        // Navex has explicit dive entry, takeoff and landing steps. vnavmesh
-        // supports 3D travel when already diving, not a forced dive from land.
-        if (!near && !nav.CanMoveSpatial(now, !realm && (!wet || ride.Diving))) return false;
+        // Keep a provider's own water transitions when available. A local
+        // 3D-only engine can reach a verified surface, then resume underwater.
+        var native = wet && !realm && nav.NativeWater(now);
+        bool underwater = native && nav.Layer(zone, goal.Position, now) == WaterLayer.Open;
+        if (!near && !nav.CanMoveSpatial(now, !realm && (!wet || ride.Diving || native))) return false;
         ride.MountId = options.MountId != 0 && RideController.Unlocked(options.MountId) ? options.MountId : 0;
         var trip = new SpatialTrip(identity.ContentId, zone, goal, now, wet)
-            { Riding = ride.Mounted, Landing = near };
+            { Riding = ride.Mounted, Landing = near,
+              Change = native && underwater != ride.Diving ? new DiveLeg(ride.Diving) : null,
+              Ground = native && !underwater && !ride.Diving };
         if (offer) mapSpatial = trip;
         else passage = trip;
         Note(near ? "已在目标附近，优先原地降落。" : wet ? "按实际水深规划三维路线。" : "准备本区飞行，落地后重新核对目标。");
@@ -308,6 +314,7 @@ public sealed partial class Plugin
             crystals.ConfirmPending || ferry.Occupied || dialog.InEvent || dialog.RecoveryWindow)
         { Recover("三维行程环境已变化，重新核对当前目标。", failure: false); return; }
         if (!ReadyAfterStop(now) || ride.Transition || dialog.ReadInput() != QuestInteraction.InputState.Clear) return;
+        if (ChangeLayer(trip, now, offer)) return;
         var wet = trip.Water;
         var target = trip.Target;
         if (trip.RealmLeg)
@@ -321,7 +328,7 @@ public sealed partial class Plugin
             trip.Landing = !ride.Flying || WayRoute.NearLanding(position, target.Position);
             return;
         }
-        if (trip.Landing && wet && ride.InWater)
+        if (trip.Landing && wet && ride.InWater && !trip.Ground)
         {
             if (Vector3.Distance(position, target.Position) <= Expedition.Tolerance(target)) FinishLocal();
             else trip.Landing = false;
@@ -506,6 +513,7 @@ public sealed partial class Plugin
             if (!realm && remote && state.Realm.State != LocalToolkit.NavigationState.Missing)
             { Recover("当前无法核实跨区接口，也未找到可用免费出口。"); return; }
             if (!remote && TryLocalPath(goal, now, wet, preferFlight, realm, false)) return;
+            if (!remote && !realm && ground && !wet && distance >= LongLeg && TryTicket(goal, now, false)) return;
             if (WayRoute.UseGroundRide(realm, remote, wet, ride.Flying, continuingRide, ride.Stable))
             {
                 // A ground-only provider can carry the initial mount. The
@@ -616,6 +624,7 @@ public sealed partial class Plugin
         }
 
         var result = nav.Move(position, goal, now);
+        if (result == TravelState.Blocked && nav.Exhausted && TryTicket(goal, now, false, failedWalk: true)) return;
         if (result == TravelState.Blocked) RouteFailure(now, nav.Status, nav.Exhausted);
         else Note(nav.Status);
     }
@@ -1029,6 +1038,7 @@ public sealed partial class Plugin
             return ReadyAfterStop(now);
         }
         var travel = nav.Move(position, trip.Target, now);
+        if (travel == TravelState.Blocked && nav.Exhausted && TryTicket(trip.Target, now, false, failedWalk: true)) return false;
         if (travel == TravelState.Blocked) { RouteFailure(now, nav.Status, nav.Exhausted); return false; }
         if (travel == TravelState.Arrived) return true;
         Note(nav.Status);

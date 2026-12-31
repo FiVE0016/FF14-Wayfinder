@@ -21,7 +21,7 @@ internal sealed partial class WayNavigation
                 if (nx != null && navex.Read(nx) is { State: NavigationState.Idle, CanRoute: true } &&
                     navex.IsUnderwater(nx, target) is { } submerged)
                     return submerged ? WaterLayer.Open : WaterLayer.Dry;
-                return WaterLayer.Unknown;
+                return vnm != null || sp != null ? DiveGeometry.Layer(target) : WaterLayer.Unknown;
             }
             waterMesh ??= pi.GetIpcSubscriber<MeshStatus>("MappingTheRealm.GetMeshStatus");
             waterChannel ??= new(waterMesh);

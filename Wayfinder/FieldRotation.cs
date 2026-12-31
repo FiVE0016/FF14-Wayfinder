@@ -34,6 +34,7 @@ internal sealed class FieldRotation(IDalamudPluginInterface pi, IPluginLog log)
     private bool withdrawn, original, releasing;
     internal string Status { get; private set; } = "使用普攻。";
     internal bool Active => lease != null || original;
+    internal bool Withdrawn => withdrawn;
 
     private static object? Field(object target, string name) => target.GetType().GetField(name, Instance)?.GetValue(target);
     private static object? Property(object target, string name) => target.GetType().GetProperty(name, Instance)?.GetValue(target);

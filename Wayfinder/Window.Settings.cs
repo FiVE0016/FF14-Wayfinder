@@ -10,6 +10,34 @@ public sealed partial class Plugin
     private uint mountOwner;
     private long refreshMounts;
     private string mountFilter = "";
+    private static readonly string[] FieldRotationsList = ["自动选择", "WrathCombo", "Rotation Solver Reborn"];
+
+    private readonly LocalToolkit.Styling.RecommendedPreset<Settings> recommended = new(
+        new("跨区", c => c.CrossZones ? 1 : 0, (c, v) => c.CrossZones = v != 0, 1),
+        new("水晶传送", c => c.Teleport ? 1 : 0, (c, v) => c.Teleport = v != 0, 1),
+        new("允许支付路费", c => c.AutoPayFares ? 1 : 0, (c, v) => c.AutoPayFares = v != 0, 1),
+        new("路线策略", c => c.Fare, (c, v) => c.Fare = v, 0, "费用"),
+        new("渡船接续", c => c.FerryFallback ? 1 : 0, (c, v) => c.FerryFallback = v != 0, 1),
+        new("允许骑乘", c => c.Mount ? 1 : 0, (c, v) => c.Mount = v != 0, 1),
+        new("允许飞行", c => c.Flight ? 1 : 0, (c, v) => c.Flight = v != 0, 1),
+        new("优先飞行", c => c.PreferFlight ? 1 : 0, (c, v) => c.PreferFlight = v != 0, 1),
+        new("隐藏时继续", c => c.KeepRunningWhenHidden ? 1 : 0, (c, v) => c.KeepRunningWhenHidden = v != 0, 1),
+        new("过场自动处理", c => c.AutoHandleScenes ? 1 : 0, (c, v) => c.AutoHandleScenes = v != 0, 1),
+        new("仅插件内停止", c => c.PluginStopOnly ? 1 : 0, (c, v) => c.PluginStopOnly = v != 0, 1),
+        new("系列任务接续", c => c.ContinueChain ? 1 : 0, (c, v) => c.ContinueChain = v != 0, 1),
+        new("接取后立即开始", c => c.StartOnAccept ? 1 : 0, (c, v) => c.StartOnAccept = v != 0, 1),
+        new("接取时快速跳过", c => c.SkipOnAccept ? 1 : 0, (c, v) => c.SkipOnAccept = v != 0, 1),
+        new("接取时自动推进", c => c.AdvanceOnAccept ? 1 : 0, (c, v) => c.AdvanceOnAccept = v != 0, 1),
+        new("日常自动翻页", c => c.FreeAdvance ? 1 : 0, (c, v) => c.FreeAdvance = v != 0, 1),
+        new("日常自动选择", c => c.FreeChoices ? 1 : 0, (c, v) => c.FreeChoices = v != 0, 1),
+        new("阅读速度", c => c.ReadingSpeed, (c, v) => c.ReadingSpeed = v, 6, "字/秒"),
+        new("自动推进对话", c => c.Advance ? 1 : 0, (c, v) => c.Advance = v != 0, 1),
+        new("跳过对白", c => c.SkipDialogue ? 1 : 0, (c, v) => c.SkipDialogue = v != 0, 1),
+        new("跳过动画", c => c.SkipCutscenes ? 1 : 0, (c, v) => c.SkipCutscenes = v != 0, 1),
+        new("自动选择选项", c => c.SelectOptions ? 1 : 0, (c, v) => c.SelectOptions = v != 0, 1),
+        new("回复偏好", c => c.AnswerStyle, (c, v) => c.AnswerStyle = v, 1, "回答"),
+        new("自动交付", c => c.HandIn ? 1 : 0, (c, v) => c.HandIn = v != 0, 1),
+        new("协调日常插件", c => c.CoordinateDaily ? 1 : 0, (c, v) => c.CoordinateDaily = v != 0, 1));
 
     private void SettingsPage(float em)
     {
@@ -35,6 +63,13 @@ public sealed partial class Plugin
         ImGui.BeginDisabled(Executing);
         try
         {
+            recommended.Draw(options, change =>
+            {
+                var next = options.Copy();
+                change(next);
+                Save(next);
+                return ReferenceEquals(options, next);
+            }, "包含付费路线、自动接取后执行、剧情跳过和自动选择。应用后可用 /wf stop 停止任务。");
             var columns = ImGui.GetContentRegionAvail().X >= 39 * em;
             if (columns && ImGui.BeginTable("##preferences", 2, ImGuiTableFlags.SizingStretchSame |
                 ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.PadOuterX))
@@ -142,7 +177,24 @@ public sealed partial class Plugin
         Toggle("自动处理寻路途中遭遇的敌人", options.AutoEncounter, static (s,v) => s.AutoEncounter = v,
             "骑行或飞行中优先继续赶路。无法脱离时应战正在攻击自己的敌人，脱战后重新核对路线。");
         Toggle("自动完成野外战斗任务", options.AutoFieldCombat, static (s,v) => s.AutoFieldCombat = v,
-            "接近任务要求的战斗地点，核实目标后攻击。优先借用 WrathCombo 自动循环，无法使用时尝试普通攻击。仅带路不接管战斗。");
+            "接近任务要求的战斗地点，核实目标后攻击。仅带路不接管战斗。");
+        ImGui.SetNextItemWidth(em * 14);
+        if (ImGui.BeginCombo("野外战斗循环", FieldRotationsList[options.FieldRotationPreference]))
+        {
+            try
+            {
+                for (var i = 0; i < FieldRotationsList.Length; i++)
+                {
+                    if (!ImGui.Selectable(FieldRotationsList[i], i == options.FieldRotationPreference)) continue;
+                    var fresh = options.Copy();
+                    fresh.FieldRotationPreference = i;
+                    Save(fresh);
+                }
+            }
+            finally { ImGui.EndCombo(); }
+        }
+        Help("已开启的循环优先。两者都关闭时自动模式先试 WrathCombo，再试 Rotation Solver Reborn（RSR）。指定模式只借用所选循环。两者都无法使用时尝试普通攻击和基础单体技能。");
+        if (fight != null && fieldRotation != null) ImGui.TextWrapped(fieldRotation.Status);
         Toggle("战斗结束后恢复原有循环设置", options.RestoreRotation, static (s,v) => s.RestoreRotation = v,
             "开启时脱战即交还循环。关闭时同一阶段连续交战最多保留 2 秒。停止执行、切换角色或失去有效目标时立即交还。");
         Section("交付与记录");

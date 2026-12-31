@@ -8,7 +8,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Reference Include="Dalamud" HintPath="$(DALAMUD_HOME)/Dalamud.dll" />
-    <Compile Include="../../NavigationPolicy.cs;../../Wayfinder/TravelGraph.cs;../../Wayfinder/WaterRouting.cs" />
+    <Compile Include="../../NavigationPolicy.cs;../../Wayfinder/TravelGraph.cs;../../Wayfinder/WaterRouting.cs;../../Wayfinder/TransportPolicy.cs;../../Wayfinder/WaterPassage.cs" />
   </ItemGroup>
   <Target Name="CheckDalamudHome" BeforeTargets="ResolveAssemblyReferences">
     <Error Condition="!Exists('$(DALAMUD_HOME)/Dalamud.dll')" Text="请指定国服卫月 API 15 的 DALAMUD_HOME。" />

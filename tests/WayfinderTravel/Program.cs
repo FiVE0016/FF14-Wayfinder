@@ -30,6 +30,7 @@ void Check(bool result, string reason)
 var dalamud = typeof(IDalamudPluginInterface).Assembly;
 var plugin = AssemblyLoadContext.Default.LoadFromAssemblyPath(mtr);
 DiveTests.Run(plugin, Check);
+TransportTests.Run(Check);
 var water = TravelGraph.SwimOptions();
 Check(water["StayInZone"] is true && water["LandAndDismount"] is false &&
     new[]{"UseMount", "UseFlight", "UseAetherytes", "UseWarps", "UseAethernet", "UseChocoboPorter"}.All(k => water[k] is false),
