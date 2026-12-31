@@ -12,4 +12,4 @@
 
 **打开命令**　`/wf` 或 `/wayfinder`　·　FF14 国服卫月 API 15　·　Windows x64
 
-[使用说明](Wayfinder/README.md) · [构建与安装](docs/构建.md) · [更新记录](CHANGELOG.md) · [使用许可](LICENSE) · [作者声明](docs/作者声明.md)
+[使用说明](Wayfinder/README.md) · [故障回放](docs/故障回放.md) · [构建与安装](docs/构建.md) · [更新记录](CHANGELOG.md) · [使用许可](LICENSE) · [作者声明](docs/作者声明.md)

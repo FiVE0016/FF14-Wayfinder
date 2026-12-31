@@ -8,8 +8,8 @@ internal sealed unsafe partial class QuestCatalog
     // The caller waits for a new catalog version after hand-in. Only use the
     // published snapshot, never the next scan's partially refreshed done set.
     internal CatalogQuest? Successor(uint completedId, QuestEntry[] journal, Vector3 player, ushort current,
-        IReadOnlySet<uint>? skip = null) =>
-        Ready ? FindSuccessor(entries, Rows, completedId, journal, player, current, skip, series, publishedDone) : null;
+        IReadOnlySet<uint>? skip = null, bool skipWeapons = false) =>
+        Ready ? FindSuccessor(entries, ForAutomation(skipWeapons), completedId, journal, player, current, skip, series, publishedDone) : null;
 
     internal static CatalogQuest? FindSuccessor(Dictionary<uint, Entry> source, CatalogQuest[] snapshot,
         uint completedId, QuestEntry[] journal, Vector3 player, ushort current, IReadOnlySet<uint>? skip = null,

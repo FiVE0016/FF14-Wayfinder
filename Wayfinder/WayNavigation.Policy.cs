@@ -16,7 +16,7 @@ namespace Wayfinder
             // Realm reports Loading only after it has ruled out movement, a route
             // and a pending query. Its new ground mesh may still be building
             // when a cross-zone trip hands the remaining walk to another engine.
-            if (!sameProvider || state.Navex.Yield || state.Vnav.Yield ||
+            if (!sameProvider || state.Navex.Yield || state.Vnav.Yield || state.Pathfinder.Yield ||
                 state.Realm.State is not (NavigationState.Idle or NavigationState.Moving or NavigationState.Loading) ||
                 state.Realm.Yield && !state.Realm.Own)
             {
@@ -71,6 +71,13 @@ namespace Wayfinder
 
     internal static class WayRoute
     {
+        // The external itinerary chooses its own transport. A near interaction
+        // needs the local approach/standing-point logic, including vertical offsets.
+        internal static bool Pathfinder(bool remote, float distance, bool transportAllowed,
+            bool canMount, bool canFly, bool allowMount, bool allowFlight) =>
+            (remote ? transportAllowed : float.IsFinite(distance) && distance >= 10) &&
+            (allowMount || !remote && !canMount) && (allowFlight || !remote && !canFly);
+
         internal static bool Valid(Vector3 player, Vector3 destination, float tolerance) =>
             float.IsFinite(player.LengthSquared()) && float.IsFinite(destination.LengthSquared()) &&
             tolerance is > 0 and <= 100 && Vector3.DistanceSquared(player, destination) <= 8192f * 8192;
@@ -100,6 +107,17 @@ namespace Wayfinder
             var angle = MathF.Atan2(offset.Z, offset.X) + turns[index] * (MathF.PI / 4);
             var radius = MathF.Min(2.5f, tolerance * .9f);
             return target + new Vector3(MathF.Cos(angle) * radius, 0, MathF.Sin(angle) * radius);
+        }
+
+        internal static Vector3 GroundStand(Vector3 player, Vector3 target, Vector3 requested,
+            Vector3? projected, float tolerance)
+        {
+            if (projected is not { } point || !Valid(player, point, tolerance)) return requested;
+            var offset = point - requested;
+            return MathF.Abs(offset.Y) <= .651f && offset.X * offset.X + offset.Z * offset.Z <= .361f &&
+                   Vector3.DistanceSquared(player, point) >= .64f &&
+                   Vector3.Distance(point, target) + Math.Min(.45f, tolerance * .1f) <= tolerance
+                ? point : requested;
         }
 
         // The approach point is a pathfinding request, never a replacement
@@ -191,7 +209,14 @@ namespace Wayfinder
         }
 
         internal static bool GroundReady(NavigationSnapshot snapshot) =>
-            snapshot.CanSubmit(NavigationEngine.Navex) || snapshot.CanSubmit(NavigationEngine.Vnav);
+            snapshot.CanSubmit(NavigationEngine.Sparrow) || snapshot.CanSubmit(NavigationEngine.Navex) ||
+            snapshot.CanSubmit(NavigationEngine.Vnav);
+
+        // This only chooses which planner can examine prices. TravelFares,
+        // party membership and the character-bound quote still gate payment.
+        internal static bool NativeTransfer(NavigationSnapshot snapshot) =>
+            !snapshot.Yield && (snapshot.CanSubmit(NavigationEngine.Sparrow) ||
+                snapshot.Realm.State == NavigationState.Missing);
 
         internal static bool LocalReady(NavigationSnapshot snapshot) =>
             GroundReady(snapshot) || snapshot.CanSubmit(NavigationEngine.Realm);
@@ -215,7 +240,8 @@ namespace Wayfinder
             state.Realm is { State: NavigationState.Moving, Own: true } &&
             GroundReady(state with { Realm = default });
 
-        internal static bool OtherBusy(NavigationSnapshot state, NavigationEngine current) => current switch
+        internal static bool OtherBusy(NavigationSnapshot state, NavigationEngine current) =>
+            state.Pathfinder.Yield || current switch
         {
             NavigationEngine.Navex => state.Vnav.Yield || state.Realm.Yield,
             NavigationEngine.Vnav => state.Navex.Yield || state.Realm.Yield,

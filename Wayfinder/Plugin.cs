@@ -36,6 +36,8 @@ public sealed class Settings : IPluginConfiguration
     public bool AllSortById { get; set; }
     public bool MapSortById { get; set; }
     public bool ContinueChain { get; set; } = true;
+    public bool SkipWeaponQuests { get; set; } = true;
+    public bool CloseTaskWindows { get; set; } = true;
     public bool FollowManualHandIns { get; set; } = true;
     public bool StartOnAccept { get; set; } = true;
     public bool SkipOnAccept { get; set; }
@@ -133,6 +135,9 @@ public sealed partial class Plugin : IDisposable
         this.textures = textures;
         options = pi.GetPluginConfig() as Settings ?? new();
         options.Upgrade();
+#if JOURNAL
+        JourneyJournal.Attach("Wayfinder",()=>pi.GetPluginConfigDirectory());
+#endif
         this.identity = identity;
         combatTargets = targets;
         daily = new(pi, log);
@@ -149,6 +154,9 @@ public sealed partial class Plugin : IDisposable
         };
         cutscene = new(gui, flags, log) { DailyEnabled = daily.Enabled, OwnsInteraction = dialog.OwnsMovie };
         nav = new(pi, log) { Territory = () => client.TerritoryType, Diagnostics = () => options.Diagnostics };
+        nav.CanMeasureMotion = () => objects.LocalPlayer is { IsCasting: false, IsDead: false } &&
+            !ride.Transition && Unsafe(false, true) == null;
+        movement = new(pi, client, objects, flags, log);
         try
         {
             const string help = "WAYFINDER · 打开任务列表，settings 设置，hide 隐藏，stop 停止，step 单步，lead 仅带路，start 连续执行所选任务。";
@@ -172,21 +180,26 @@ public sealed partial class Plugin : IDisposable
     private void Open() { page = View.Quests; open = true; next = 0; }
     private void OpenSettings() { page = View.Settings; open = true; next = 0; }
 
-    private void Command(string _, string text)
+    internal static bool IsStopCommand(string command, string text) =>
+        (command.Equals("/wayfinder", StringComparison.OrdinalIgnoreCase) ||
+         command.Equals("/wf", StringComparison.OrdinalIgnoreCase)) &&
+        text.Trim().Equals("stop", StringComparison.OrdinalIgnoreCase);
+
+    private void Command(string command, string text)
     {
         var arg = text.Trim();
         if (disposed) return;
+        if (IsStopCommand(command, arg)) { Stop("已按指令停止。"); return; }
         switch (arg.ToLowerInvariant())
         {
             case "settings": case "config": case "设置": OpenSettings(); return;
             case "hide": case "隐藏": HideWindow(); return;
-            case "stop": case "pause": case "停止": Stop("已按指令停止。"); return;
             case "step": Start(RouteMode.OneStep); return;
             case "lead": Start(RouteMode.Lead); return;
             case "start": Start(RouteMode.Continuous); return;
             default:
                 Open();
-                if (arg.Length > 0 && !run.Active && !BatchActive && !MapActive) Filter(arg.Length > 80 ? arg[..80] : arg);
+                if (arg.Length > 0 && !Executing) Filter(arg.Length > 80 ? arg[..80] : arg);
                 break;
         }
     }
@@ -200,11 +213,13 @@ public sealed partial class Plugin : IDisposable
         if (selected != null && !Matches(selected)) Select(0);
     }
 
+    private ulong chosenOwner, journalOwner;
     private void Select(uint id)
     {
-        if (run.Active) return;
+        if (run.Active || run.Requested) return;
         hintUntil = 0;
         chosen = id;
+        chosenOwner = id == 0 ? 0 : identity.ContentId != 0 ? identity.ContentId : journalOwner;
         navigationHint = null;
         selected = journal.FirstOrDefault(q => q.Id == id);
         goals = [];
@@ -240,10 +255,13 @@ public sealed partial class Plugin : IDisposable
         return null;
     }
 
+    private bool SkipWeapon(uint id) => options.SkipWeaponQuests && reader.IsWeaponTask(id);
+    private const string WeaponHint = "已暂时排除发光武器任务。可仅带路，或在设置中恢复自动执行。";
+
     private void Start(RouteMode mode)
     {
         Open();
-        if (run.Active || BatchActive || MapActive || disposed) return;
+        if (Executing || disposed) return;
         recovery.Clear();
         try { StartChecked(mode); }
         catch (Exception error)
@@ -255,8 +273,23 @@ public sealed partial class Plugin : IDisposable
 
     private void StartChecked(RouteMode mode)
     {
-        if (selected == null || chosen == 0 || !BatchActive && !Matches(selected)) { Note("请先选择一项已接任务。"); return; }
+        if (chosen == 0 || chosenOwner == 0 || selected != null && !BatchActive && !Matches(selected))
+        { Note("请先选择一项已接任务。"); return; }
+        if(mode!=RouteMode.Lead && SkipWeapon(chosen))
+        {
+            hint=WeaponHint;
+            hintUntil=Environment.TickCount64+5000;
+            Note(WeaponHint,chosen);
+            return;
+        }
+#if JOURNAL
+        WayJournal.Begin("开始任务", $"任务 {chosen} 模式 {mode}");
+        WayJournal.Note("核对任务", $"任务 {chosen} 模式 {mode}");
+#endif
+        if (selected == null || chosenOwner != identity.ContentId)
+        { QueueLaunch(mode, "等待原角色及所选任务的记录恢复。"); return; }
         handIns.Ignore(identity.ContentId, chosen);
+        dialog.ForgetQuiz();
         run.Clear();
         var defer = options.AutoHandleScenes && (InMovie || gui.GameUiHidden) ||
             mode != RouteMode.Lead && (dialog.OpenDialogue || options.SelectOptions && dialog.OpenConfirmation(chosen)) &&
@@ -284,11 +317,13 @@ public sealed partial class Plugin : IDisposable
             return;
         }
         goals = RouteObjectives(current, stamp, player.Position);
+#if JOURNAL
+        WayJournal.Goals(current, goals);
+#endif
         var target = run.ForMode(mode, goals, zone, player.Position);
         if (target == null)
         {
             RecordGoals(current);
-            if (mode == RouteMode.Lead) { Stop(run.Reason(mode, goals, zone, player.Position)); return; }
         }
         PrepareRide();
         ResetAcceptance();
@@ -339,23 +374,33 @@ public sealed partial class Plugin : IDisposable
 
     private void Stop(string reason)
     {
-        ResetCombat();
+        // Revoke the intent before releasing external controllers. A late
+        // callback or a failed cleanup cannot re-arm this execution.
+        var stoppedOwner = ExecutionOwner;
+        run.Cancel(reason);
+        dialog?.ResetWindows();
+#if JOURNAL
+        WayJournal.Note("收到停止请求", source: reason == "已手动停止。" ? "玩家输入" : "来源未明");
+        WayJournal.End("停止执行");
+#endif
+        checkedCompletion = run.Revision;
+        pathfinderRetry = null;
+        recovery.Clear();
         // A late completion or acceptance must not revive a stopped chain.
         if (run.QuestId != 0) handIns.Ignore(journeyOwner, run.QuestId);
         if (seeking != null) handIns.Ignore(ExecutionOwner, seeking.Id);
         if (acceptance.Active) handIns.Ignore(identity.ContentId, acceptance.Quest);
-        recovery.Clear();
         manualUntil = retryPoll = readBackoff = 0;
         dialog?.Free.Stop();
+        dialog?.ForgetQuiz();
         dialog?.CancelUnlocks();
         batch = null;
-        if (offerSession is { } offer) stoppedOffer = (identity.ContentId, offer.Quest.Id);
+        if (offerSession is { } offer) stoppedOffer = (stoppedOwner, offer.Quest.Id);
         else if (acceptance.Introducing) stoppedOffer = (identity.ContentId, acceptance.Quest);
         if (MapActive) StopMap();
+        ResetCombat();
         ResetAcceptance();
         ResetInputs();
-        run.Pause(reason);
-        checkedCompletion = run.Revision;
         Note(reason);
         next = 0;
     }
@@ -363,11 +408,13 @@ public sealed partial class Plugin : IDisposable
     private void ResetInputs(bool keepDive = false)
     {
         nav.Stop();
+        pathfinderTrip = null;
         passage = null;
         cityTrip = null;
         ticketTrip = null;
         nav.ClearWaterKey();
         initialMount = keepDive && options.Mount && ride.Diving && ride.Stable ? ride.CurrentMount : 0;
+        settling = null;
         pendingInteraction = transportConfirm = mountGrace = waterWait = 0;
         swimmingRoute = wasDiving = false;
         dockWatch.Reset();
@@ -398,8 +445,22 @@ public sealed partial class Plugin : IDisposable
             pendingInteraction = now + 600;
             Note("等待导航释放，随后自动核对目标。");
         }
+        else if (WaitForStillness(now, goal))
+        {
+            if (run.State == Journey.Verifying) pendingInteraction = now + 100;
+            return;
+        }
+        else if (goal.EventItemId != 0 && (!run.Current(quest, reader.ReadProgress(quest)) ||
+            !QuestInteraction.PendingItem(goal, reader.ReadObjectives(quest, zone, position))))
+        {
+            run.NotSent();
+            Recheck(now, "任务道具使用前，进度或现场目标有变化，重新核对。");
+        }
         else if (!dialog.Begin(quest, goal, now))
         {
+#if JOURNAL
+            WayJournal.Note("交互未确认", $"任务 {quest.Id} 阶段 {quest.Sequence} 表号 {goal.DataId} 窗口活动 {dialog.Active}", true);
+#endif
             if (!dialog.Active && goal.EventItemId != 0)
             {
                 run.ItemUnavailable(now, dialog.Status, BatchActive);
@@ -412,7 +473,11 @@ public sealed partial class Plugin : IDisposable
         }
         else
         {
+            run.MarkRequested(now);
             if (goal.EventItemId != 0) run.MarkSubmitted();
+#if JOURNAL
+            WayJournal.Note("交互已请求", $"任务 {quest.Id} 阶段 {quest.Sequence} {goal.Kind} 表号 {goal.DataId} 道具 {goal.EventItemId != 0}");
+#endif
             Note(dialog.Status);
         }
     }
@@ -424,9 +489,15 @@ public sealed partial class Plugin : IDisposable
         var outcome = dialog.Poll(now, playback.Advance, !dialog.Accepting && options.HandIn, playback.Rapid,
             options.SelectOptions, options.AnswerStyle, cinematic, trustedCinematic: !cinematic || cutscene.TrustedDialog,
             allowHidden: options.AutoHandleScenes, crossZones: options.CrossZones, reading: playback.Reading);
+        if (dialog.Observed) run.ObserveResponse();
         if (dialog.Submitted && run.State == Journey.Verifying) run.MarkSubmitted();
         if (outcome == DialogState.Waiting && (dialog.ReadingPage || dialog.LastProgress == now))
             run.ReadingPage(now);
+#if JOURNAL
+        if (outcome is DialogState.Finished or DialogState.NoResponse or DialogState.NeedsUser)
+            WayJournal.Note("交互反馈", $"{outcome} 已观察 {dialog.Observed} 已提交 {dialog.Submitted}",
+                outcome is DialogState.NoResponse or DialogState.NeedsUser);
+#endif
         return outcome;
     }
 
@@ -526,14 +597,7 @@ public sealed partial class Plugin : IDisposable
             return true;
         }
         if (state != UiStep.Resume) return false;
-        if (queued)
-        {
-            var mode = run.Mode;
-            run.Pause("界面已恢复，重新检查行程。");
-            ResetInputs();
-            StartChecked(mode);
-            return true;
-        }
+        if (queued) { Recover("界面已恢复，重新检查行程。", failure: false); return true; }
         run.ResumeUi(now);
         if (interaction) dialog.ResumeDialogue(now);
         else if (dialog.Active) dialog.Reset();
@@ -591,9 +655,8 @@ public sealed partial class Plugin : IDisposable
         var done = id != 0 && id == journeyOwner && quest == null && reader.Completed(chosen);
         var resumed = run.CheckSceneLoad(id, area, quest, stamp, done, now, player?.Position);
         if (run.State == Journey.SceneLoad) return true;
-        if (run.State == Journey.Paused && run.Mode == RouteMode.Continuous)
+        if (run.RestoreRequest())
         {
-            run.Hold(chosen, run.Mode, "转场后重新定位。");
             Recover("转场后重新定位。");
             return true;
         }
@@ -603,6 +666,10 @@ public sealed partial class Plugin : IDisposable
             zone = area;
             position = player.Position;
             selected = quest;
+#if JOURNAL
+            WayJournal.Frame(now, zone, position, run.State, run.Locked);
+            WayJournal.Note("转场后重新定位", $"区域 {zone} 任务 {chosen} 阶段 {quest?.Sequence ?? 0}");
+#endif
             goals = [];
         }
         if (run.State == Journey.Verifying) dialog.ResumeAfterScene(now);
@@ -648,6 +715,9 @@ public sealed partial class Plugin : IDisposable
                 nav.ManualMovement || Unsafe(false) != null))
         {
             emoteSent = true;
+#if JOURNAL
+            WayJournal.Note("情感动作已请求", $"任务 {quest.Id} 阶段 {quest.Sequence} 动作 {action.EmoteId} 表号 {goal.DataId}");
+#endif
             Note($"已向任务对象 {goal.DataId} 做出「{action.Name}」，等待任务进度确认。");
         }
         else Note($"正在核对任务对象与「{action.Name}」动作是否可用。");
@@ -669,7 +739,8 @@ public sealed partial class Plugin : IDisposable
         // Do not take over a task or an offer when its own options were disabled,
         // the user just stopped it, or the last quest window is still closing.
         if (Executing || dialog.Active || acceptance.Active || acceptance.PendingStart != 0 ||
-            offerWindow && now - offerSeen <= 10000 || dialog.VisibleOffer().Length != 0)
+            offerWindow && now - offerSeen <= 10000 || dialog.VisibleOffer().Length != 0 ||
+            occupied && options.SkipWeaponQuests && SkipWeapon(QuestInteraction.OfferEvent()))
         { free.Stop(); dialog.CancelUnlocks(); return; }
         if (client.IsPvP || flags[ConditionFlag.InCombat] || flags[ConditionFlag.TradeOpen] ||
             flags[ConditionFlag.Unconscious] || flags[ConditionFlag.PlayingMiniGame] ||
@@ -721,17 +792,38 @@ public sealed partial class Plugin : IDisposable
     private readonly LocalToolkit.TravelActivity travelActivity = new("Wayfinder");
     private void Update(IFramework f)
     {
+#if JOURNAL
+        JourneyJournal.Pulse();
+#endif
         if (disposed || f.IsFrameworkUnloading) return;
-        travelActivity.Set(Executing || acceptance.Active || nav.Running || recovery.Pending);
         var now = Environment.TickCount64;
         try
         {
+            var owned = !Executing || Expedition.OwnsCharacter(ExecutionOwner, identity.ContentId,
+                client.IsLoggedIn, flags[ConditionFlag.LoggingOut]);
+            var otherPathfinder = !nav.Pathfinder.Active && (Executing || nav.Running || acceptance.Active ||
+                options.FreeEnabled || offerWindow || registeredStart.Quest != 0) && nav.Pathfinder.Busy;
+            travelActivity.Set(owned && (Executing || acceptance.Active || nav.Running || recovery.Pending));
+            movement.Update(now, owned && (Executing || acceptance.Active || nav.Running || recovery.Pending),
+                fight != null || nav.ManualMovement || otherPathfinder);
             fieldRotation?.RetryRelease(now);
             if (now < readBackoff) return;
             nav.ClearWaterKey();
             nav.SampleMovement(now < typingUntil, pluginStopOnly: false, cinematic: InMovie);
             ObserveTransfer(now);
-            if (YieldControl(now)) { ResetCombat(); return; }
+            if (run.RestoreRequest()) Recover("正在重新核实原任务及行程。", failure: false);
+            if (otherPathfinder)
+            {
+                if (fight != null) ResetCombat();
+                if (Executing && !recovery.Pending && (nav.Running || passage != null || mapRoute ||
+                    mapDirect != null || cityTrip != null || ticketTrip != null || pathfinderTrip != null))
+                    Recover("探路者正由其他行程控制，已让出移动。", failure: false);
+                if (Executing) Note("等待探路者空闲或恢复可读状态。");
+                if (recovery.Pending) recovery.Wait();
+                return;
+            }
+            if (YieldControl(now)) { ResetCombat(resetRotation: !recovery.Pending); return; }
+            if (pathfinderTrip is { } path) { FollowPathfinder(path, now); return; }
             CheckPartyTravel(now);
             if (UpdateCity(now) || UpdateTransport(now) || UpdateCombat(now)) return;
             if (recovery.Pending) return;
@@ -740,7 +832,7 @@ public sealed partial class Plugin : IDisposable
             // arrive here. Only a journey started in continuous mode owns a chain.
             if (run.State == Journey.Complete && !Executing && run.Revision != checkedCompletion)
             {
-                if (options.ContinueChain && run.Mode == RouteMode.Continuous && chosen == run.QuestId &&
+                if (options.ContinueChain && run.Mode == RouteMode.Continuous && chosen == run.QuestId && !SkipWeapon(chosen) &&
                     journeyOwner != 0 && !flags[ConditionFlag.LoggingOut])
                 {
                     if (flags[ConditionFlag.BetweenAreas] || flags[ConditionFlag.BetweenAreas51] ||
@@ -819,6 +911,7 @@ public sealed partial class Plugin : IDisposable
                 {
                     run.ObserveJournal(0, []);
                     owner = chosen = 0;
+                    journalOwner = chosenOwner = 0;
                     goals = []; journal = []; selected = null;
                     history.Clear(); filter = lastEvent = ""; initialized = false; run.Clear();
                 }
@@ -839,7 +932,11 @@ public sealed partial class Plugin : IDisposable
             }
             zone = (ushort)client.TerritoryType;
             position = player.Position;
+#if JOURNAL
+            if (owned && run.Active) WayJournal.Frame(now, zone, position, run.State, run.Locked);
+#endif
             journal = reader.ReadJournal();
+            journalOwner = identity.ContentId;
             run.ObserveJournal(identity.ContentId, journal);
             if (!initialized)
             {
@@ -852,9 +949,9 @@ public sealed partial class Plugin : IDisposable
                         sample.Count(a => Expedition.Choose(a, zone, position) != null));
                     try
                     {
-                        var idle = nav.Inspect(now, out var mtr, out var ground, out _);
-                        log.Information("[WAYFINDER] 行程自检 · 导航空闲且兼容 {Idle}，MTR 区域寻路 {Mtr}，地面寻路 {Backup}，自动换区 {Zones}，费用 {Fare}。未请求路线。",
-                            idle, mtr, ground, options.CrossZones, FareName(options.Strategy));
+                        var idle = nav.Inspect(now, out var mtr, out var ground, out var available);
+                        log.Information("[WAYFINDER] 行程自检 · 导航空闲且兼容 {Idle}，SPARROW 与原生交通 {Sparrow}，MTR 行程 {Mtr}，地面寻路 {Ground}，自动换区 {Zones}，费用 {Fare}。未请求路线。",
+                            idle, available.CanSubmit(LocalToolkit.NavigationEngine.Sparrow), mtr, ground, options.CrossZones, FareName(options.Strategy));
                     }
                     finally { nav.Stop(); }
                 }
@@ -875,6 +972,9 @@ public sealed partial class Plugin : IDisposable
                         options.Teleport && !PartyTravel, ride.Stable, ride.Flying, ride.InWater));
                 return;
             }
+#if JOURNAL
+            if (selected != null && stamp != 0) WayJournal.Goals(selected, goals);
+#endif
             if (!ReadyAfterStop(now)) return;
             var completed = selected == null && reader.Completed(chosen);
             if (BatchJournalGap(now, stamp, completed)) return;
@@ -888,12 +988,15 @@ public sealed partial class Plugin : IDisposable
             var step = run.Tick(selected, stamp,
                 completed, zone, position, goals, now,
                 requireLanding: initialMount != 0 && !ride.InWater, awaitingReply: dialog.AwaitingReply,
-                reachable: dialog.CanReach);
+                reachable: dialog.CanReach, onHuntGround: options.AutoFieldCombat &&
+                    !ride.Flying && !ride.Mounted && !ride.InWater && !ride.Transition);
+#if JOURNAL
+            WayJournal.Choice(chosen, step);
+#endif
             if (revision != run.Revision)
             {
-                if (run.State == Journey.Paused && run.Mode == RouteMode.Continuous)
+                if (run.RestoreRequest())
                 {
-                    run.Hold(chosen, run.Mode, "等待原任务日志和位置恢复。");
                     Recover("等待原任务日志和位置恢复。");
                     return;
                 }
@@ -957,7 +1060,6 @@ public sealed partial class Plugin : IDisposable
                         break;
                     }
                     var outcome = Talk(now, false);
-                    if (dialog.Observed || outcome == DialogState.Finished) run.ObserveResponse();
                     if (outcome == DialogState.NoResponse)
                     {
                         run.NoResponse(now, position);
@@ -977,6 +1079,9 @@ public sealed partial class Plugin : IDisposable
         }
         catch (Exception error)
         {
+#if JOURNAL
+            WayJournal.Note("任务状态读取异常", fault: true);
+#endif
             ResetCombat();
             readBackoff = now + 1500;
             if (Executing) Recover("数据读取异常，稍后重试。");
@@ -989,16 +1094,33 @@ public sealed partial class Plugin : IDisposable
                 log.Warning("[WAYFINDER] 游戏状态读取失败 {Type}。", error.GetType().Name);
             }
         }
+#if JOURNAL
+        finally
+        {
+            WayJournal.Phase(run.State);
+            // A completed quest may still start a follow-up on the next tick.
+            if (!Executing && !recovery.Pending && (run.State != Journey.Complete || checkedCompletion == run.Revision))
+                WayJournal.End(run.State == Journey.Complete ? "任务完成" : "执行结束");
+        }
+#endif
     }
 
     public void Dispose()
     {
         if (disposed) return;
         disposed = true;
+#if JOURNAL
+        WayJournal.End("插件卸载");
+#endif
         ResetCombat();
         UnregisterFieldCombat();
         UnregisterOptions();
         framework.Update -= Update;
+#if JOURNAL
+        JourneyJournal.Close();
+#endif
+        try { movement.Dispose(); }
+        finally { LocalToolkit.ReloadBridge.Detach(); }
         travelActivity.Dispose();
         lifecycle.UnregisterListener(OnDockWindow);
         lifecycle.UnregisterListener(OnAcceptWindow);

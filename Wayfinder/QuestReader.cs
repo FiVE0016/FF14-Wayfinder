@@ -3,6 +3,7 @@ using Dalamud.Game.ClientState.Objects.Enums;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game;
 
+using Lumina.Excel;
 using Lumina.Excel.Sheets;
 
 
@@ -15,6 +16,7 @@ internal sealed unsafe partial class QuestReader(IDataManager data, IObjectTable
     private readonly Dictionary<uint, string> titles = [];
     private (uint Quest, byte Sequence) cached;
     private Site[] cachedSites = [];
+    private long retrySitesAt;
     private Quest? cachedRow;
     private StoryEntrance? entrance;
 
@@ -79,43 +81,26 @@ internal sealed unsafe partial class QuestReader(IDataManager data, IObjectTable
             active = true;
         }
         if (!active) return [];
-        if (cached != (quest.Id, quest.Sequence))
+        var now = Environment.TickCount64;
+        if (cached != (quest.Id, quest.Sequence) || now >= retrySitesAt)
         {
             cachedRow = data.GetExcelSheet<Quest>().GetRowOrDefault(quest.Id);
             cachedSites = [];
             entrance = null;
             if (cachedRow is { } row)
             {
-                cachedSites = Resolve(row, quest.Sequence, data.GetExcelSheet<Level>(),
-                    name => data.GetExcelSheet<Lumina.Excel.RawRow>(null, name),
-                    id => data.GetExcelSheet<ENpcResident>().GetRowOrDefault(id)?.Singular.ToString());
-                cachedSites = WithFieldCombat(row, quest.Sequence, cachedSites, data.GetExcelSheet<Level>());
-                cachedSites = WithEventObjects(row, quest.Sequence, cachedSites, data.GetExcelSheet<Level>(),
-                    zone => data.GetExcelSheet<TerritoryType>().GetRowOrDefault(zone)?.Bg.ToString(),
-                    ReadLayout,
-                    name => data.GetExcelSheet<Lumina.Excel.RawRow>(null, name));
-                cachedSites = WithNamedTalkers(row, quest.Sequence, cachedSites,
-                    name => data.GetExcelSheet<Lumina.Excel.RawRow>(null, name),
-                    id => data.GetExcelSheet<ENpcResident>().GetRowOrDefault(id)?.Singular.ToString());
-                cachedSites = WithInterviews(row, quest.Sequence, cachedSites, data.GetExcelSheet<Level>(),
-                    data.GetExcelSheet<TerritoryType>(), ReadLayout,
-                    name => data.GetExcelSheet<Lumina.Excel.RawRow>(null, name));
-                cachedSites = WithSingleArea(row, quest.Sequence, cachedSites, data.GetExcelSheet<Level>(),
-                    data.GetExcelSheet<TerritoryType>(),
-                    ReadLayout,
+                cachedSites = ReadSites(row, quest.Sequence, data.GetExcelSheet<Level>(),
+                    data.GetExcelSheet<TerritoryType>(), data.GetExcelSheet<EventItem>(),
                     name => data.GetExcelSheet<Lumina.Excel.RawRow>(null, name),
                     id => data.GetExcelSheet<ENpcResident>().GetRowOrDefault(id)?.Singular.ToString(),
-                    id => data.GetExcelSheet<EObjName>().GetRowOrDefault(id)?.Singular.ToString());
-                cachedSites = WithEventItem(row, quest.Sequence, cachedSites, data.GetExcelSheet<Level>(),
-                    name => data.GetExcelSheet<Lumina.Excel.RawRow>(null, name), data.GetExcelSheet<EventItem>());
-                cachedSites = WithDelivery(row, quest.Sequence, cachedSites, data.GetExcelSheet<Level>(),
-                    name => data.GetExcelSheet<Lumina.Excel.RawRow>(null, name),
-                    id => data.GetExcelSheet<ENpcResident>().GetRowOrDefault(id)?.Singular.ToString());
-                entrance = FindEntrance(row, quest.Sequence, cachedSites, data.GetExcelSheet<Level>(),
-                    data.GetExcelSheet<TerritoryType>(), name => data.GetExcelSheet<Lumina.Excel.RawRow>(null, name));
-                cachedSites = WithProgressFlags(row, quest.Sequence, cachedSites, name => data.GetFile(name)?.Data);
+                    id => data.GetExcelSheet<EObjName>().GetRowOrDefault(id)?.Singular.ToString(),
+                    ReadLayout, name => data.GetFile(name)?.Data, out entrance);
             }
             cached = (quest.Id, quest.Sequence);
+            // The first read after loading can miss a layout or a quest resource.
+            // Re-read incomplete static evidence slowly. Live progress is never cached.
+            retrySitesAt = cachedSites.Length == 0 || cachedSites.Any(s =>
+                s.Confidence < 80 || s.AllRequired && s.CompletionMask == 0) ? now + 6000 : long.MaxValue;
         }
         var hints = ReadHints(quest);
         var candidates = cachedSites.Length > 0 ? cachedSites :
@@ -133,6 +118,25 @@ internal sealed unsafe partial class QuestReader(IDataManager data, IObjectTable
         }
         return result.OrderByDescending(x => x.Territory == territory).ThenByDescending(x => x.Confidence)
             .ThenBy(x => Vector3.DistanceSquared(player, x.Position)).ToArray();
+    }
+
+    // Shared with the offline survey. Live marker filtering, inventory and scene
+    // checks remain in the framework-thread path and cannot be inferred here.
+    internal static Site[] ReadSites(Quest row, byte sequence, ExcelSheet<Level> levels, ExcelSheet<TerritoryType> zones,
+        ExcelSheet<EventItem> items, Func<string, ExcelSheet<RawRow>> script, Func<uint, string?> npc,
+        Func<uint, string?> scenery, Func<string, Lumina.Data.Files.LgbFile?> layout, Func<string, byte[]?> load,
+        out StoryEntrance? gate)
+    {
+        var sites = Resolve(row, sequence, levels, script, npc);
+        sites = WithFieldCombat(row, sequence, sites, levels);
+        sites = WithEventObjects(row, sequence, sites, levels, zone => zones.GetRowOrDefault(zone)?.Bg.ToString(), layout, script);
+        sites = WithNamedTalkers(row, sequence, sites, script, npc);
+        sites = WithInterviews(row, sequence, sites, levels, zones, layout, script);
+        sites = WithSearchAreas(row, sequence, sites, levels, zones, layout, script, npc, scenery);
+        sites = WithEventItem(row, sequence, sites, levels, script, items, scenery);
+        sites = WithDelivery(row, sequence, sites, levels, script, npc);
+        gate = FindEntrance(row, sequence, sites, levels, zones, script);
+        return WithProgressFlags(row, sequence, sites, load);
     }
 
     // The CN client also ships a second layout header. With that header,
@@ -199,6 +203,6 @@ internal sealed unsafe partial class QuestReader(IDataManager data, IObjectTable
         }
         return new(site.BaseId, id, title, site.Territory, best, site.Kind, score, evidence,
             source is "任务栏" or "地图标记", site.AllRequired, site.ProgressVerified,
-            EventItemId: site.EventItemId, Alternatives: site.Alternatives);
+            EventItemId: site.EventItemId, Alternatives: site.Alternatives, RoamingHunt: site.RoamingHunt);
     }
 }

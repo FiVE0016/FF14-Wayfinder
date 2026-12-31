@@ -11,6 +11,7 @@ internal sealed class MapSweep(ulong owner, ushort area)
     private readonly HashSet<uint> handled = [];
     private readonly HashSet<uint> attempted = [];
     private readonly HashSet<uint> failed = [];
+    private readonly HashSet<uint> registered = [];
     internal int Completed => handled.Count - failed.Count;
     internal int Deferred => failed.Count;
     internal IReadOnlySet<uint> Handled => handled;
@@ -19,7 +20,7 @@ internal sealed class MapSweep(ulong owner, ushort area)
     internal QuestEntry[] Accepted(CatalogQuest[] rows, QuestEntry[] journal)
     {
         var ids = rows.Where(q => q.Territory == Area && !q.Completed).Select(q => q.Id).ToHashSet();
-        return journal.Where(q => q.Sequence != 0 && ids.Contains(q.Id) && !handled.Contains(q.Id))
+        return journal.Where(q => q.Sequence != 0 && (ids.Contains(q.Id) || registered.Contains(q.Id)) && !handled.Contains(q.Id))
             .DistinctBy(q => q.Id).ToArray();
     }
 
@@ -28,11 +29,38 @@ internal sealed class MapSweep(ulong owner, ushort area)
         foreach (var id in entries)
         {
             handled.Add(id);
-            if (deferred.Contains(id)) failed.Add(id);
+            if (deferred.Contains(id))
+            {
+                registered.Add(id);
+                failed.Add(id);
+            }
         }
     }
 
     internal void Defer(uint id) { handled.Add(id); failed.Add(id); }
+    // Re-open only this sweep's unfinished work. An absent catalogue entry
+    // never counts as completion, and a completed repeatable stays handled.
+    internal bool Revisit(CatalogQuest[] rows, QuestEntry[] journal, Func<uint, bool> completed)
+    {
+        var retry = false;
+        foreach (var id in failed.ToArray())
+        {
+            if (completed(id))
+            {
+                failed.Remove(id);
+                continue;
+            }
+            if (!journal.Any(item => item.Id == id && item.Sequence != 0) &&
+                (registered.Contains(id) || !rows.Any(r => r.Id == id && r.Territory == Area &&
+                    !r.Completed && r.CanOffer && !r.Accepted && r.Issuer != 0 &&
+                    r.Position != default && Expedition.Valid(r.Position)))) continue;
+            failed.Remove(id);
+            handled.Remove(id);
+            attempted.Remove(id);
+            retry = true;
+        }
+        return retry;
+    }
     internal bool TryOffer(uint id) => !handled.Contains(id) && attempted.Add(id);
 
     internal CatalogQuest? Next(CatalogQuest[] rows, QuestEntry[] journal, Vector3 player, ushort current)
@@ -40,7 +68,7 @@ internal sealed class MapSweep(ulong owner, ushort area)
         // Re-evaluate prerequisites after every round, including newly
         // unlocked follow-ups. Never pick up a completed repeatable again.
         return rows.Where(q => q.Territory == Area && Area != 0 && q.CanOffer && !q.Accepted &&
-                !q.Completed && !handled.Contains(q.Id) && !attempted.Contains(q.Id) &&
+                !q.Completed && !handled.Contains(q.Id) && !registered.Contains(q.Id) && !attempted.Contains(q.Id) &&
                 !journal.Any(j => j.Id == q.Id) && q.Issuer != 0 && q.Position != default && Expedition.Valid(q.Position))
             .OrderBy(q => current == Area ? Vector3.DistanceSquared(player, q.Position) : 0)
             .ThenBy(q => q.Level).ThenBy(q => q.Id).FirstOrDefault();

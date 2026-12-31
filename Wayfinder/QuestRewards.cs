@@ -14,7 +14,7 @@ internal static unsafe class QuestRewards
 
     // The displayed slots and the sheet must describe the same ordered list.
     // Never select an index computed from a filtered inventory list.
-    internal static int Pick(ReadOnlySpan<Option> options)
+    internal static int Pick(ReadOnlySpan<Option> options, uint unavailable = 0)
     {
         if (options.Length is < 1 or > 5) return -1;
         int best = -1, score = -1;
@@ -22,7 +22,7 @@ internal static unsafe class QuestRewards
         {
             var o = options[i];
             if (o.Item == 0 || o.Amount == 0 || o.Icon == 0) return -1;
-            if (o.OwnedUnique) continue;
+            if (o.OwnedUnique || (unavailable & (1u << i)) != 0) continue;
             var rank = o.Wearable ? 2 : o.Coin ? 1 : 0;
             if (rank <= score) continue;
             score = rank;
@@ -82,9 +82,18 @@ internal static unsafe class QuestRewards
         return null;
     }
 
-    internal static bool TrySelect(AddonJournalResult* result, Quest quest, IDataManager data,
-        uint jobId, out string reason)
+    internal readonly record struct Selection(uint Quest, uint Window, uint Job, long At, uint Tried)
     {
+        internal bool Matches(uint quest, uint window, uint job) =>
+            Quest == quest && Window == window && Job == job && job != 0;
+        internal bool Another(long now, bool ready, bool enabled) =>
+            Tried != 0 && ready && !enabled && now - At >= 6000;
+    }
+
+    internal static bool TrySelect(AddonJournalResult* result, Quest quest, IDataManager data,
+        uint jobId, uint tried, out uint selected, out string reason)
+    {
+        selected = 0;
         reason = "奖励窗口尚未就绪。";
         if (result == null || !result->IsReady || result->AtkValues == null || result->AtkValuesCount < 98 ||
             result->CompleteButton == null || result->UiFlagsHideCount != 0 || result->Alpha == 0 ||
@@ -132,11 +141,17 @@ internal static unsafe class QuestRewards
             if (!Matches(option, shown, Read(values[88 + i]), Read(values[93 + i]))) return false;
             options[count++] = option;
         }
-        var index = Pick(options[..count]);
+        // A slot can be fully readable but unavailable for selection. Keep
+        // its original slot number and rank the other verified candidates.
+        var unavailable = tried;
+        for (var i = 0; i < count; i++)
+            if (FindClick(canvas, i) == null) unavailable |= 1u << i;
+        var index = Pick(options[..count], unavailable);
         if (index < 0) { reason = "没有可领取的可选奖励。"; return false; }
         var click = FindClick(canvas, index);
         if (click == null) { reason = "未找到对应奖励的可见点击事件。"; return false; }
         reason = $"已请求选择第 {index + 1} 项奖励，等待游戏确认。";
+        selected = 1u << index;
         AtkEventData input = default;
         canvas->ReceiveEvent(AtkEventType.MouseClick, (int)click->Param, click, &input);
         return true;

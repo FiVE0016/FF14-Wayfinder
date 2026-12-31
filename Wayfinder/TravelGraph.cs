@@ -14,6 +14,7 @@ internal readonly record struct TravelFares(FareMode Requested, bool Enabled, bo
 {
     internal FareMode Strategy => Unsettled ? FareMode.FreeOnly : Requested;
     internal bool Teleport => Enabled && !Unsettled;
+    internal bool NativeCrystals(bool canTeleport, bool grouped) => canTeleport && Teleport && !grouped;
     internal bool Tickets => Teleport && AutoPay && Strategy != FareMode.FreeOnly;
     // Both of the player's transport switches govern NPC entrances. A hold
     // on spending must not itself revoke permission for a zero-gil entrance.

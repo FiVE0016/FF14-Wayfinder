@@ -10,14 +10,6 @@ namespace Wayfinder;
 
 internal sealed partial class WayNavigation
 {
-    internal bool NativeWater(long now)
-    {
-        if (Running || Stopping || disposed) return false;
-        var state = Snapshot(now);
-        return !state.Yield && !sparrow.Busy(sp) && SpatialEngine(state, false) == LocalToolkit.NavigationEngine.None &&
-            (state.CanSubmit(LocalToolkit.NavigationEngine.Vnav) || sparrow.Ready(sp));
-    }
-
     private SeVirtualKey waterKey;
     private KeyModifierFlag waterMods;
     private const KeyStateFlags Pulse = KeyStateFlags.Pressed | KeyStateFlags.Down;
@@ -96,6 +88,9 @@ public sealed partial class Plugin
             return true;
         }
         if (now < change.Due) return true;
+        if (change.Passage == null && change.Offset == 0 && !change.Exiting && flags[ConditionFlag.Swimming] &&
+            DiveGeometry.Probe(position) is { } nearby && nearby.Ready(position, false))
+            change.Passage = nearby;
         change.Passage ??= DiveGeometry.Entrance(trip.Target.Position, position, change.Exiting, change.Offset);
         if (change.Passage is not { } link || change.Offset >= 5)
         {
@@ -105,7 +100,7 @@ public sealed partial class Plugin
         if (!link.Ready(position, change.Exiting))
         {
             var to = link.Approach(change.Exiting);
-            var moving = change.Exiting || ride.Flying || ride.InWater
+            var moving = change.Exiting || ride.Flying
                 ? nav.MoveSpatial(position, to, 1.7f, now, change.Exiting, true, ride.Flying)
                 : nav.Move(position, to, 1.7f, now);
             if (moving == TravelState.Blocked)

@@ -25,9 +25,17 @@ internal sealed unsafe partial class QuestReader
                     return sites;
             }
             var masks = announce.Masks(sequence, sites.Length, actors);
+            // Some item groups have an independent counter for the first object and
+            // interleaved enemy listeners. Verify the TODO counter as well as each bit.
+            uint guarded = 0;
+            if (masks.Count == 0 && sites.All(s => s.Kind == GoalKind.Interact && s.EventItemId != 0) &&
+                row.TodoParams[0].ToDoCompleteSeq == sequence &&
+                Announcement.Read(bytes, id[..id.LastIndexOf('_')], "GetTodoArgs", 3)?.UpperTotal(sites.Length) == true)
+                masks = announce.ItemMasks(sequence, actors, out guarded);
             if (masks.Count != sites.Length || !sites.All(s => masks.ContainsKey(s.BaseId)) ||
                 masks.Values.Distinct().Count() != sites.Length) return sites;
-            return sites.Select(s => s with { CompletionMask = masks[s.BaseId] }).ToArray();
+            return sites.Select(s => s with { CompletionMask = masks[s.BaseId],
+                UpperCount = guarded != 0, LowGate = guarded != 0 && s.BaseId == guarded }).ToArray();
         }
         catch (Exception)
         {
@@ -36,7 +44,7 @@ internal sealed unsafe partial class QuestReader
         }
     }
 
-    // Read only the compiler's direct "IsAnnounce" binding. Never execute Lua, open a
+    // Read only direct IsAnnounce and GetTodoArgs bindings. Never execute Lua, open a
     // game VM, retain the asset, or infer a predicate from unrelated dialogue strings.
     private sealed class Announcement(uint[] code, object?[] constants)
     {
@@ -52,7 +60,7 @@ internal sealed unsafe partial class QuestReader
             internal bool Is(Op op, int a, int b, int c) => Kind == op && A == a && B == b && C == c;
         }
 
-        internal static Announcement? Read(byte[] bytes, string name)
+        internal static Announcement? Read(byte[] bytes, string name, string method = "IsAnnounce", int arity = 5)
         {
             // Lua 5.1, little endian, 32-bit size_t and instructions, 64-bit numbers.
             if (!bytes.AsSpan(0, 12).SequenceEqual("\u001bLuaQ\0\u0001\u0004\u0004\u0004\b\0"u8)) return null;
@@ -104,7 +112,7 @@ internal sealed unsafe partial class QuestReader
                 int target = -1;
                 if (selected)
                 {
-                    if (result != null || parameters != 5) throw new InvalidDataException();
+                    if (result != null || parameters != arity) throw new InvalidDataException();
                     result = new(words, values);
                 }
                 else if (keep)
@@ -113,7 +121,7 @@ internal sealed unsafe partial class QuestReader
                     {
                         var assign = new Instruction(words[i]);
                         if (assign.Kind != Op.SetTable || assign.B < 256 ||
-                            values[assign.B - 256] as string != "IsAnnounce") continue;
+                            values[assign.B - 256] as string != method) continue;
                         var source = new Instruction(words[i - 2]);
                         var closure = new Instruction(words[i - 1]);
                         if (target >= 0 || source.Kind != Op.GetGlobal || source.A != assign.A ||
@@ -143,6 +151,69 @@ internal sealed unsafe partial class QuestReader
             At(pc) is { Kind: Op.GetTable, A: 7, B: 0 } op && Is(pc + 1, Op.Equal, 0, register, 7)
                 ? Literal(op.C) as string : null;
 
+        // Slot zero must return (GetQuestUI8AH(questId), numberOfObjects) directly.
+        internal bool UpperTotal(int count) =>
+            code.Length >= 19 && Method(0, 3, 0, "GetQuestId") && Is(1, Op.Call, 3, 2, 2) &&
+            Method(2, 4, 1, "GetQuestSequence") && Is(3, Op.Move, 6, 3, 0) && Is(4, Op.Call, 4, 3, 2) &&
+            At(5) is { Kind: Op.GetTable, A: 5, B: 0 } seq && Literal(seq.C) as string == "SEQ_0" &&
+            Is(6, Op.Equal, 0, 4, 5) && Jump(7) == 11 && Number(8, 5) == 0 && Number(9, 6) == 0 &&
+            Is(10, Op.Return, 5, 3, 0) && At(11) is { Kind: Op.Equal, A: 0, B: 2 } slot &&
+            Literal(slot.C) is 0d && Jump(12) == 19 && Method(13, 5, 1, "GetQuestUI8AH") &&
+            Is(14, Op.Move, 7, 3, 0) && Is(15, Op.Call, 5, 3, 2) && Number(16, 6) == count &&
+            Is(17, Op.Return, 5, 3, 0);
+
+        // First object has an extra UI8AL < 1 guard. The rest test only their
+        // own bit. Enemy branches must return false and may never stand in for an object.
+        internal Dictionary<uint, byte> ItemMasks(byte sequence, Dictionary<string,uint> actors, out uint guarded)
+        {
+            guarded = 0;
+            if (!Method(0, 5, 0, "GetQuestId") || !Is(1, Op.Call, 5, 2, 2) ||
+                !Method(2, 6, 1, "GetQuestSequence") || !Is(3, Op.Move, 8, 5, 0) ||
+                !Is(4, Op.Call, 6, 3, 2) || Branch(5, 6) != $"SEQ_{sequence}") return [];
+            var end = Jump(7);
+            if (end <= 8 || end > code.Length) return [];
+            Dictionary<uint, byte> masks = [];
+            for (var pc = 8; pc < end; pc = Jump(pc + 2))
+            {
+                var next = Jump(pc + 2);
+                if (next < pc + 5 || next > end) return [];
+                var tail = next == end ? next : Jump(next - 1) == end ? next - 1 : -1;
+                if (Branch(pc, 4) is { } enemy && enemy.StartsWith("ENEMY", StringComparison.Ordinal))
+                {
+                    if (tail != pc + 5 || !Is(pc + 3, Op.LoadBool, 7, 0, 0) || !Is(pc + 4, Op.Return, 7, 2, 0)) return [];
+                    continue;
+                }
+                if (Branch(pc, 3) is not { } name || !actors.TryGetValue(name, out var actor)) return [];
+                var start = pc + 3;
+                var reg = 7;
+                if (masks.Count == 0)
+                {
+                    if (Number(start, 7) != 1 || !Method(start + 1, 8, 1, "GetQuestUI8AL") ||
+                        !Is(start + 2, Op.Move, 10, 5, 0) || !Is(start + 3, Op.Call, 8, 3, 2) ||
+                        !Is(start + 4, Op.LessEqual, 0, 7, 8) || Jump(start + 5) != start + 8 ||
+                        !Is(start + 6, Op.LoadBool, 9, 0, 0) || !Is(start + 7, Op.Return, 9, 2, 0)) return [];
+                    guarded = actor;
+                    start += 8;
+                    reg = 9;
+                }
+                if (tail != start + 9 || !ClearBit(start, reg, out var mask) || !masks.TryAdd(actor, mask)) return [];
+            }
+            return masks;
+        }
+
+        private bool ClearBit(int pc, int reg, out byte mask)
+        {
+            mask = 0;
+            if (!Method(pc, reg, 1, "GetQuestBitFlag8") || !Is(pc + 1, Op.Move, reg + 2, 5, 0) ||
+                Number(pc + 2, reg + 3) is not double bit || bit is < 1 or > 8 || bit != (int)bit ||
+                !Is(pc + 3, Op.Call, reg, 4, 2) || At(pc + 4) is not { Kind: Op.Equal, A: 1 } test ||
+                test.B != reg || Literal(test.C) is not false || Jump(pc + 5) != pc + 7 ||
+                !Is(pc + 6, Op.LoadBool, reg, 0, 1) || !Is(pc + 7, Op.LoadBool, reg, 1, 0) ||
+                !Is(pc + 8, Op.Return, reg, 2, 0)) return false;
+            mask = (byte)(0x80 >> ((int)bit - 1));
+            return true;
+        }
+
         // Accept only a direct sequence branch followed by distinct actor branches.
         // The gate must reject a full count, then announce exactly when this bit is clear.
         internal Dictionary<uint, byte> Masks(byte sequence, int count, Dictionary<string, uint> actors)
@@ -168,12 +239,7 @@ internal sealed unsafe partial class QuestReader
                     !Is(pc + 5, Op.Move, 10, 5, 0) || !Is(pc + 6, Op.Call, 8, 3, 2) ||
                     !Is(pc + 7, Op.LessEqual, 0, 7, 8) || Jump(pc + 8) != pc + 11 ||
                     !Is(pc + 9, Op.LoadBool, 9, 0, 0) || !Is(pc + 10, Op.Return, 9, 2, 0) ||
-                    !Method(pc + 11, 9, 1, "GetQuestBitFlag8") || !Is(pc + 12, Op.Move, 11, 5, 0) ||
-                    Number(pc + 13, 12) is not double bit || bit is < 1 or > 8 || bit != (int)bit ||
-                    !Is(pc + 14, Op.Call, 9, 4, 2) || At(pc + 15) is not { Kind: Op.Equal, A: 1, B: 9 } test ||
-                    Literal(test.C) is not false || Jump(pc + 16) != pc + 18 ||
-                    !Is(pc + 17, Op.LoadBool, 9, 0, 1) || !Is(pc + 18, Op.LoadBool, 9, 1, 0) ||
-                    !Is(pc + 19, Op.Return, 9, 2, 0) || !masks.TryAdd(actor, (byte)(0x80 >> ((int)bit - 1)))) return [];
+                    !ClearBit(pc + 11, 9, out var mask) || !masks.TryAdd(actor, mask)) return [];
             }
             return masks;
         }

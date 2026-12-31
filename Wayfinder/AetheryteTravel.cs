@@ -270,7 +270,10 @@ internal sealed unsafe class AetheryteTravel(IDataManager data, IObjectTable obj
         reason = "组队时不使用可能向队友发送邀请的大水晶传送。";
         if (InParty) return false;
         reason = "游戏未接受传送请求，未自动重试。";
-        if (!travel->Teleport(quote.Id, quote.SubIndex)) return false;
+        // Only the synchronous native Teleport action belongs to this caller.
+        // Deferred acknowledgements still use the travel receipt policy.
+        using (PluginActionScope.Enter((uint)ActionType.Action,5))
+            if (!travel->Teleport(quote.Id, quote.SubIndex)) return false;
         reason = $"已请求传送至{quote.Name}，报价 {quote.Cost} 金币，等待确认。";
         return true;
     }

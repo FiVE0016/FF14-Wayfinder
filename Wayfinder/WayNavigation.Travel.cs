@@ -10,12 +10,21 @@ internal sealed partial class WayNavigation
     private TravelGraph? world;
     private ICallGateSubscriber<MeshStatus>? waterMesh;
     private NavigationChannel? waterChannel;
+    internal bool NativeWater(long now)
+    {
+        if (Running || Stopping || disposed) return false;
+        var state = Snapshot(now);
+        return !state.Yield && !sparrow.Busy(sp) && (sparrow.Ready(sp) ||
+            SpatialEngine(state, false) == NavigationEngine.None && state.CanSubmit(NavigationEngine.Vnav));
+    }
+
     internal WaterLayer Layer(uint zone, Vector3 target, long now)
     {
         if (disposed || zone == 0 || Territory?.Invoke() != zone) return WaterLayer.Unknown;
         try
         {
             Scan(now);
+            if (sparrow.Ready(sp)) return DiveGeometry.Layer(target);
             if (mtr == null)
             {
                 if (nx != null && navex.Read(nx) is { State: NavigationState.Idle, CanRoute: true } &&
@@ -47,7 +56,15 @@ internal sealed partial class WayNavigation
         if (disposed || Running || Stopping) return false;
         state = Snapshot(now);
         if (state.Yield || sparrow.Busy(sp)) return false;
-        groundReady = WayRoute.LocalReady(state) || !skipSparrow && sparrow.Ready(sp);
+        // Inspect is also Launch's final check. A live SPARROW lease never
+        // needs an MTR itinerary, including city travel and short flights.
+        if (sparrow.Ready(sp))
+        {
+            state = state with { Sparrow = new(NavigationState.Idle, CanRoute: true) };
+            groundReady = true;
+            return true;
+        }
+        groundReady = WayRoute.LocalReady(state);
         if (mtr == null) return state.Realm.State == NavigationState.Missing;
         world ??= new(pi);
         realmReady = world.Available(mtr) && mineChannel.Matches(mtr) && stopChannel.Matches(mtr)
@@ -134,7 +151,7 @@ internal sealed partial class WayNavigation
         Scan(now);
         if (issuedBy != mtr || !mineChannel.Matches(issuedBy) || !mine.InvokeFunc())
             return local.IsCompletedSuccessfully ? TravelState.Arrived : TravelState.Blocked;
-        if (navex.Read(nx).Yield || vnav.Read(vnm).Yield || sparrow.Busy(sp))
+        if (navex.Read(nx).Yield || vnav.Read(vnm).Yield || sparrow.Busy(sp) || Pathfinder.Busy)
         {
             reason = "等待其他导航服务释放移动。";
             return TravelState.Blocked;

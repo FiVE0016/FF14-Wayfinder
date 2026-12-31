@@ -17,6 +17,9 @@ internal sealed class FieldRotations(IDalamudPluginInterface pi, IPluginLog log)
     private bool originalSolver, withdrawn, releasing;
     internal string Status { get; private set; } = "正在核对循环。";
     internal bool Active => wrath.Active || originalSolver || owned != null;
+#if JOURNAL
+    internal string JournalProvider => wrath.Active ? "WrathCombo" : originalSolver || owned != null ? "RSR" : "无";
+#endif
 
     private bool? WrathEnabled()
     {

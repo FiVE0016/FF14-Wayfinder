@@ -5,7 +5,7 @@ namespace LocalToolkit;
 
 internal enum NavigationState { Missing, Loading, Idle, Calculating, Moving, Paused, Unknown }
 internal enum NavigationMode { PreferRealm, RealmOnly, VnavOnly }
-internal enum NavigationEngine { None, Realm, Vnav, Navex }
+internal enum NavigationEngine { None, Realm, Vnav, Navex, Sparrow }
 
 internal enum NavigationScene { Local, LongWalk, Combat, Transport, Direct }
 
@@ -25,18 +25,20 @@ internal readonly record struct NavigationStatus(NavigationState State, string? 
     internal bool Yield => Active || State is NavigationState.Unknown or NavigationState.Paused;
 }
 
-internal readonly record struct NavigationSnapshot(NavigationStatus Realm, NavigationStatus Vnav, NavigationStatus Navex)
+internal readonly record struct NavigationSnapshot(NavigationStatus Realm, NavigationStatus Vnav, NavigationStatus Navex,
+    NavigationStatus Sparrow = default, NavigationStatus Pathfinder = default)
 {
     internal NavigationStatus Get(NavigationEngine engine) => engine switch
     {
         NavigationEngine.Realm => Realm,
         NavigationEngine.Vnav => Vnav,
         NavigationEngine.Navex => Navex,
+        NavigationEngine.Sparrow => Sparrow,
         _ => default,
     };
 
-    internal bool Active => Realm.Active || Vnav.Active || Navex.Active;
-    internal bool Yield => Realm.Yield || Vnav.Yield || Navex.Yield;
+    internal bool Active => Realm.Active || Vnav.Active || Navex.Active || Sparrow.Active || Pathfinder.Active;
+    internal bool Yield => Realm.Yield || Vnav.Yield || Navex.Yield || Sparrow.Yield || Pathfinder.Yield;
 
     // Never bypass a busy engine, a pause or an unreadable provider by trying a different engine.
     // The legacy numeric value zero remains automatic for existing configurations.
@@ -46,7 +48,7 @@ internal readonly record struct NavigationSnapshot(NavigationStatus Realm, Navig
         SelectFor(NavigationScene.Local, mode, excludeNavex, excludeVnav);
 
     internal NavigationEngine SelectFor(NavigationScene scene, NavigationMode mode = NavigationMode.PreferRealm,
-        bool excludeNavex = false, bool excludeVnav = false, bool excludeRealm = false)
+        bool excludeNavex = false, bool excludeVnav = false, bool excludeRealm = false, bool excludeSparrow = false)
     {
         if (Yield) return NavigationEngine.None;
         var automatic = mode == NavigationMode.PreferRealm;
@@ -56,6 +58,7 @@ internal readonly record struct NavigationSnapshot(NavigationStatus Realm, Navig
         // with a ground query. Their callers also check the exact IPC contract.
         if (scene == NavigationScene.Direct) return vnav ? NavigationEngine.Vnav : NavigationEngine.None;
         if (scene == NavigationScene.Transport) return realm ? NavigationEngine.Realm : NavigationEngine.None;
+        if (automatic && !excludeSparrow && CanSubmit(NavigationEngine.Sparrow)) return NavigationEngine.Sparrow;
         if (scene == NavigationScene.LongWalk && realm) return NavigationEngine.Realm;
         if (automatic && !excludeNavex && CanSubmit(NavigationEngine.Navex)) return NavigationEngine.Navex;
         if (vnav) return NavigationEngine.Vnav;
@@ -71,16 +74,19 @@ internal readonly record struct NavigationSnapshot(NavigationStatus Realm, Navig
         return travel.SelectFor(scene);
     }
 
-    internal bool WaitForGround(bool triedNavex, bool triedVnav) =>
-        !Yield && Select(NavigationMode.PreferRealm, triedNavex, triedVnav) == NavigationEngine.None &&
-        (!triedNavex && Navex.State == NavigationState.Loading || !triedVnav && Vnav.State == NavigationState.Loading);
+    internal bool WaitForGround(bool triedNavex, bool triedVnav, bool triedSparrow = false) =>
+        !Yield && SelectFor(NavigationScene.Local, excludeNavex: triedNavex, excludeVnav: triedVnav,
+            excludeSparrow: triedSparrow) == NavigationEngine.None &&
+        (!triedNavex && Navex.State == NavigationState.Loading || !triedVnav && Vnav.State == NavigationState.Loading ||
+         !triedSparrow && Sparrow.State == NavigationState.Loading);
 
     internal bool CanSubmit(NavigationEngine engine) => !Yield &&
         Get(engine) is { State: NavigationState.Idle, CanRoute: true };
 
     internal bool CanContinue(NavigationEngine engine, bool calculating, bool ownsRoute)
     {
-        if (engine != NavigationEngine.Navex && Navex.Yield ||
+        if (Pathfinder.Yield || engine != NavigationEngine.Sparrow && Sparrow.Yield ||
+            engine != NavigationEngine.Navex && Navex.Yield ||
             engine != NavigationEngine.Realm && Realm.Yield ||
             engine != NavigationEngine.Vnav && Vnav.Yield) return false;
         var current = Get(engine);

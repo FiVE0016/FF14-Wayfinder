@@ -5,6 +5,16 @@ namespace Wayfinder;
 // No targeting by name, location alone, quest icon or generic hostility.
 internal enum FieldOpponent { None, Attacker, Objective }
 
+// Valid only inside one synchronous target setter. A return to no target
+// is different from a request to acquire an unidentified target.
+internal readonly record struct FieldTargetWrite(ulong Enemy, ulong Previous, bool Restore)
+{
+    internal bool Matches(ulong current, ulong requested) =>
+        Enemy is not (0 or 0xE0000000 or ulong.MaxValue) &&
+        Previous is not (0xE0000000 or ulong.MaxValue) && Previous != Enemy &&
+        (Restore ? current == Enemy && requested == Previous : current == Previous && requested == Enemy);
+}
+
 internal sealed class FieldCombatPolicy
 {
     private Vector3 last;
@@ -23,11 +33,46 @@ internal sealed class FieldCombatPolicy
 
     internal void ClearRide() => lastMovement = 0;
 
+    // A passive combatant can be a verified hunt objective or a current
+    // attacker. The client hostility hint alone authorises neither.
+    internal static bool Candidate(bool hostile, bool verified, bool combatant, bool allied) =>
+        !allied && (hostile || verified && combatant);
+
+    internal static bool AimedAtPlayer(ulong player, ulong target, bool casting, ulong castTarget) =>
+        player is not (0 or 0xE0000000 or ulong.MaxValue) &&
+        (target == player || casting && castTarget == player);
+
+    internal static bool Retaliate(bool engaged, bool enemyEngaged, bool aimed, bool ownEnmity) =>
+        engaged && aimed && (enemyEngaged || ownEnmity);
+
+    internal static bool CanDefendAgainst(ulong enemy, ulong selected, bool selectedLive) =>
+        enemy is not (0 or 0xE0000000 or ulong.MaxValue) && (!selectedLive || selected == enemy);
+
+    // A hunt circle describes an area. Its centre can be below a cliff.
+    // Only use a live, idle quest enemy as terrain evidence. The actual
+    // attack still requires Classify and the native checks on the ground.
+    internal static float ApproachScore(Objective area, Vector3 player, Vector3 enemy,
+        bool matches, bool busy)
+    {
+        if (!matches || busy || !area.RoamingHunt || area.Kind != GoalKind.Fight ||
+            !Expedition.CanAct(area, area.Territory) || !Expedition.Valid(player) ||
+            !Expedition.Valid(enemy) || enemy == default ||
+            Vector3.DistanceSquared(area.Position, enemy) > 48 * 48)
+            return float.PositiveInfinity;
+        return Vector3.DistanceSquared(player, enemy);
+    }
+
+    internal static bool NearHunt(Vector3 player, Vector3 enemy)
+    {
+        var delta = player - enemy;
+        return MathF.Abs(delta.Y) <= 8 && delta.X * delta.X + delta.Z * delta.Z <= 22 * 22;
+    }
+
     internal static FieldOpponent Classify(bool encounter, bool playerInCombat, bool enemyInCombat,
         bool targetingPlayer, bool inQuest, float distance, float siteDistance, bool ownEnmity = false)
     {
         if (!float.IsFinite(distance) || distance > 45) return FieldOpponent.None;
-        if (playerInCombat && enemyInCombat && targetingPlayer && (encounter || inQuest))
+        if ((encounter || inQuest) && Retaliate(playerInCombat, enemyInCombat, targetingPlayer, ownEnmity))
             return FieldOpponent.Attacker;
         if (inQuest && playerInCombat && enemyInCombat && ownEnmity) return FieldOpponent.Objective;
         if (inQuest && !playerInCombat && !enemyInCombat && siteDistance <= 48)
@@ -37,6 +82,11 @@ internal sealed class FieldCombatPolicy
 
     internal static bool RetainRotation(bool immediate, long now, long lastEngaged, bool verifiedSameQuestEnemy) =>
         !immediate && verifiedSameQuestEnemy && lastEngaged != 0 && now - lastEngaged is >= 0 and < 2000;
+
+    internal static bool MayArm(bool engaged, bool questEnemy, long lastEngaged, bool reachable,
+        ulong enemy, ulong selected, bool soft) =>
+        reachable && !soft && enemy is not (0 or 0xE0000000 or ulong.MaxValue) && selected == enemy &&
+        (engaged || questEnemy && lastEngaged == 0);
 
     // Basic single-target skills from the CN Action sheet. Never substitute
     // a dash, a ground target or a multi-target opener.

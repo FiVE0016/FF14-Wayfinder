@@ -42,8 +42,12 @@ internal static unsafe class Program
         T("Settings").GetProperty("Diagnostics", all)!.SetValue(options, false);
         var expedition = Activator.CreateInstance(T("Expedition"))!;
         Set("recovery", Activator.CreateInstance(T("RecoveryPolicy"))!);
+        Set("acceptance", Activator.CreateInstance(T("AcceptanceWatch"))!);
+        // Synthetic quest IDs below 0x10000 never access game sheets.
+        Set("reader", Activator.CreateInstance(T("QuestReader"), all, null, [null, null], null)!);
         Set("handIns", Activator.CreateInstance(T("HandInWatch"))!);
         Set("options", options); Set("run", expedition); Set("history", new Queue<string>());
+        Set("alias", true);
         Set("filter", ""); Set("journal", Array.CreateInstance(T("QuestEntry"), 0));
         Set("goals", Array.CreateInstance(T("Objective"), 0)); Set("context", "");
         var button = T("Plugin").GetMethod("RunButton", all)!;
@@ -359,7 +363,10 @@ internal static unsafe class Program
                             lastText.Contains(name == "Map" ? "0 / 1" : "1 / 2"), $"完成率和地图范围 {name} {width}");
                     if (name == "Settings")
                         Check(lastText.Contains("推荐预设") && lastText.Contains("野外战斗循环") &&
-                            lastText.Contains("过场或界面隐藏时自动处理") && lastText.Contains("关闭窗口后继续执行") &&
+                            lastText.Contains("过场或界面隐藏时自动处理") && lastText.Contains("关窗只隐藏") &&
+                            lastText.Contains("手动移动时暂时让出控制") && lastText.Contains("/wf stop") &&
+                            lastText.Contains("暂时跳过发光武器任务") && lastText.Contains("点击「停止执行」") &&
+                            !lastText.Contains("关闭窗口后继续执行") &&
                             lastText.Contains("接取任务后立刻开始做接取的任务") &&
                             lastText.Contains("接取任务后自动跳过一切") && lastText.Contains("自动进行接取阶段的剧情") && lastText.Contains("回复偏好") &&
                             lastText.Contains("自动进行对话") && lastText.Contains("自动跳过所有动画 CG") &&
@@ -369,8 +376,9 @@ internal static unsafe class Program
                             lastText.Contains("自动处理寻路途中遭遇的敌人") && lastText.Contains("自动完成野外战斗任务") &&
                             lastText.Contains("战斗结束后恢复原有循环设置") && lastText.Contains("坐骑与飞行"), $"设置页两组控件均可见 {width}");
                     if (name == "Records")
-                        Check(lastText.Contains("卫月插件安装器") && lastText.Contains("MappingTheRealm") &&
-                            lastText.Contains("vnavmesh") && lastText.Contains("直达水晶"), $"记录页提供寻路插件指引 {width}");
+                        Check(lastText.Contains("普通地点优先使用探路者") && lastText.Contains("近距离调整、水面和战斗等仍可使用 SPARROW") &&
+                            lastText.Contains("跨区委托探路者需允许传送和付费且未组队") && lastText.Contains("直达水晶") &&
+                            lastText.Contains("手动取消时不切换导航"), $"记录页提供独立导航和停止指引 {width}");
                     if (name == "Quests")
                     {
                         Check(lastText.Contains("自动完成列表内所有任务"), $"列表批量执行入口 {width}");
@@ -606,13 +614,27 @@ internal static unsafe class Program
                 Read(beforeSpeed, "ReadingSpeed") is 8 && T("Expedition").GetProperty("Active", all)!.GetValue(expedition) is true,
                 "任务执行中可调整自动翻页阅读速度，保存新值且不中断行程");
             command("/wf", "");
+            var isStop = T("Plugin").GetMethod("IsStopCommand", all)!.CreateDelegate<Func<string, string, bool>>();
+            Check(isStop("/wayfinder", "stop") && isStop("/wf", " stop ") && isStop("/wf", "STOP") &&
+                !isStop("/other", "stop"), "只识别本插件的 stop 子命令");
+            foreach (var arg in new[] { "pause", "停止", "stop all", "stop!", "取消", "暂停", "hide", "settings" })
+            {
+                Check(!isStop("/wf", arg), "拒绝其他停止别名和多余参数 " + arg);
+                command("/wf", arg);
+                Check(T("Expedition").GetProperty("Active", all)!.GetValue(expedition) is true,
+                    "非停止指令保留任务 " + arg);
+            }
+            command("/wf", "");
             foreach (var width in new[] { 840f, 350f })
             {
                 var labels = Labels(width);
-                // Closing the title bar records "已隐藏窗口" in the activity
-                // log. Check the ImGui button labels, not that status string.
-                Check(!labels.Contains("[ 隐藏窗口 ]") && labels.Contains("[ 停止执行  /wf stop ]"),
-                    $"执行栏只保留停止按钮 {width} " + labels.Split('\n').LastOrDefault(x => x.Contains("/wf stop")));
+                Check(!labels.Contains("[ 隐藏窗口 ]") && labels.Contains("[ 停止执行 ]"),
+                    $"执行栏提供停止按钮 {width}");
+                Set("page", Enum.Parse(Get("page").GetType(), "Records"));
+                Check(Labels(width).Contains("点击「停止执行」或输入 /wf stop"), $"记录页提供停止命令 {width}");
+                Set("alias", false);
+                Check(Labels(width).Contains("点击「停止执行」或输入 /wayfinder stop"), $"短命令被占用时显示全名 {width}");
+                Set("alias", true);
                 command("/wf", "");
                 Render(width);
                 var frame = Render(width);

@@ -20,13 +20,14 @@ internal sealed partial class WayNavigation : IDisposable
     private readonly RealmNavigation realm;
     private readonly VnavNavigation vnav;
     private readonly NavexNavigation navex;
+    internal PathfinderTravel Pathfinder { get; }
     private readonly ICallGateSubscriber<Vector3, bool, Task> localMove;
     private readonly ICallGateSubscriber<Task> localStop;
     private readonly ICallGateSubscriber<bool> mine;
     private readonly NavigationChannel moveChannel, stopChannel, mineChannel;
     private Assembly? mtr, vnm, nx, sp, issuedBy;
     private int dirty = 1;
-    private long nextScan, issuedAt, lastMoved, waitStart, retryAt;
+    private long nextScan, issuedAt, waitStart, retryAt;
     private Vector3 goal, lastPosition, standOrigin;
     private uint zone;
     private int retries, approachIndex, standIndex;
@@ -41,10 +42,11 @@ internal sealed partial class WayNavigation : IDisposable
     private List<Vector3>? route;
     private bool disposed;
 
+    internal Func<bool>? CanMeasureMotion { get; set; }
     internal Func<bool>? Diagnostics { get; init; }
     internal Func<uint>? Territory { get; init; }
     internal string Status { get; private set; } = "未发起寻路";
-    internal bool Running => selected != NavigationEngine.None || sparrowToken != 0;
+    internal bool Running => selected != NavigationEngine.None || sparrowToken != 0 || Pathfinder.Active;
     internal bool Stopping => arrivalStop.HasValue;
     internal bool GroundLeg => zone != 0;
     internal void AvoidRealmForWalk() => transportFailed = true;
@@ -64,6 +66,7 @@ internal sealed partial class WayNavigation : IDisposable
         vnav = new(pi);
         navex = new(pi);
         sparrow = new(pi);
+        Pathfinder = new(pi);
         // Local MoveTo is scoped to this territory. PathTo is a different IPC
         // which may travel across zones; it is intentionally never used here.
         localMove = pi.GetIpcSubscriber<Vector3, bool, Task>("MappingTheRealm.MoveTo");
@@ -112,7 +115,14 @@ internal sealed partial class WayNavigation : IDisposable
         var rs = realm.Read(mtr);
         if (mtr != null && (!moveChannel.Matches(mtr) || moveChannel.Handler is not Func<Vector3, bool, Task>))
             rs = rs with { CanRoute = false };
-        return new(rs, vnav.Read(vnm), navex.Read(nx));
+        return new(rs, vnav.Read(vnm), navex.Read(nx), Pathfinder: Pathfinder.Read());
+    }
+
+    // Only the outstanding Pathfinder lease can ignore its own occupancy.
+    internal bool PathfinderConflict(long now)
+    {
+        var state = Snapshot(now) with { Pathfinder = default };
+        return state.Yield || sparrow.Busy(sp);
     }
 
     // Preview runs on the framework thread at journal refresh rate. Do not
@@ -120,7 +130,8 @@ internal sealed partial class WayNavigation : IDisposable
     // an authoritative snapshot and must keep its own provider references.
     internal string? PluginHint(long now, NavigationNeed need, NavigationSnapshot? current = null)
     {
-        if (need == NavigationNeed.None || Running || Stopping || disposed) return null;
+        if (need == NavigationNeed.None || Running || Stopping || disposed ||
+            need == NavigationNeed.Ground && current == null && Pathfinder.Ready) return null;
         try
         {
             bool installedRealm = false, installedVnav = false, installedNavex = false, installedSparrow = false;
@@ -250,8 +261,13 @@ internal sealed partial class WayNavigation : IDisposable
         if (crossing is { } active)
         {
             if (ManualMovement || Territory?.Invoke() != area || area != 896) return Halt("手动操作或区域已变化。");
-            Scan(now);
-            if (sparrow.Busy(sp)) return Halt("其他导航正在移动，已停止通道路线。");
+            var others = Snapshot(now);
+            if (sparrowToken != 0)
+            {
+                if (others.Yield || issuedBy != sp ||
+                    !CanReleaseAtGoal(player, now)) return Halt("通道路线已取消或导航归属变化。");
+            }
+            else if (sparrow.Busy(sp) || others.Pathfinder.Yield) return Halt("其他导航正在移动，已停止通道路线。");
             if (active.Departed(player))
             {
                 Stop();
@@ -282,11 +298,11 @@ internal sealed partial class WayNavigation : IDisposable
             settledAt = crossedAt = 0;
         }
         if (FactoryLink.Next(area, player, target) is not { } link) return null;
-        // Without the verified straight-line provider ask a regular mesh
-        // planner for the actual target. Never fabricate a jump or slide.
+        // Direct movement is reserved for the three verified entrances.
+        // If neither provider supports them, retain ordinary pathfinding.
         if (ordinaryFactoryRoute) return null;
         if (!Running && !GroundLeg && !Stopping && !disposed &&
-            Snapshot(now).SelectFor(NavigationScene.Direct) != NavigationEngine.Vnav)
+            Snapshot(now).SelectFor(NavigationScene.Direct) != NavigationEngine.Vnav && !sparrow.HasDirect(sp))
         {
             ordinaryFactoryRoute = true;
             return null;
@@ -303,23 +319,37 @@ internal sealed partial class WayNavigation : IDisposable
         if (Stopping || disposed || Territory?.Invoke() != 896 || ManualMovement)
             return Halt("区域或移动输入发生变化，未进入通道。");
         var state = Snapshot(now);
-        if (sparrow.Busy(sp)) return Halt("其他导航正在移动，未进入通道。");
-        if (state.SelectFor(NavigationScene.Direct) != NavigationEngine.Vnav || vnm == null)
+        if (state.Yield || sparrow.Busy(sp)) return Halt("其他导航正在移动或已暂停，未进入通道。");
+        bool useSparrow = sparrow.HasDirect(sp);
+        if (!useSparrow && (state.SelectFor(NavigationScene.Direct) != NavigationEngine.Vnav || vnm == null))
         {
-            if (state.Yield) return Halt("导航已暂停、取消或被接管，停止通道移动。");
             ordinaryFactoryRoute = true;
             return null;
         }
         try
         {
-            // Navex requires its exact computed mesh route. Only vnavmesh
-            // supports a separate straight segment across this mesh boundary.
-            selected = NavigationEngine.Vnav;
-            issuedBy = vnm;
+            if (useSparrow)
+            {
+                sparrowToken = sparrow.Enter(sp!, link);
+#if JOURNAL
+                if (sparrowToken == 0) WayJournal.Note("快雀未接受通道请求", fault: true);
+#endif
+                if (sparrowToken == 0) return Halt("SPARROW 未接受当前通道入口。");
+                zone = area;
+                issuedBy = sp;
+#if JOURNAL
+                WayJournal.Link(sparrowToken, "快雀通道");
+#endif
+            }
+            else
+            {
+                selected = NavigationEngine.Vnav;
+                issuedBy = vnm;
+                route = [link.End];
+                vnav.Move(vnm!, route).GetAwaiter().GetResult();
+            }
             issuedAt = now;
-            route = [link.End];
             crossing = link;
-            vnav.Move(vnm, route).GetAwaiter().GetResult();
             Status = link.Index == 3 ? "正在进入废墟滑道。" : $"正在通过第 {link.Index} 处下层通道。";
             return TravelState.Moving;
         }
@@ -331,12 +361,12 @@ internal sealed partial class WayNavigation : IDisposable
         WayRoute.ReachedEnd(state, selected, player, route[^1],
             selected == NavigationEngine.Navex && state.CanSubmit(selected) && navex.Arrived(issuedBy, route));
 
-    internal bool CanReleaseAtGoal(Vector3 player, long now)
+    internal bool CanReleaseAtGoal(Vector3 player, long now, bool landedInRange = false)
     {
         if (!Running)
         {
             Scan(now);
-            return !sparrow.Busy(sp);
+            return !sparrow.Busy(sp) && !Pathfinder.Busy;
         }
         var state = Snapshot(now);
         if (issuedBy == null) return false;
@@ -347,6 +377,9 @@ internal sealed partial class WayNavigation : IDisposable
             {
                 SparrowState.Active => sparrow.Busy(sp),
                 SparrowState.Arrived => !sparrow.Busy(sp),
+                // A flight can technically fail when the game touches down
+                // first. Accept only verified proximity on the ground.
+                SparrowState.Failed when landedInRange && spatial && !waterPath => !sparrow.Busy(sp),
                 _ => false,
             };
         }
@@ -397,7 +430,7 @@ internal sealed partial class WayNavigation : IDisposable
             return false;
         }
         if (Running || GroundLeg || !WayRoute.NearLanding(player, target) ||
-            !Snapshot(now).CanSubmit(NavigationEngine.Vnav) || vnm == null || sparrow.Busy(sp)) return false;
+            !Snapshot(now).CanSubmit(NavigationEngine.Vnav) || vnm == null || sparrow.Busy(sp) || sparrow.Ready(sp)) return false;
         floorQuery ??= new(pi.GetIpcSubscriber<Vector3, bool, float, Vector3?>("vnavmesh.Query.Mesh.PointOnFloor"));
         if (!floorQuery.Matches(vnm) || floorQuery.Handler is not Func<Vector3, bool, float, Vector3?> find ||
             find(player + Vector3.UnitY * .25f, false, .5f) is not { } floor ||
@@ -440,9 +473,14 @@ internal sealed partial class WayNavigation : IDisposable
             var current = Territory?.Invoke() ?? 0;
             if (current == 0 || zone != 0 && current != zone) return Halt("所在区域变化，请重新核对目标");
             if (ManualMovement) return Halt("检测到手动移动，已让出控制");
+#if JOURNAL
+            if (!Running || query != null)
+                WayJournal.Navigation(now, current, player, destination, adjust ? "准备调整站位" : "核对导航路线");
+#endif
             if (!adjust && Vector3.DistanceSquared(player, destination) <= tolerance * tolerance)
             {
-                if (!CanReleaseAtGoal(player, now)) return Halt("导航已暂停、取消或被接管。");
+                if (!CanReleaseAtGoal(player, now, threeDimensional && !water && !airborne))
+                    return Halt("导航已暂停、取消或被接管。");
                 if (airborne && spatial && !water && selected == NavigationEngine.Navex &&
                     route != null && issuedBy != null && nx == issuedBy)
                 {
@@ -455,6 +493,9 @@ internal sealed partial class WayNavigation : IDisposable
                 }
                 Stop();
                 Status = "已进入目标范围";
+#if JOURNAL
+                WayJournal.Note("已进入目标范围");
+#endif
                 return TravelState.Arrived;
             }
             if (zone == 0)
@@ -470,12 +511,13 @@ internal sealed partial class WayNavigation : IDisposable
             {
                 if (sparrowToken != 0 && !CanReleaseAtGoal(player, now)) return Halt("原路线已取消或被接管。");
                 goal = destination;
+                approachIndex = stalls = 0;
                 standIndex = 0;
                 return Retry(now, "目标位置变化", providerFailed: false);
             }
             if (landing.Waiting(player, now) || now < retryAt) return TravelState.Waiting;
             var snapshot = Snapshot(now);
-            if (sparrowToken != 0) return FollowSparrow(snapshot, destination, adjust, now);
+            if (sparrowToken != 0) return FollowSparrow(snapshot, player, destination, approach, adjust, now);
             if (sparrow.Busy(sp)) return Halt("SPARROW 已被占用或状态未明，未接管移动。");
             if (Running)
             {
@@ -500,28 +542,26 @@ internal sealed partial class WayNavigation : IDisposable
                         return Retry(now, "路线走完后仍未接近目标", providerFailed: false);
                     }
                 }
-                if (Vector3.DistanceSquared(lastPosition, player) >= .36f)
-                {
-                    lastMoved = now;
-                    lastPosition = player;
-                }
-                if (now - lastMoved > 8000) return Retry(now, "连续 8 秒没有位移");
+                // A reserved MTR job can still be waiting for its mesh or queue.
+                if (WatchMotion(snapshot, player, now, selected != NavigationEngine.Realm ||
+                    DrivingRealm(snapshot.Realm)) is { } recovery) return recovery;
                 Status = selected == NavigationEngine.Realm ? "MTR 正在沿地面导航" : $"{GroundName} 正在沿{MovementKind}路线导航";
                 return TravelState.Moving;
             }
 
             // Select only when submitting a new route. Crossing the distance
             // threshold during movement does not interrupt a healthy provider.
+            var sparrowReady = !snapshot.Yield && sparrow.Ready(sp);
             if (!skipSparrow && RecentSparrowFailure(now) && !snapshot.Yield &&
                 (spatial ? SpatialEngine(snapshot, allowVnav, skipNavex, skipVnav) != NavigationEngine.None :
                  WayRoute.Select(snapshot, skipNavex, skipVnav, adjust ? 0 : Vector3.Distance(player, goal),
-                    skipRealm, transportFailed) != NavigationEngine.None))
+                    skipRealm || sparrowReady, transportFailed) != NavigationEngine.None))
                 skipSparrow = true;
-            var useSparrow = !skipSparrow && !snapshot.Yield && (!water || allowVnav) && sparrow.Ready(sp);
+            var useSparrow = !skipSparrow && (!water || allowVnav) && sparrowReady;
             var preferred = useSparrow ? NavigationEngine.None :
                 spatial ? SpatialEngine(snapshot, allowVnav, skipNavex, skipVnav)
                 : WayRoute.Select(snapshot, skipNavex, skipVnav,
-                adjust ? 0 : Vector3.Distance(player, goal), skipRealm, transportFailed);
+                adjust ? 0 : Vector3.Distance(player, goal), skipRealm || sparrowReady, transportFailed);
             if (!useSparrow && preferred == NavigationEngine.None)
             {
                 if (snapshot.Yield) return Halt("已有导航、暂停或接口状态不明，未接管移动");
@@ -538,7 +578,7 @@ internal sealed partial class WayNavigation : IDisposable
                     Exhausted = true;
                     return result;
                 }
-                if (snapshot.Realm.State == NavigationState.Missing && snapshot.Vnav.State == NavigationState.Missing &&
+                if ((sparrowReady || snapshot.Realm.State == NavigationState.Missing) && snapshot.Vnav.State == NavigationState.Missing &&
                     snapshot.Navex.State == NavigationState.Missing)
                 {
                     if (skipSparrow)
@@ -554,10 +594,16 @@ internal sealed partial class WayNavigation : IDisposable
                 Status = "等待当前区域的地面导航网格";
                 return TravelState.Waiting;
             }
-            var requested = goal;
+            var requested = RouteProgress.SidePoint(player, goal, tolerance, stalls, !adjust && (approach || spatial)) ?? goal;
+            if (useSparrow && approach && !adjust && !spatial && approachIndex > 0)
+                requested = WayRoute.ApproachPoint(player, goal, tolerance, approachIndex - 1) ?? requested;
             if (adjust)
             {
-                if (standIndex == 0) standOrigin = player;
+                if (standIndex == 0)
+                {
+                    standOrigin = player;
+                    standIndex = stalls;
+                }
                 if (WayRoute.NextStand(player, goal, standOrigin, ref standIndex) is not { } stand)
                 {
                     standIndex = 0;
@@ -566,16 +612,25 @@ internal sealed partial class WayNavigation : IDisposable
                 requested = stand;
             }
             adjusting = adjust;
-            approachIndex = 0;
-            issuedAt = lastMoved = now;
+            issuedAt = now;
             lastPosition = player;
-            if (useSparrow) return StartSparrow(requested, tolerance, now);
+            if (useSparrow)
+            {
+                if (!spatial && (adjust || approach && requested != goal))
+                    requested = WayRoute.GroundStand(player, goal, requested, sparrow.Ground(sp!, requested), tolerance);
+                return StartSparrow(requested, requested == goal ? tolerance :
+                    Math.Clamp(tolerance * .1f, .1f, .45f), now);
+            }
+            approachIndex = 0;
             selected = preferred;
             if (preferred == NavigationEngine.Realm)
             {
                 issuedBy = mtr!;
                 local = localMove.InvokeFunc(requested, false);
                 Observe(local);
+#if JOURNAL
+                WayJournal.Note("请求本区地面导航", "MTR");
+#endif
                 Status = "MTR 正在规划本区域地面路线";
             }
             else
@@ -653,10 +708,13 @@ internal sealed partial class WayNavigation : IDisposable
         route = [.. points];
         if (spatial && selected == NavigationEngine.Vnav) vnav.MoveSpatial(issuedBy!, route);
         else GroundDriver.Move(issuedBy!, route).GetAwaiter().GetResult();
+#if JOURNAL
+        WayJournal.Note("已提交移动路线", GroundName);
+#endif
         cancel!.Dispose();
         cancel = null;
         query = null;
-        lastMoved = now;
+        motion.Observe(player, goal, now, CanMeasureMotion?.Invoke() != false);
         Status = $"{GroundName} 正在沿{MovementKind}路线导航";
         return TravelState.Moving;
     }
@@ -717,6 +775,9 @@ internal sealed partial class WayNavigation : IDisposable
                 {
                     if (!sparrow.Stop(issuedBy, sparrowToken))
                         throw new InvalidOperationException("SPARROW 未确认停止自有路线。");
+#if JOURNAL
+                    WayJournal.Note("快雀路线已释放");
+#endif
                 }
                 else if (local is { IsCompleted: false } && provider.InternalName == "MappingTheRealm" &&
                     mineChannel.Matches(issuedBy) && stopChannel.Matches(issuedBy) && mine.InvokeFunc())
@@ -744,6 +805,7 @@ internal sealed partial class WayNavigation : IDisposable
             sparrowToken = 0;
             issuedBy = null;
             selected = NavigationEngine.None;
+            motion = default;
             navexLanding = descending = 0;
             MayTeleport = false;
             local = null;
@@ -782,13 +844,14 @@ internal sealed partial class WayNavigation : IDisposable
     private void StopCore(long? arrival)
     {
         Exhausted = false;
+        if (Pathfinder.Active) Pathfinder.Stop();
         if (Running) Release(arrival);
         ordinaryFactoryRoute = false;
         crossing = settling = null;
         crossedAt = settledAt = 0;
         ForgetProviders();
         zone = 0;
-        retries = standIndex = 0;
+        approachIndex = retries = standIndex = stalls = 0;
         spatial = waterPath = adjusting = false;
         landing = default;
         skipNavex = skipVnav = skipRealm = skipSparrow = transportFailed = false;
@@ -802,6 +865,7 @@ internal sealed partial class WayNavigation : IDisposable
         disposed = true;
         pi.ActivePluginsChanged -= Changed;
         Stop();
+        Pathfinder.Dispose();
         mtr = vnm = nx = sp = null;
         NavexNavigation.ClearCache();
         VnavNavigation.ClearCache();

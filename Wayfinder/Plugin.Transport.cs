@@ -47,7 +47,8 @@ public sealed partial class Plugin
             ui->IsChocoboTaxiStandUnlocked(id);
     }
 
-    private bool TryTicket(Objective goal, long now, bool offer, bool failedWalk = false, uint? directCost = null)
+    private bool TryTicket(Objective goal, long now, bool offer, bool failedWalk = false, uint? directCost = null,
+        bool verifiedWalk = false)
     {
         if (ride.InWater || ride.Flying || ride.Restricted || ride.Transition || nav.ManualMovement ||
             !CurrentFares.AllowFreeWarps && !CurrentFares.Tickets || dialog.RecoveryWindow || dialog.InEvent ||
@@ -74,6 +75,9 @@ public sealed partial class Plugin
             directCost is { } price && route.Price >= price) return false;
         if (route.First.Ticket is not { } leg)
         {
+            // A gate can be the first leg of a multi-stop boat/taxi route.
+            // Only pure walks may defer to SPARROW's verified first gate.
+            if (verifiedWalk && !route.UsesTicket) return false;
             var exit = gates.First(g => g.Id == route.First.Gate && g.From == zone).Gate;
             var walk = new GateTrip(identity.ContentId, goal, exit, now);
             if (offer) { mapGate = walk; mapWait = now; } else passage = walk;

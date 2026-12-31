@@ -183,6 +183,7 @@ internal static partial class Program
         ExcelSheet<RawRow> ReadScript(string name) => game.Excel.GetSheet<RawRow>(null, name);
         string? NpcName(uint id) => game.Excel.GetSheet<ENpcResident>().GetRowOrDefault(id)?.Singular.ToString();
         DutyUnlockChecks(game);
+        EventItemGroups(game);
         CatalogCoverage(game, quests);
         Examples(quests, levels);
         Rewards(game);
@@ -247,7 +248,7 @@ internal static partial class Program
         {
             var row = quests.GetRow(id);
             var raw = QuestReader.Resolve(row, step, levels, ReadScript, NpcName);
-            return QuestReader.WithSingleArea(row, step, raw, levels, areas,
+            return QuestReader.WithSearchAreas(row, step, raw, levels, areas,
                 path => missing ? null : LoadLayout(path),
                 ReadScript, actor => wrong ? "其他人" : NpcName(actor),
                 actor => wrong ? "坏掉的探索辅助机？" : game.Excel.GetSheet<EObjName>().GetRowOrDefault(actor)?.Singular.ToString());
@@ -277,6 +278,31 @@ internal static partial class Program
         Check(sharedTalk.Length == 3 && sharedTalk.All(s => s.AllRequired && s.Kind == GoalKind.Talk) &&
             QuestReader.Select(sharedTalk, new(), [2, 0, 0, 0, 0, 160]).Single().BaseId == 1009156,
             "同一搜索范围内逐人核实交谈进度");
+        var dock = QuestReader.WithProgressFlags(quests.GetRow(70316), 2, Search(70316, 2), name => game.GetFile(name)?.Data);
+        Check(dock.Length == 3 && dock.All(s => s is { Kind: GoalKind.Talk, Territory: 135,
+            AllRequired: true, Confidence: >= 80 }) && dock.Select(s => s.BaseId).Order().SequenceEqual([1045623u, 1045624u, 1045625u]) &&
+            dock.Count(s => s.LevelId == 9910638) == 2 && dock.Single(s => s.LevelId == 9910639).BaseId == 1045624,
+            "多搜索区的三人情报任务按实际场景还原，保留重复地点");
+        Check(Search(70316, 2, missing: true).All(s => s.BaseId == 0 && !s.AllRequired), "缺场景证据时不交互");
+        foreach (var id in new uint[] { 68747, 70081 })
+        {
+            var other = Search(id, 1);
+            Check(other.Length == 3 && other.Select(s => s.LevelId).Distinct().Count() == 2 &&
+                other.All(s => s.Kind == GoalKind.Talk && s.AllRequired), "同类多搜索圈采访 " + id);
+        }
+        var dockHints = new QuestReader.Hints();
+        dockHints.Active.UnionWith([9910638, 9910639]);
+        Check(QuestReader.Select(dock, dockHints, new byte[6]).Length == 3 &&
+            dock.All(s => s.CompletionMask != 0) && dock.Select(s => s.CompletionMask).Distinct().Count() == 3,
+            "同一地点的受访者有独立任务进度");
+        for (var bits = 0; bits < 8; ++bits)
+        {
+            byte mask = (byte)(bits << 5);
+            var done = (byte)System.Numerics.BitOperations.PopCount((uint)bits);
+            var left = QuestReader.Select(dock, dockHints, [done, 0, 0, 0, 0, mask]);
+            Check(left.Length == 3 - done && left.All(s => s.ProgressVerified && (mask & s.CompletionMask) == 0),
+                "同圈人物独立跳过已询问者 " + bits);
+        }
         QuestReader.Site[] Interviews(uint id, byte seq, bool missingScene = false)
         {
             var q = quests.GetRow(id);
@@ -460,6 +486,13 @@ internal static partial class Program
                 QuestReader.Resolve(q, step, levels, ReadScript, NpcName), levels), new());
         }
         var eggs = CombatSites(67378, 1);
+        var crabs = CombatSites(65935, 1);
+        Check(crabs is [{ LevelId: 3925125, Territory: 134, Kind: GoalKind.Fight, RoamingHunt: true }] &&
+            QuestReader.EnemyBaseIds(quests.GetRow(65935), 1, 134, levels) is [326] &&
+            QuestReader.EnemyBaseIds(quests.GetRow(65935), 255, 134, levels).Length == 0,
+            "只有讨伐阶段可用当前地图的游荡目标补充区域高度");
+        Check(!fight[0].RoamingHunt && eggs.All(s => !s.RoamingHunt),
+            "已核实的刷怪触发点不能被附近目标替代");
         Check(eggs.Length == 3 && eggs.All(s => s is { LevelId: 5887589, Kind: GoalKind.Fight,
                 Alternatives: true, Confidence: >= 80 }) && eggs.Select(s => s.Position).Distinct().Count() == 3,
             "同一搜索圈可关联多个真实的刷怪触发区");
@@ -783,6 +816,7 @@ internal static partial class Program
 
     private static void DialogueSheets(GameData game, ExcelSheet<Quest> quests)
     {
+        QuizSheets(game, quests);
         VillagerMenus(game, quests.GetRow(69572));
         OfferMenu(game, quests.GetRow(70708));
         var dwarfTask = quests.GetRow(69090);

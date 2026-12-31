@@ -11,7 +11,7 @@ public sealed partial class Plugin
     private ushort catalogArea;
     private ulong catalogOwner;
     private readonly CatalogFilter allView = new(), mapView = new();
-    private bool Executing => run.Active || BatchActive || MapActive;
+    private bool Executing => run.Requested || run.Active || BatchActive || MapActive;
 
     private void UpdateCatalog(long now)
     {

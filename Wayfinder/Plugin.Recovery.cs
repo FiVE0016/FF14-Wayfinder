@@ -32,7 +32,7 @@ public sealed partial class Plugin
     // any cast, confirmation, event or transfer was seen, retain protection.
     private void ObserveTransfer(long now)
     {
-        if (!recovery.Watching || !(recovery.Pending || mapRoute || passage is { Mode: Transport.Realm })) return;
+        if (!recovery.Watching || !(recovery.Pending || mapRoute || pathfinderTrip != null || passage is { Mode: Transport.Realm })) return;
         var busy = !client.IsLoggedIn || identity.ContentId != ExecutionOwner ||
             objects.LocalPlayer is not { IsCasting: false, IsDead: false } || flags[ConditionFlag.Casting] ||
             flags[ConditionFlag.Casting87] || flags[ConditionFlag.BetweenAreas] || flags[ConditionFlag.BetweenAreas51] ||
@@ -48,6 +48,11 @@ public sealed partial class Plugin
         if (recovery.Pending) return;
         var now = Environment.TickCount64;
         recoveryMap = MapActive && !BatchActive;
+        if (!recoveryMap && run.Requested && run.QuestId != 0 && chosen != run.QuestId)
+        {
+            chosen = run.QuestId;
+            chosenOwner = journeyOwner;
+        }
         if (!recoveryMap && !run.Active && batch is not { Launched: true })
         {
             // Between items there is no journey to release.
@@ -55,12 +60,15 @@ public sealed partial class Plugin
             Note(reason);
             return;
         }
-        uncertain |= UnsettledTravel || UnsettledMapTravel;
+        uncertain |= UnsettledTravel || UnsettledMapTravel || pathfinderTrip is { MayCharge: true };
         interruptedRoute &= !ferry.Submitted && !crystals.ConfirmPending &&
             (passage is { Mode: Transport.Realm, CrossZone: true, FerryUsed: false, TicketWindow: 0 } ||
-             mapRoute && remoteTransfer && mapDirect == null);
+             mapRoute && remoteTransfer && mapDirect == null || pathfinderTrip is { MayCharge: true });
         var message = reason + (uncertain ? " 等待核实原行程，暂不重复付费。" : " 将自动复核并继续。");
         recovery.Hold(RecoveryKey, now, message, uncertain, failure, interruptedRoute);
+#if JOURNAL
+        WayJournal.Note("保留目标待恢复", $"类别 {WayJournal.Category(reason)} 地图模式 {recoveryMap} 费用待核实 {uncertain} 路线中断 {interruptedRoute}", failure);
+#endif
         if (recoveryMap) mapStatus = message;
         else run.Hold(chosen, run.Mode, message);
         ResetInputs();
@@ -70,7 +78,7 @@ public sealed partial class Plugin
 
     private void QueueLaunch(RouteMode mode, string reason)
     {
-        if (chosen == 0 || identity.ContentId == 0)
+        if (chosen == 0 || chosenOwner == 0)
         {
             Note(reason);
             return;
@@ -78,7 +86,10 @@ public sealed partial class Plugin
         ResetAcceptance();
         emoteStep = default;
         sceneGrace = 0;
-        journeyOwner = identity.ContentId;
+        journeyOwner = chosenOwner;
+#if JOURNAL
+        WayJournal.Begin("等待任务启动", $"任务 {chosen} 模式 {mode}");
+#endif
         run.Hold(chosen, mode, reason);
         Recover(reason, failure: false);
     }
@@ -87,16 +98,21 @@ public sealed partial class Plugin
     // A loading screen may temporarily expose no player or no content ID.
     private bool YieldControl(long now)
     {
-        if (!Executing) { manualUntil = 0; return false; }
+        if (!Executing) { manualUntil = 0; if(registeredStart.Quest==0) dialog.ResetWindows(); return false; }
         var loading = flags[ConditionFlag.BetweenAreas] || flags[ConditionFlag.BetweenAreas51];
         var current = identity.ContentId;
-        if (flags[ConditionFlag.LoggingOut] || !loading && !client.IsLoggedIn ||
-            current != 0 && ExecutionOwner != 0 && current != ExecutionOwner)
+        if (!Expedition.OwnsCharacter(ExecutionOwner, current, client.IsLoggedIn, flags[ConditionFlag.LoggingOut]))
         {
-            Stop("已登出或切换角色，结束原角色的任务。");
+            if (loading && !flags[ConditionFlag.LoggingOut] && (current == 0 || current == ExecutionOwner))
+                return true;
+            if (!recovery.Pending) Recover("等待原角色重新登录，保留任务。", failure: false);
+            recovery.Wait();
             return true;
         }
         var (manual, resumed) = WayNavigation.MovementGate.Pause(nav.ManualMovement, now, ref manualUntil);
+#if JOURNAL
+        WayJournal.Manual(manual, nav.ManualMovement);
+#endif
         var unavailable = client.IsPvP || flags[ConditionFlag.Unconscious] ||
             flags[ConditionFlag.BoundByDuty] || flags[ConditionFlag.BoundByDuty56] ||
             flags[ConditionFlag.BoundByDuty95] || flags[ConditionFlag.InDeepDungeon] ||
@@ -128,9 +144,42 @@ public sealed partial class Plugin
                 offerSession != null ? "正在核对任务接取进度。" : "已恢复任务检查。";
             Note($"手动移动已结束，{status}");
         }
-        if (recovery.Pending && !flags[ConditionFlag.InCombat]) return PollRecovery(now, loading);
+        // A following offer gets first refusal in UpdateMap. In recovery
+        // there is no active route to retire an old menu on our behalf.
+        if(!loading && pathfinderTrip == null && (following==null || recovery.Pending) && CloseTaskWindows(now)) return true;
+        if (recovery.Pending)
+        {
+            if (!flags[ConditionFlag.InCombat]) return PollRecovery(now, loading);
+            // Keep the held task and fee history. A brief combat flag drop
+            // must not let a stale journal sample resume travel mid-fight.
+            recovery.Wait();
+        }
         if (current == 0 && !loading) return true;
         return false;
+    }
+
+    private bool CloseTaskWindows(long now,bool registered=false)
+    {
+        if(!options.CloseTaskWindows || identity.ContentId==0 || client.IsPvP || !client.IsLoggedIn ||
+           (registered ? registeredStart.Quest==0 || registeredStart.Owner!=identity.ContentId :
+               !Executing || identity.ContentId!=ExecutionOwner) ||
+           now<typingUntil || nav.ManualMovement || InMovie || gui.GameUiHidden || flags[ConditionFlag.InCombat] ||
+           flags[ConditionFlag.BetweenAreas] || flags[ConditionFlag.BetweenAreas51] || flags[ConditionFlag.LoggingOut] ||
+           flags[ConditionFlag.UsingChocoboTaxi] || objects.LocalPlayer is not {IsDead:false,IsCasting:false} ||
+           !WayNavigation.InputAvailable || offerSession!=null || acceptance.Active || cutscene.Active) return false;
+        bool travelling=cityTrip!=null || ticketTrip!=null || passage!=null || mapDirect!=null ||
+            mapGate!=null || mapSpatial!=null || UnsettledMapTravel || UnsettledTravel || AvoidRebill;
+        var quest=registered ? registeredStart.Quest : run.Mode!=RouteMode.Lead && (run.Active || run.Requested) &&
+            (!MapActive || BatchActive) && batch is not {Launched:false} ? run.QuestId : 0;
+        if(!dialog.ClearWindows(now,quest,run.Locked?.ObjectId??0,travelling,out var closed)) return false;
+        if(closed!=null)
+        {
+            Note($"正在关闭无关窗口 {closed}，随后继续任务。");
+#if JOURNAL
+            WayJournal.Note("自动关闭无关窗口",$"窗口 {closed} 任务 {quest}");
+#endif
+        }
+        return true;
     }
 
     private bool PollRecovery(long now, bool loading)
@@ -141,20 +190,19 @@ public sealed partial class Plugin
             client.TerritoryType is 0 or > ushort.MaxValue || objects.LocalPlayer is not { } actor ||
             !Expedition.Valid(actor.Position) || !WayNavigation.InputAvailable || actor.IsCasting ||
             ride.Transition || ride.Restricted || flags[ConditionFlag.UsingChocoboTaxi] ||
-            dialog.ReadInput() != QuestInteraction.InputState.Clear || crystals.ConfirmPending ||
-            ferry.Occupied || !nav.FreeForInteraction(now))
+            dialog.ReadInput() != QuestInteraction.InputState.Clear || !nav.FreeForInteraction(now))
         {
             recovery.Wait();
             return true;
         }
-        var resumeTalk = !recoveryMap && run.Mode != RouteMode.Lead && dialog.InEvent && dialog.ResumeTalk &&
+        // Ferry.Occupied includes every quest event. Test for an owned
+        // dialogue first and let the usual verifier decide which action fits.
+        var resumeTalk = !recoveryMap && run.Mode != RouteMode.Lead && !InMovie && !gui.GameUiHidden &&
+            dialog.InEvent && !AvoidRebill && dialog.TaskEvent(chosen,run.Locked?.ObjectId??0) &&
+            (dialog.OpenDialogue || options.SelectOptions && dialog.OpenConfirmation(chosen)) &&
             QuestCutscene.CurrentQuest(chosen, activeRun: true);
-        // A live prompt is not permission to replay a selection. A visible
-        // ordinary Talk page can safely re-enter the normal dialogue verifier.
-        if (!resumeTalk && (dialog.RecoveryWindow || dialog.InEvent || InMovie || gui.GameUiHidden) ||
+        if (!resumeTalk && (crystals.ConfirmPending || dialog.RecoveryWindow || dialog.InEvent || InMovie || gui.GameUiHidden) ||
             Unsafe(resumeTalk, travelling: true, allowMovie: resumeTalk && options.AutoHandleScenes) != null ||
-            !resumeTalk && (flags[ConditionFlag.Occupied] || flags[ConditionFlag.OccupiedInEvent] ||
-                flags[ConditionFlag.OccupiedInQuestEvent]) ||
             ride.Mounted && !options.Mount || ride.Flying && !options.Flight)
         {
             recovery.Wait();
@@ -169,7 +217,7 @@ public sealed partial class Plugin
         {
             if (!recoveryMap && !BatchActive && recovery.NoJournal)
                 Note("未找到原任务或尚未确认完成，保留进度并等待任务日志更新。");
-            if (!recoveryMap && BatchActive && recovery.NoJournal)
+            if (!recoveryMap && BatchActive && recovery.NoJournal && !run.ReceiptPending && !AvoidRebill)
             {
                 recovery.Released();
                 FinishBatchItem(now, false, "多次核对后仍未找到可执行的任务记录。");
@@ -181,6 +229,10 @@ public sealed partial class Plugin
         owner = actor.EntityId;
         position = actor.Position;
         zone = area;
+#if JOURNAL
+        WayJournal.Frame(now, zone, position, run.State, null);
+        WayJournal.Note("恢复条件已核实", $"地图模式 {recoveryMap} 任务 {item?.Id ?? 0} 阶段 {item?.Sequence ?? 0} 已完成 {done} 续接对白 {resumeTalk}");
+#endif
         journal = entries;
         run.ObserveJournal(identity.ContentId, entries);
         var defer = recovery.Defer;
@@ -188,10 +240,10 @@ public sealed partial class Plugin
         if (recoveryMap)
         {
             recovery.Released();
-            RecoverMap(reason, now, defer && !StandaloneFollow);
+            RecoverMap(reason, now, defer && following == null);
             return true;
         }
-        if (defer && BatchActive && !resumeTalk && item != null && run.Current(item, stamp))
+        if (defer && BatchActive && !run.ReceiptPending && !AvoidRebill && !resumeTalk && item != null && run.Current(item, stamp))
         {
             recovery.Released();
             FinishBatchItem(now, false, "当前阶段多次重试未推进，保留任务。");
@@ -200,9 +252,16 @@ public sealed partial class Plugin
         selected = item;
         goals = [];
         PrepareRide();
-        if (!run.ResumeHeld(item, stamp, area, now, done)) return true;
+        if (!run.ResumeHeld(item, stamp, area, now, done))
+        {
+            if (!run.Requested && !run.Active) recovery.Released();
+            return true;
+        }
         recovery.Released();
         context = "";
+#if JOURNAL
+        WayJournal.Note("恢复原任务", $"任务 {chosen} 状态 {run.State}");
+#endif
         next = now;
         Note(run.State == Journey.Planning ? "已按当前任务进度与角色位置重新规划。" : run.Status);
         return true;

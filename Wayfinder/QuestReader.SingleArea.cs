@@ -10,17 +10,25 @@ namespace Wayfinder;
 
 internal sealed unsafe partial class QuestReader
 {
-    // A single search circle is not an interactable object. Require the exact
+    // Search circles are not interactable objects. Require the exact
     // task layer, plain listeners, and a unique script key and placement per actor.
-    internal static Site[] WithSingleArea(Quest row, byte sequence, Site[] sites, ExcelSheet<Level> levels,
+    internal static Site[] WithSearchAreas(Quest row, byte sequence, Site[] sites, ExcelSheet<Level> levels,
         ExcelSheet<TerritoryType> zones, Func<string, LgbFile?> load,
         Func<string, ExcelSheet<RawRow>> script, Func<uint, string?> npcName, Func<uint, string?> objectName)
     {
-        if (sequence == 0 || sites is not [{ Kind: GoalKind.Unknown, BaseId: 0 } site] ||
-            levels.GetRowOrDefault(site.LevelId) is not { Type: 51 } level || level.Object.RowId != 0 ||
-            zones.GetRowOrDefault(site.Territory) is not { ContentFinderCondition.RowId: 0, IsPvpZone: false } area ||
-            level.Territory.RowId != site.Territory || level.EventId.RowId != 0 && level.EventId.RowId != row.RowId)
+        if (sequence == 0 || sites.Length is 0 or > 8 ||
+            zones.GetRowOrDefault(sites[0].Territory) is not { ContentFinderCondition.RowId: 0, IsPvpZone: false } area)
             return sites;
+        Dictionary<uint, int> counts = [];
+        foreach (var site in sites)
+        {
+            if (site is not { Kind: GoalKind.Unknown, BaseId: 0 } || site.Territory != sites[0].Territory ||
+                !counts.TryAdd(site.LevelId, 0) || levels.GetRowOrDefault(site.LevelId) is not { Type: 51 } level ||
+                level.Object.RowId != 0 || level.Territory.RowId != site.Territory ||
+                level.EventId.RowId != 0 && level.EventId.RowId != row.RowId ||
+                !Valid(site.Position) || site.Position == default || site.Position != new Vector3(level.X, level.Y, level.Z))
+                return sites;
+        }
         var index = -1;
         int quantity = 0, locations = 0;
         for (var i = 0; i < row.TodoParams.Count; i++)
@@ -33,12 +41,13 @@ internal sealed unsafe partial class QuestReader
             foreach (var l in todo.ToDoLocation)
             {
                 if (l.RowId == 0) continue;
-                if (l.RowId != site.LevelId) return sites;
+                if (!counts.ContainsKey(l.RowId)) return sites;
+                counts[l.RowId]++;
                 locations++;
             }
             if (locations == 0) return sites;
         }
-        if (index < 0) return sites;
+        if (index < 0 || counts.Values.Contains(0)) return sites;
         HashSet<uint> actors = [];
         foreach (var l in row.QuestListenerParams)
         {
@@ -55,6 +64,7 @@ internal sealed unsafe partial class QuestReader
             row.TargetEnd.RowId is < 1000000 or >= 2000000)) return sites;
         var talk = actors.Any(id => id < 2000000);
         var group = talk && actors.Count > 1;
+        if (sites.Length > 1 && (!group || locations != actors.Count)) return sites;
         if (group)
         {
             if (quantity != actors.Count || actors.Any(id => id >= 2000000)) return sites;
@@ -113,7 +123,7 @@ internal sealed unsafe partial class QuestReader
                 }
                 else if (group)
                 {
-                    if (!TalkInstruction(instruction, null, true) ||
+                    if (!(TalkInstruction(instruction, null, true) || InterviewInstruction(instruction)) ||
                         instruction.IndexOfAny(['或', '任', '选', '先', '再', ' ']) >= 0) return sites;
                 }
                 else if (!SearchInstruction(instruction, talk, talk ? npcName(actors.Single()) : null, suffix)) return sites;
@@ -156,16 +166,28 @@ internal sealed unsafe partial class QuestReader
                 if (!SearchLayer(layer.Name, expected)) return sites;
                 var p = obj.Transform.Translation;
                 Vector3 pos = new(p.X, p.Y, p.Z);
-                if (!Valid(pos) || pos == default || Vector3.DistanceSquared(pos, site.Position) > 64 * 64)
-                    return sites;
+                if (!Valid(pos) || pos == default) return sites;
                 if (!points.TryAdd(id, pos)) return sites;
             }
             if (points.Count != actors.Count || points.Values.Distinct().Count() != actors.Count) return sites;
-            return points.Select(p => site with { BaseId = p.Key, Position = p.Value, Confidence = 88,
-                AllRequired = quantity > 1, Alternatives = alternatives,
-                Kind = final ? GoalKind.TurnIn : talk ? GoalKind.Talk : GoalKind.Interact,
-                Reason = alternatives ? "依次调查本区域内的线索，任务更新后停止" :
-                    group ? $"同一区域逐一交谈，共 {quantity} 人" : quantity > 1 ? $"同一搜索区内需逐件调查，共 {quantity} 件" : "搜索区域、当前任务原文和场景对象一致" }).ToArray();
+            // A shared circle can occur twice in a single objective. Keep its
+            // multiplicity and never infer actor order from the list of hints.
+            List<Site> resolved = [];
+            foreach (var (id, point) in points)
+            {
+                var nearby = sites.OrderBy(s => Vector3.DistanceSquared(point, s.Position)).ToArray();
+                var nearest = nearby[0];
+                var distance = Vector3.Distance(point, nearest.Position);
+                if (distance > 64 || nearby.Length > 1 &&
+                    (Vector3.Distance(point, nearby[1].Position) - distance < 1 || --counts[nearest.LevelId] < 0))
+                    return sites;
+                resolved.Add(nearest with { BaseId = id, Position = point, Confidence = 88,
+                    AllRequired = quantity > 1, Alternatives = alternatives,
+                    Kind = final ? GoalKind.TurnIn : talk ? GoalKind.Talk : GoalKind.Interact,
+                    Reason = alternatives ? "依次调查本区域内的线索，任务更新后停止" :
+                        group ? $"按任务地点逐一交谈，共 {quantity} 人" : quantity > 1 ? $"同一搜索区内需逐件调查，共 {quantity} 件" : "搜索区域、当前任务原文和场景对象一致" });
+            }
+            return resolved.ToArray();
         }
         catch (Exception) { return sites; }
     }

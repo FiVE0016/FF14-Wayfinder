@@ -21,12 +21,18 @@ internal static partial class Program
         EmoteAliases();
         FreeDialogueChecks();
         LongAcceptanceScene();
-        Check(MayRecheck(GoalKind.Talk, false, false, false, false), "普通空交互交还给行程重查");
-        Check(!MayRecheck(GoalKind.Talk, false, false, true, false) &&
-            !MayRecheck(GoalKind.Talk, false, false, false, true) &&
-            !MayRecheck(GoalKind.TurnIn, false, false, false, false) &&
-            !MayRecheck(GoalKind.Talk, true, false, false, false) &&
-            !MayRecheck(GoalKind.Talk, false, true, false, false), "不重发已回应或有副作用的交互");
+        var scenery = itemGoal with { EventItemId = 0 };
+        foreach (var goal in new[] { scenery, scenery with { Kind = GoalKind.Talk } })
+        {
+            Check(MayRecheck(goal, false, false, false, false), "普通物件与对话无反馈交还给行程重查");
+            Check(!MayRecheck(goal, false, false, true, false) &&
+                !MayRecheck(goal, false, false, false, true) &&
+                !MayRecheck(goal, true, false, false, false) &&
+                !MayRecheck(goal, false, true, false, false), "有回应、已提交、接取与过场不重发");
+        }
+        Check(!MayRecheck(scenery with { Kind = GoalKind.TurnIn }, false, false, false, false) &&
+            !MayRecheck(scenery with { GateTo = 12 }, false, false, false, false) &&
+            !MayRecheck(itemGoal, false, false, false, false), "防止交付、入口或道具操作重复");
         Check(!Stalled(false, 500, 900000, 300) && Stalled(false, 1, 900000, 180001) &&
             Stalled(true, 360, 60000, 300), "主动行程按最近推进时间判断停滞，接取监听仍保留上限");
         foreach (var autoOffer in new[] { false, true })

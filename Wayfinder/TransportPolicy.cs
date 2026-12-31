@@ -63,6 +63,7 @@ internal static class TransportPolicy
     internal sealed record Route(Step First, uint Price, float Seconds, int Hops)
     {
         internal Step? Last { get; init; }
+        internal bool UsesTicket { get; init; }
     }
 
     // Walking the final distance matters even when the two stops are in the
@@ -76,7 +77,7 @@ internal static class TransportPolicy
             float.IsFinite(e.Point.LengthSquared() + e.Exit.LengthSquared())).ToLookup(e => e.From);
         var queue = new PriorityQueue<Route, (double, double, int)>();
         var seen = new HashSet<Step>();
-        void Add(Step edge, Vector3 here, uint price, float time, int hops, Step? first)
+        void Add(Step edge, Vector3 here, uint price, float time, int hops, Route? previous)
         {
             var cost = (ulong)price + edge.Cost;
             if (cost > uint.MaxValue || hops > 12 || seen.Contains(edge)) return;
@@ -85,7 +86,8 @@ internal static class TransportPolicy
             if (!float.IsFinite(duration)) return;
             var priority = mode == FareMode.Cheapest ? ((double)cost, (double)duration, hops) :
                 ((double)duration, (double)cost, hops);
-            queue.Enqueue(new(first ?? edge, (uint)cost, duration, hops) { Last = edge }, priority);
+            queue.Enqueue(new(previous?.First ?? edge, (uint)cost, duration, hops)
+                { Last = edge, UsesTicket = previous?.UsesTicket == true || edge.Ticket != null }, priority);
         }
         foreach (var edge in next[from])
         {
@@ -105,7 +107,7 @@ internal static class TransportPolicy
             }
             foreach (var edge in next[at.To])
                 if (edge.To != from && edge.From != edge.To)
-                    Add(edge, at.Exit, route.Price, route.Seconds, route.Hops + 1, route.First);
+                    Add(edge, at.Exit, route.Price, route.Seconds, route.Hops + 1, route);
         }
         return null;
     }

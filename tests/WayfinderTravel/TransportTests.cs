@@ -46,9 +46,11 @@ internal static class TransportTests
         TransportPolicy.Step bus = new(132, 148, port.Source, port.Arrival, 5, 72, port);
         TransportPolicy.Step walk = new(132, 148, new(800, 0, 800), port.Arrival, 0, 7, Gate: 986);
         check(TransportPolicy.Plan([exit, bus, walk], 1, source, 148, port.Arrival, FareMode.Fastest)
-            is { Price: 5, Hops: 2, First.Gate: 987 }, "先走免费出口再接驿站");
+            is { Price: 5, Hops: 2, First.Gate: 987, UsesTicket: true }, "先走免费出口再接驿站");
+        check(TransportPolicy.Plan([exit, bus with { Cost = 0 }], 1, source, 148, port.Arrival, FareMode.FreeOnly)
+            is { Price: 0, First.Gate: 987, UsesTicket: true }, "免费 NPC 交通与纯步行分开核实");
         check(TransportPolicy.Plan([exit, bus, walk], 1, source, 148, port.Arrival, FareMode.Cheapest)
-            is { Price: 0, Hops: 2 }, "优先免费出口");
+            is { Price: 0, Hops: 2, UsesTicket: false }, "优先免费出口");
         check(TransportPolicy.Plan([exit, bus], 148, port.Arrival, 1, source, FareMode.Fastest) == null, "不猜测反向线路");
         check(TransportPolicy.Plan([exit, bus], 1, source, 148, port.Arrival, FareMode.FreeOnly) == null,
             "中转不可夹带付费");

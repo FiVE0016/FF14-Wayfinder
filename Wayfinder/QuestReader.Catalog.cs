@@ -14,6 +14,7 @@ internal sealed record CatalogQuest(uint Id, string Name, ushort Territory, int 
 {
     internal uint IssuerLevel { get; init; }
     internal uint AvailableIcon { get; init; }
+    internal bool WeaponTask { get; init; }
 }
 
 // Static data is shared across snapshots. Journal entries, completion flags and
@@ -44,6 +45,11 @@ internal sealed unsafe partial class QuestCatalog
     internal bool Ready { get; private set; }
     internal int Version { get; private set; }
     internal CatalogQuest[] Rows { get; private set; } = [];
+    private CatalogQuest[]? automaticRows;
+    internal static CatalogQuest[] WithoutWeapons(CatalogQuest[] rows) =>
+        rows.Where(q=>!q.WeaponTask).ToArray();
+    internal CatalogQuest[] ForAutomation(bool skipWeapons) =>
+        skipWeapons ? automaticRows ??= WithoutWeapons(Rows) : Rows;
     internal void Refresh() { needsRefresh = true; pollAt = 0; }
 
     internal void SetOwner(ulong id)
@@ -52,6 +58,7 @@ internal sealed unsafe partial class QuestCatalog
         owner = id;
         Ready = scanning = false;
         Rows = [];
+        automaticRows = null;
         publishedDone.Clear();
         active.Clear();
         done.Clear();
@@ -148,6 +155,7 @@ internal sealed unsafe partial class QuestCatalog
         if (cursor < sheet.Count + order.Count) return;
         publishedDone = [.. done];
         Rows = staging.ToArray();
+        automaticRows = null;
         Version++;
         Ready = true;
         scanning = false;
@@ -187,7 +195,7 @@ internal sealed unsafe partial class QuestCatalog
         var item = new CatalogQuest(q.RowId, name, (ushort)location.Territory.RowId, q.ClassJobLevel[0],
             issuer, actor?.Trim() ?? "", new(location.X, location.Y, location.Z), false, false,
             q.IsRepeatable, false, "", string.IsNullOrWhiteSpace(category) ? "其他任务" : category.Trim())
-        { IssuerLevel = location.RowId, AvailableIcon = icon };
+        { IssuerLevel = location.RowId, AvailableIcon = icon, WeaponTask = WeaponQuests.Includes(q) };
         return new(q, item);
     }
 

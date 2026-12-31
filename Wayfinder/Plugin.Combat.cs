@@ -17,6 +17,8 @@ public sealed partial class Plugin
     private readonly FieldCombatPolicy combatPolicy = new();
     private FieldRotations? fieldRotation;
     private ICallGateProvider<bool>? fieldCombatApi;
+    private ICallGateProvider<ulong, ulong, bool>? fieldTargetApi;
+    private FieldTargetWrite? fieldWrite;
 
     private void RegisterFieldCombat()
     {
@@ -28,19 +30,26 @@ public sealed partial class Plugin
                 combatTargets.Target?.GameObjectId == f.Enemy && combatTargets.SoftTarget == null &&
                 !client.IsPvP && client.TerritoryType == f.Territory && objects.LocalPlayer?.EntityId == f.Player);
             fieldCombatApi = api;
+            var target = pi.GetIpcProvider<ulong, ulong, bool>("Wayfinder.FieldCombat.TargetWrite");
+            target.RegisterFunc((current, requested) => framework.IsInFrameworkUpdateThread &&
+                fieldWrite is { } write && write.Matches(current, requested));
+            fieldTargetApi = target;
         }
         catch (Exception e) { log.Warning("[WAYFINDER] 野外战斗状态联动未启用。{Error}", e.GetType().Name); }
     }
 
     private void UnregisterFieldCombat()
     {
+        fieldWrite = null;
+        try { fieldTargetApi?.UnregisterFunc(); }
+        catch (Exception e) { log.Warning("[WAYFINDER] 注销战斗选敌联动失败。{Error}", e.GetType().Name); }
         try { fieldCombatApi?.UnregisterFunc(); }
         catch (Exception e) { log.Warning("[WAYFINDER] 注销野外战斗状态失败。{Error}", e.GetType().Name); }
     }
     private FieldFight? fight;
     private (uint Id, byte Sequence, ushort Territory) combatStage;
     private uint[] enemyBases = [];
-    private long nextCombatScan, skipEnemyUntil;
+    private long nextCombatScan, skipEnemyUntil, nextHuntReport;
     private ulong skipEnemy;
 
     // Keep identifiers only. A dead or despawned actor can be replaced between frames.
@@ -49,9 +58,12 @@ public sealed partial class Plugin
         internal readonly uint Player = player, Territory = territory, Job = job;
         internal readonly ulong Enemy = enemy;
         internal long Progress = now, NextAttack, LastEngaged, NextSkill, ArmedUntil, NextReason;
-        internal string LastReason = "";
-        internal uint Hp = uint.MaxValue;
-        internal bool Borrowed, AutoAttack, Pursuing;
+        internal string LastReason = "", RotationStatus = "";
+        internal uint Hp = uint.MaxValue, HuntBase;
+        internal bool Borrowed, AutoAttack, Pursuing, Defending;
+#if JOURNAL
+        internal string? RecordedRotation;
+#endif
         internal ulong Previous;
     }
 
@@ -89,10 +101,57 @@ public sealed partial class Plugin
         return enemyBases.Length != 0 ? goal : null;
     }
 
-    private static bool LiveEnemy(IBattleNpc npc) =>
-        npc is { ObjectKind: ObjectKind.BattleNpc, Address: not 0, IsDead: false, IsTargetable: true, CurrentHp: > 0 } &&
-        npc.GameObjectId is not (0 or 0xE0000000 or ulong.MaxValue) &&
-        (npc.StatusFlags & StatusFlags.Hostile) != 0 && Expedition.Valid(npc.Position);
+    private static bool LiveEnemy(IBattleNpc npc, bool verified = false)
+    {
+        if (npc is not { ObjectKind: ObjectKind.BattleNpc, Address: not 0, IsDead: false, IsTargetable: true, CurrentHp: > 0 } ||
+            npc.GameObjectId is 0 or 0xE0000000 or ulong.MaxValue || !Expedition.Valid(npc.Position)) return false;
+        var status = npc.StatusFlags;
+        return FieldCombatPolicy.Candidate((status & StatusFlags.Hostile) != 0, verified,
+            npc.BattleNpcKind == BattleNpcSubKind.Combatant,
+            (status & (StatusFlags.PartyMember | StatusFlags.AllianceMember | StatusFlags.Friend)) != 0);
+    }
+
+    private void HuntReport(long now, string reason)
+    {
+        if (!options.Diagnostics || now < nextHuntReport) return;
+        nextHuntReport = now + 4000;
+        log.Information("[WAYFINDER] 任务 {Quest} 讨伐复核 · {Reason}", chosen, reason);
+    }
+
+    private Vector3? HuntApproach(Objective goal, long now)
+    {
+        if (!goal.RoamingHunt || goal.Territory != zone || !options.AutoFieldCombat || run.Mode == RouteMode.Lead)
+            return null;
+        if (!FieldAvailable() || flags[ConditionFlag.InCombat])
+        { HuntReport(now, "当前角色或环境暂不允许野外战斗。"); return null; }
+        if (combatTargets.SoftTarget != null)
+        { HuntReport(now, "保留玩家软目标。"); return null; }
+        if (objects.LocalPlayer is not { ClassJob.IsValid: true } player || player.ClassJob.Value.Role == 0)
+        { HuntReport(now, "未确认战斗职业。"); return null; }
+        if (CombatSite(false) is not { RoamingHunt: true } site || !Expedition.Same(site, goal))
+        { HuntReport(now, "当前进度、锁定目标或讨伐编号未通过复核。"); return null; }
+        Vector3? point = null;
+        var best = float.PositiveInfinity;
+        int matched = 0, live = 0, passive = 0, busy = 0;
+        foreach (var obj in objects)
+        {
+            if (obj is not IBattleNpc npc || !enemyBases.Contains(npc.BaseId)) continue;
+            matched++;
+            if (!LiveEnemy(npc, true) || npc.GameObjectId == skipEnemy && now < skipEnemyUntil) continue;
+            live++;
+            var status = npc.StatusFlags;
+            if ((status & StatusFlags.Hostile) == 0) passive++;
+            if ((status & StatusFlags.InCombat) != 0) { busy++; continue; }
+            var at = npc.Position;
+            var score = FieldCombatPolicy.ApproachScore(site, player.Position, at, true, false);
+            if (score >= best) continue;
+            point = at;
+            best = score;
+        }
+        if (options.Diagnostics && now >= nextHuntReport)
+            HuntReport(now, $"编号匹配 {matched}，可选 {live}，无敌对标志 {passive}，已接战 {busy}，圈内可接近 {point.HasValue}。");
+        return point;
+    }
 
     private static unsafe bool AttackAllowed(IPlayerCharacter player, IBattleNpc npc, out bool inRange)
     {
@@ -119,30 +178,63 @@ public sealed partial class Plugin
         return false;
     }
 
+    private static bool AimedAtPlayer(IBattleNpc npc, IPlayerCharacter player) =>
+        FieldCombatPolicy.AimedAtPlayer(player.GameObjectId, npc.TargetObjectId,
+            npc.IsCasting, npc.IsCasting ? npc.CastTargetObjectId : 0);
+
+    private static bool CanDefendAgainst(IBattleNpc enemy, IGameObject? current) =>
+        FieldCombatPolicy.CanDefendAgainst(enemy.GameObjectId, current?.GameObjectId ?? 0,
+            current is { IsTargetable: true, IsDead: false });
+
+    private bool StillEnemy(IBattleNpc enemy, FieldFight f)
+    {
+        if (enemy.GameObjectId != f.Enemy || enemy.Address == 0) return false;
+        if (!f.Defending) return LiveEnemy(enemy, f.HuntBase != 0 && f.HuntBase == enemy.BaseId);
+        return objects.LocalPlayer is { } actor && actor.EntityId == f.Player &&
+            enemy.BattleNpcKind == BattleNpcSubKind.Combatant && LiveEnemy(enemy, true) &&
+            FieldCombatPolicy.Retaliate(flags[ConditionFlag.InCombat],
+                (enemy.StatusFlags & StatusFlags.InCombat) != 0, AimedAtPlayer(enemy, actor), OwnEnmity(enemy.EntityId));
+    }
+
     private IBattleNpc? FieldEnemy(IPlayerCharacter player, Objective? site, bool engaged, long now,
-        out bool inRange, out bool questEnemy)
+        out bool inRange, out bool questEnemy, out bool defending)
     {
         IBattleNpc? best = null;
-        inRange = questEnemy = false;
+        inRange = questEnemy = defending = false;
+        var selectedTarget = engaged ? combatTargets.Target : null;
         var score = float.MaxValue;
         foreach (var obj in objects)
         {
-            if (obj is not IBattleNpc npc || !LiveEnemy(npc) ||
+            if (obj is not IBattleNpc { Address: not 0 } npc ||
                 npc.GameObjectId == skipEnemy && now < skipEnemyUntil) continue;
             var quest = site != null && enemyBases.Contains(npc.BaseId);
+            // Recovery deliberately has no quest site. Check direct attacks
+            // before the hostility hint so a passive add can still qualify.
+            var aimed = engaged && AimedAtPlayer(npc, player);
+            if (!quest && !(aimed && options.AutoEncounter)) continue;
             var distance = Vector3.Distance(player.Position, npc.Position);
             var reason = FieldCombatPolicy.Classify(options.AutoEncounter, engaged,
-                (npc.StatusFlags & StatusFlags.InCombat) != 0, npc.TargetObjectId == player.GameObjectId,
+                (npc.StatusFlags & StatusFlags.InCombat) != 0, aimed,
                 quest, distance, quest ? Vector3.Distance(site!.Position, npc.Position) : float.PositiveInfinity,
-                quest && engaged && OwnEnmity(npc.EntityId));
-            if (reason == FieldOpponent.None) continue;
+                engaged && (quest || aimed) && OwnEnmity(npc.EntityId));
+            var attacker = reason == FieldOpponent.Attacker;
+            if (reason == FieldOpponent.None || attacker && npc.BattleNpcKind != BattleNpcSubKind.Combatant ||
+                engaged && !CanDefendAgainst(npc, selectedTarget) ||
+                !LiveEnemy(npc, attacker || quest && site!.RoamingHunt)) continue;
             // Never switch a healthy target just because another mob moved closer.
             var rank = npc.GameObjectId == fight?.Enemy ? -1 : distance;
-            if (rank >= score || !AttackAllowed(player, npc, out var ready)) continue;
+            if (rank >= score) continue;
+            if (!AttackAllowed(player, npc, out var ready))
+            {
+                if (quest && site!.RoamingHunt && !ride.Mounted)
+                    HuntReport(now, "已匹配任务怪，游戏尚未允许攻击，保留当前目标。");
+                continue;
+            }
             score = rank;
             best = npc;
             inRange = ready;
             questEnemy = quest;
+            defending = attacker;
         }
         return best;
     }
@@ -163,7 +255,12 @@ public sealed partial class Plugin
             current.Job != actor.ClassJob.RowId || combatTargets.SoftTarget != null ||
             (current.Borrowed || current.AutoAttack || fieldRotation?.Active == true) &&
                 combatTargets.Target?.GameObjectId != current.Enemy))
+        {
+#if JOURNAL
+            WayJournal.Note("战斗目标或角色状态变化", "释放本次战斗控制", source: "来源未明");
+#endif
             return FinishCombat(now, "战斗目标或角色状态变化。", engaged);
+        }
         if (fight == null && !engaged) fieldRotation?.End(reset: true);
         // Keep the riding path on every frame, including the frames between
         // enemy scans. Otherwise the normal travel guard would stop it.
@@ -182,7 +279,7 @@ public sealed partial class Plugin
             site == null && !(engaged && options.AutoEncounter))
             return FinishCombat(now, "战斗结束，重新核对任务。", engaged);
 
-        var enemy = FieldEnemy(actor, site, engaged, now, out var inRange, out var questEnemy);
+        var enemy = FieldEnemy(actor, site, engaged, now, out var inRange, out var questEnemy, out var defending);
         if (enemy == null)
             return FinishCombat(now, "已无可确认的战斗目标。", engaged);
         if (fight is { } prior && prior.Enemy != enemy.GameObjectId)
@@ -193,13 +290,26 @@ public sealed partial class Plugin
             fight = new(actor.EntityId, client.TerritoryType, actor.ClassJob.RowId, enemy.GameObjectId, now);
             if (nav.Running || nav.GroundLeg) nav.StopForInteraction(now);
             ride.Reset();
-            Note(questEnemy ? $"已确认本阶段讨伐目标 {enemy.BaseId}。" : $"途中遭遇攻击，准备应战 {enemy.BaseId}。");
+            Note(defending ? $"已确认正在攻击自己的敌人 {enemy.BaseId}，继续应战。" :
+                $"已确认本阶段讨伐目标 {enemy.BaseId}。");
         }
         var f = fight;
+        // FieldEnemy has just rechecked the quest, engagement, and native
+        // action target on this frame. Do not retain permission across scans.
+        f.HuntBase = questEnemy && site!.RoamingHunt ? enemy.BaseId : 0;
+#if JOURNAL
+        if (f.Hp == uint.MaxValue || f.Defending != defending)
+            WayJournal.Note(defending ? "保护性应战" : "选择讨伐目标",
+                $"任务目标 {questEnemy} 游走怪表号 {f.HuntBase} 已交战 {engaged} 射程内 {inRange}");
+#endif
+        f.Defending = defending;
         if (enemy.CurrentHp < f.Hp) f.Progress = now;
         f.Hp = enemy.CurrentHp;
         if (now - f.Progress >= 30_000)
         {
+#if JOURNAL
+            WayJournal.Note("战斗持续未推进", $"已交战 {engaged} 已追击 {f.Pursuing}", true);
+#endif
             skipEnemy = f.Enemy;
             skipEnemyUntil = now + 15000;
             var defer = !engaged && BatchActive && run.Active && !recovery.Pending && !UnsettledTravel;
@@ -225,24 +335,38 @@ public sealed partial class Plugin
         }
 
         if (engaged) f.LastEngaged = now;
-        else if (!FieldCombatPolicy.RetainRotation(options.RestoreRotation, now, f.LastEngaged, questEnemy))
-            fieldRotation?.End(reset: f.LastEngaged == 0);
+        else if (f.LastEngaged != 0 && !FieldCombatPolicy.RetainRotation(options.RestoreRotation, now, f.LastEngaged, questEnemy))
+            fieldRotation?.End(reset: false);
         if (actor.IsCasting || flags[ConditionFlag.Casting] || flags[ConditionFlag.Casting87]) return true;
+        // Claim only an actual attacker before pursuing. If the player or
+        // another target owner intervenes, do not chase a rejected target.
+        if (f.Defending && !BindFieldTarget(enemy, f, now)) return true;
         var job = actor.ClassJob.RowId;
         var distant = FieldCombatPolicy.Starter(job, true);
         var rangedJob = distant != 0 && distant == FieldCombatPolicy.Starter(job, false);
         var canReach = !inRange && distant != 0 && SkillInRange(actor, enemy, distant);
+        if (!inRange && !canReach && !engaged && f.LastEngaged == 0 && fieldRotation?.Active == true)
+        {
+            f.ArmedUntil = 0;
+            fieldRotation.End(reset: false);
+        }
         // Approach remains mandatory for melee. A ranged opener during a stalled
         // approach must not turn a melee job into a permanent throwing rotation.
         if (!inRange && !(canReach && rangedJob))
         {
-            if (canReach && (!engaged || now - f.Progress >= 2000) && now >= f.NextSkill &&
-                BindFieldTarget(enemy, f, now) && TryFieldSkill(actor, enemy, f, distant, now))
-                return true;
+            if (canReach && (f.Defending || !engaged || now - f.Progress >= 2000) && BindFieldTarget(enemy, f, now))
+            {
+                ArmFieldRotation(f, now, engaged, questEnemy, canReach);
+                if (now >= f.NextSkill && (!engaged || f.NextSkill == 0 || now - f.Progress >= 2000) &&
+                    TryFieldSkill(actor, enemy, f, distant, now)) return true;
+            }
             var distance = Vector3.Distance(actor.Position, enemy.Position);
             var radius = FieldCombatPolicy.ApproachRadius(actor.ClassJob.RowId, enemy.HitboxRadius);
             // A close enemy may still be behind terrain. Request a closer stand.
             if (distance <= radius) radius = Math.Max(.5f, distance * .6f);
+#if JOURNAL
+            if (!f.Pursuing) WayJournal.Note("开始接近敌人", $"距离 {distance:F1} 米");
+#endif
             f.Pursuing = true;
             var move = nav.Move(actor.Position, enemy.Position, radius, now, approach: true);
             if (move == TravelState.Blocked) nextCombatScan = now + 1200;
@@ -258,12 +382,7 @@ public sealed partial class Plugin
         // Another provider can still be processing a cancelled movement. Never
         // let its occupancy prevent attacking a confirmed, reachable enemy.
         if (!BindFieldTarget(enemy, f, now)) return true;
-        f.ArmedUntil = now + 500;
-        if (engaged)
-        {
-            fieldRotation ??= new(pi, log);
-            fieldRotation.Engage(now, options.FieldRotationPreference);
-        }
+        ArmFieldRotation(f, now, engaged, questEnemy, inRange || canReach);
         if (inRange) StartFieldAttack(f, now);
         if (FieldCombatPolicy.CanOpen(now, f.Progress, f.NextSkill, fieldRotation?.Active == true, engaged) &&
             TryFieldSkill(actor, enemy, f, FieldCombatPolicy.Starter(job, false), now)) return true;
@@ -271,21 +390,65 @@ public sealed partial class Plugin
         return true;
     }
 
+    private void ArmFieldRotation(FieldFight f, long now, bool engaged, bool questEnemy, bool reachable)
+    {
+        if (!FieldCombatPolicy.MayArm(engaged, questEnemy, f.LastEngaged, reachable, f.Enemy,
+                combatTargets.Target?.GameObjectId ?? 0, combatTargets.SoftTarget != null)) return;
+        f.ArmedUntil = now + 500;
+        fieldRotation ??= new(pi, log);
+        fieldRotation.Engage(now, options.FieldRotationPreference);
+#if JOURNAL
+        var provider = fieldRotation.JournalProvider;
+        if (f.RecordedRotation != provider)
+        {
+            f.RecordedRotation = provider;
+            WayJournal.Note("核对战斗循环", $"外部循环 {provider}，已交战 {engaged}");
+        }
+#endif
+        if (options.Diagnostics && f.RotationStatus != fieldRotation.Status)
+        {
+            f.RotationStatus = fieldRotation.Status;
+            log.Information("[WAYFINDER] 野外战斗循环 · {Status}", f.RotationStatus);
+        }
+    }
+
     private void CombatWait(FieldFight f, long now, string reason)
     {
         if (f.LastReason == reason && now < f.NextReason) return;
         f.LastReason = reason;
         f.NextReason = now + 4000;
+#if JOURNAL
+        if (now - f.Progress >= 3200)
+            WayJournal.Note("等待战斗进展", $"已等待 {(now - f.Progress) / 1000} 秒 选敌 {f.Borrowed} 普攻 {f.AutoAttack} 追击 {f.Pursuing}");
+#endif
         Note(reason);
         if (options.Diagnostics && now - f.Progress >= 3200)
             log.Information("[WAYFINDER] 战斗等待 {Reason}，无伤害进度 {Elapsed} 秒，已临时选敌 {Target}，已提交普攻 {Auto}，循环 {Active}。",
                 reason, (now - f.Progress) / 1000, f.Borrowed, f.AutoAttack, fieldRotation?.Active == true);
     }
 
+    // AETHER GHOST checks the loaded caller, the exact transition and
+    // manual ownership. The rotation remains paused until readback.
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private void WriteFieldTarget(FieldFight f, IGameObject? target, bool restore)
+    {
+        if (fieldWrite != null || !framework.IsInFrameworkUpdateThread || client.IsPvP || !client.IsLoggedIn ||
+            client.TerritoryType != f.Territory || objects.LocalPlayer?.EntityId != f.Player ||
+            combatTargets.SoftTarget != null || (restore ? !f.Borrowed : disposed || fight != f)) return;
+        var requested = target?.GameObjectId ?? 0;
+        if (restore && requested != 0 && requested != f.Previous) return;
+        var write = new FieldTargetWrite(f.Enemy, restore ? requested : f.Previous, restore);
+        if (!write.Matches(combatTargets.Target?.GameObjectId ?? 0, requested)) return;
+        fieldWrite = write;
+        try { combatTargets.Target = target; }
+        finally { fieldWrite = null; }
+    }
+
     private unsafe bool BindFieldTarget(IBattleNpc enemy, FieldFight f, long now)
     {
         var current = combatTargets.Target;
-        if (combatTargets.SoftTarget != null || !LiveEnemy(enemy) || enemy.GameObjectId != f.Enemy) return false;
+        if (combatTargets.SoftTarget != null || !StillEnemy(enemy, f) ||
+            f.Defending && !CanDefendAgainst(enemy, current)) return false;
         if (current?.GameObjectId == f.Enemy) return true;
         var ui = UIState.Instance();
         if (ui == null || !FieldCombatPolicy.CanBind(f.Borrowed, ui->WeaponState.AutoAttackState.IsAutoAttacking,
@@ -295,13 +458,17 @@ public sealed partial class Plugin
             return false;
         }
         f.Previous = current?.GameObjectId ?? 0;
-        combatTargets.Target = enemy;
+        WriteFieldTarget(f, enemy, restore: false);
         if (combatTargets.Target?.GameObjectId != f.Enemy)
         {
             CombatWait(f, now, "游戏尚未确认战斗目标，将重试。");
             return false;
         }
         f.Borrowed = true;
+#if JOURNAL
+        WayJournal.Note("战斗目标已回读确认");
+#endif
+        if (options.Diagnostics) log.Information("[WAYFINDER] 已核实临时战斗目标 {Base}，等待攻击条件。", enemy.BaseId);
         return true;
     }
 
@@ -313,6 +480,9 @@ public sealed partial class Plugin
             combatTargets.SoftTarget != null || ui->WeaponState.AutoAttackState.IsAutoAttacking ||
             now < f.NextAttack || manager->ActionQueued || manager->AreaTargetingActionId != 0) return;
         f.NextAttack = now + 1200;
+#if JOURNAL
+        WayJournal.Note("尝试开启普攻");
+#endif
         if (SetFieldAttack(ui, true)) f.AutoAttack = true;
         else CombatWait(f, now, "游戏暂未允许开启普攻，继续核对基础技能与循环。");
     }
@@ -328,7 +498,8 @@ public sealed partial class Plugin
         var manager = ActionManager.Instance();
         if (basic == 0 || manager == null || manager->ActionQueued || manager->AreaTargetingActionId != 0 ||
             manager->AnimationLock > 0 || combatTargets.SoftTarget != null ||
-            combatTargets.Target?.GameObjectId != f.Enemy || !LiveEnemy(enemy) ||
+            combatTargets.Target?.GameObjectId != f.Enemy ||
+            !StillEnemy(enemy, f) ||
             ActionManager.MemberFunctionPointers.UseAction == null ||
             ActionManager.MemberFunctionPointers.GetActionStatus == null ||
             ActionManager.MemberFunctionPointers.GetAdjustedActionId == null) return false;
@@ -341,14 +512,21 @@ public sealed partial class Plugin
         var status = manager->GetActionStatus(ActionType.Action, action, f.Enemy);
         if (status != 0)
         {
+#if JOURNAL
+            if (now - f.Progress >= 3500 && now >= f.NextReason)
+                WayJournal.Note("基础技能暂不可用", $"技能 {action} 状态 {status}");
+#endif
             if (options.Diagnostics && now - f.Progress >= 3500)
                 CombatWait(f, now, $"基础技能 {action} 暂不可用，游戏返回 {status}。");
             return false;
         }
         if (combatTargets.Target?.GameObjectId != f.Enemy ||
-            !manager->UseAction(ActionType.Action, action, f.Enemy)) return false;
+            !SendFieldAction(manager, ActionType.Action, action, f.Enemy)) return false;
         f.NextSkill = now + 2500;
         f.ArmedUntil = now + 500;
+#if JOURNAL
+        WayJournal.Note("单体技能已请求", $"技能 {action}");
+#endif
         Note($"已向核实的战斗目标请求单体技能 {action}，等待生效。");
         return true;
     }
@@ -363,14 +541,25 @@ public sealed partial class Plugin
         var manager = ActionManager.Instance();
         return manager != null && !manager->ActionQueued && manager->AreaTargetingActionId == 0 &&
             ActionManager.MemberFunctionPointers.UseAction != null &&
-            manager->UseAction(ActionType.GeneralAction, 1, 0xE0000000);
+            SendFieldAction(manager, ActionType.GeneralAction, 1, 0xE0000000);
+    }
+
+    private static unsafe bool SendFieldAction(ActionManager* manager, ActionType type, uint id, ulong target)
+    {
+#if JOURNAL
+        using var scope = PluginActionScope.Enter((uint)type, id);
+#endif
+        return manager->UseAction(type, id, target);
     }
 
     private bool FinishCombat(long now, string reason, bool engaged, bool defer = false)
     {
         if (fight == null) return false;
+#if JOURNAL
+        WayJournal.Note("结束本次应战", $"仍在战斗 {engaged} 暂放 {defer}");
+#endif
         ResetCombat(resetRotation: !engaged);
-        nextCombatScan = now + 450;
+        nextCombatScan = engaged ? now : now + 450;
         if (!defer && Executing && !recovery.Pending)
             Recover(reason, failure: false, interruptedRoute: true);
         return true;
@@ -388,15 +577,16 @@ public sealed partial class Plugin
         ride.Reset();
         try
         {
-            if (!client.IsLoggedIn || client.IsPvP || flags[ConditionFlag.BetweenAreas] || flags[ConditionFlag.BetweenAreas51] ||
+            if (!client.IsLoggedIn || client.IsPvP || ExecutionOwner != identity.ContentId ||
+                flags[ConditionFlag.BetweenAreas] || flags[ConditionFlag.BetweenAreas51] ||
                 f.Territory != client.TerritoryType || objects.LocalPlayer?.EntityId != f.Player ||
                 combatTargets.Target?.GameObjectId != f.Enemy) return;
             var ui = UIState.Instance();
             if (f.AutoAttack && ui != null && ui->WeaponState.AutoAttackState.IsAutoAttacking)
                 SetFieldAttack(ui, false);
             if (f.Borrowed && combatTargets.Target?.GameObjectId == f.Enemy)
-                combatTargets.Target = f.Previous != 0 && objects.SearchById(f.Previous) is { IsTargetable: true } prior
-                    ? prior : null;
+                WriteFieldTarget(f, f.Previous != 0 && objects.SearchById(f.Previous) is { IsTargetable: true } prior
+                    ? prior : null, restore: true);
         }
         catch (Exception e)
         {

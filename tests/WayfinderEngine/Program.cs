@@ -149,6 +149,7 @@ Expedition Submit()
     var exp = Start();
     Check(Step(exp, 1500).Intent == Intent.Wait, "到达先等候");
     Check(Step(exp, 2000).Intent == Intent.Use, "复核后首次交互");
+    exp.MarkRequested(2000);
     return exp;
 }
 
@@ -171,15 +172,18 @@ foreach (var m in new[] { RouteMode.Lead, RouteMode.OneStep, RouteMode.Continuou
         turn.Start(hand, 1, 132, RouteMode.Continuous, 1000);
         Decision At(long t) => turn.Tick(hand, 1, false, 132, actor.Position, [actor], t);
         Check(At(1500).Intent == Intent.Wait && At(2050).Intent == Intent.Use, "首次联系交付人");
+        turn.MarkRequested(2050);
         turn.ObserveResponse();
         if (submitted) turn.MarkSubmitted();
         turn.AfterDialogue(6500, false);
         Check(At(9500).Intent == Intent.Wait && At(10600).Intent == Intent.Wait, "已关闭的交付对话留出回执时间");
         Check(At(11200).Intent == (submitted ? Intent.Wait : Intent.Use), "仅未提交物品和奖励时重新找交付人");
         if (submitted) continue;
+        turn.MarkRequested(11200);
         turn.AfterDialogue(16000, true);
         Check(At(22500).Intent == Intent.Wait && At(24000).Intent == Intent.Wait &&
             At(24600).Intent == Intent.Use, "第二次未交付延长核对间隔");
+        turn.MarkRequested(24600);
         turn.AfterDialogue(30000, true);
         Check(At(40000).Intent == Intent.Wait && At(55000).Intent == Intent.Wait &&
             turn.Locked == null, "批量执行留给队列暂放，不无限重复联系");
@@ -257,6 +261,82 @@ foreach (var kind in new[] { GoalKind.Talk, GoalKind.TurnIn, GoalKind.Interact }
         Step(retry, 18300, position: npc.Position + Vector3.UnitX).Intent == Intent.Wait &&
         Step(retry, 18900, position: npc.Position + Vector3.UnitX).Intent == Intent.Use,
         "普通对话确无反馈，须先换位置再尝试");
+}
+
+{
+    var site = npc with { DataId = 2012000, Kind = GoalKind.Interact };
+    var near = npc.Position;
+    var requestRun = Start();
+    Decision Arrive(long time, ulong stamp = 1) =>
+        requestRun.Tick(q, stamp, false, 132, near, [site], time, reachable: _ => true);
+    Arrive(1500);
+    Check(Arrive(2100).Intent == Intent.Use && Arrive(2400).Intent == Intent.Watch, "准备交互期间不重发");
+    Arrive(2700, 2);
+    Arrive(3200, 2);
+    Check(Arrive(4000, 2).Intent == Intent.Wait && Arrive(4600, 2).Intent == Intent.Use,
+        "请求尚未发出，其他进度变化不应消耗场景物件");
+    requestRun = Start();
+    Arrive(1500);
+    Arrive(2100);
+    long tick = 2200;
+    foreach (var delay in new[] { 2500, 5000, 20000, 40000 })
+    {
+        requestRun.MarkRequested(tick);
+        Check(Arrive(tick + 12000).Intent == Intent.Watch, "已发请求仍需核实回执");
+        tick += 12100;
+        requestRun.NoResponse(tick, near);
+        tick += delay;
+        Check(Arrive(tick - 100).Intent == Intent.Wait, "普通物件无回执先等待核实进度");
+        if (delay <= 5000)
+        {
+            Check(Arrive(tick) is { Intent: Intent.Travel, Adjust: true }, "前两次无回执先换位，即便游戏报告当前可交互");
+            near = near == npc.Position ? npc.Position + Vector3.UnitX : npc.Position;
+        }
+        else Check(Arrive(tick).Intent == Intent.Wait, "多次失败降低频率，不在同一处反复绕圈");
+        Check(Arrive(tick + 200).Intent == Intent.Wait && Arrive(tick + 700).Intent == Intent.Use &&
+            requestRun.Steps == 0, "重新站稳后再交互，连续失败不永久跳过");
+        tick += 750;
+    }
+    requestRun.MarkRequested(tick);
+    requestRun.NoResponse(tick + 13000, near);
+    Arrive(tick + 13100, 2);
+    Arrive(tick + 13500, 2);
+    site = site with { ObjectId = site.ObjectId + 1 };
+    Check(requestRun.Steps == 1 && Arrive(tick + 14500, 2).Goal == null && Arrive(tick + 75000, 2).Goal == null,
+        "迟到的进度回执优先，原地点刷新对象不重复点");
+    var stillThere = site with { AllRequired = true, ProgressVerified = true };
+    Step(requestRun, tick + 77000, 2, [stillThere]);
+    Step(requestRun, tick + 81000, 2, [stillThere]);
+    Check(Step(requestRun, tick + 81600, 2, [stillThere]).Intent == Intent.Use,
+        "目标刷新并被实时名单确认为未完成时允许追加交互");
+    requestRun = Start();
+    var oldSite = site with { Alternatives = true };
+    var nextSite = oldSite with { ObjectId = 221, DataId = 2012100, Position = remote };
+    var group = new[] { oldSite, nextSite };
+    foreach (var start in new long[] { 1500, 17500 })
+    {
+        Step(requestRun, start, goals: group);
+        requestRun.Tick(q, 1, false, 132, near, group, start + 200);
+        Check(requestRun.Tick(q, 1, false, 132, near, group, start + 700).Intent == Intent.Use,
+            "连续核查同组第一件物品");
+        requestRun.MarkRequested(start + 700);
+        requestRun.NoResponse(start + 13000, npc.Position);
+        near = npc.Position + Vector3.UnitX;
+    }
+    Check(Step(requestRun, 36000, goals: group).Goal == nextSite, "两次无回应后优先尝试同组其他现场物件");
+    foreach (var guarded in new[] { site with { GateTo = 131 }, site with { EventItemId = 2000002 },
+        site with { Kind = GoalKind.TurnIn }, site })
+    {
+        site = guarded;
+        requestRun = Start();
+        Arrive(1500);
+        Arrive(2100);
+        requestRun.MarkRequested(2150);
+        if (Expedition.Repeatable(site)) requestRun.MarkSubmitted();
+        requestRun.NoResponse(15000, near);
+        Check(Arrive(18000).Intent == Intent.Watch && Arrive(48000).Intent == Intent.Wait &&
+            Arrive(51500).Goal == null, "换区、消耗道具、交付和已提交的请求不进入空反馈重试");
+    }
 }
 
 var e = new Expedition();
@@ -446,6 +526,13 @@ Check(trip.CheckRide(7000, false, false, false, false) == RideLeg.Wait &&
     trip.CheckRide(7400, false, false, false, false) == RideLeg.Walk && !trip.Walking, "落地后确认步行");
 trip.ContinueOnFoot();
 Check(trip.Walking && trip.Riding, "步行继续，不重复请求上马");
+var visits = new uint[] { 1045623, 1045624, 1045625 }.Select(id => npc with
+    { Territory = 135, Kind = GoalKind.Talk, DataId = id, ObjectId = 0, AllRequired = true, Confidence = 88, Marked = true }).ToArray();
+var searchRun = new Expedition { CrossZones = true };
+var searchQuest = new QuestEntry(70316, "情报", 2);
+searchRun.Start(searchQuest, 1, 134, RouteMode.Continuous, 1000);
+Check(searchRun.Tick(searchQuest, 1, false, 134, remote, visits, 1600) is
+    { Intent: Intent.Travel, Goal: { Territory: 135, DataId: 1045623 } }, "同一外区三位必访人物可以启动跨区行程");
 var hint = npc with { Kind = GoalKind.Special, Confidence = 65 };
 e = Start(RouteMode.Lead);
 Check(e.ForMode(RouteMode.Lead, [hint], 132, remote) == hint, "唯一特殊物品目标可仅带路");
@@ -529,6 +616,7 @@ for (var i = 0; i < 5; i++)
     Step(e, t, token, required);
     var action = Step(e, t + 500, token, required);
     Check(action.Intent == Intent.Use && visited.Add(action.Goal!.DataId), "全员对话只交互剩余对象");
+    e.MarkRequested(t + 500);
     Step(e, t + 700, token + 1, required);
     Step(e, t + 1100, token + 1, required);
 }

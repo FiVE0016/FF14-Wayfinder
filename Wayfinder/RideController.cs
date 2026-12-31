@@ -163,7 +163,9 @@ internal sealed unsafe class RideController(ICondition flags, IObjectTable objec
             flags[ConditionFlag.Jumping] || flags[ConditionFlag.Jumping61] || manager->AnimationLock > 0 ||
             Restricted || Transition || Mounted == mount || map->IsPlayerMoving)
             return Halt("检测到手动输入、动作或地面状态变化，未提交。");
-        var accepted = manager->UseAction(type, id, NoTarget);
+        bool accepted;
+        using (PluginActionScope.Enter((uint)type,id))
+            accepted = manager->UseAction(type, id, NoTarget);
         policy.Receipt(accepted);
         return accepted ? TravelState.Waiting : TravelState.Blocked;
     }

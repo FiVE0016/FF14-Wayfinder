@@ -2,7 +2,7 @@ using System.Numerics;
 
 namespace Wayfinder;
 
-internal enum Transport { Realm, Direct, Ride }
+internal enum Transport { Realm, Direct, Ride, Pathfinder }
 internal enum RideLeg { Ground, Wait, Walk, Flight }
 
 // A transfer is a lease on one quest step, never a general permission to change
@@ -102,7 +102,7 @@ internal class Passage(Transport mode, ulong character, ushort origin, Objective
         }
         if (area != LastArea)
         {
-            if (!CrossZone || Mode != Transport.Realm && area != Target.Territory)
+            if (!CrossZone || Mode is not (Transport.Realm or Transport.Pathfinder) && area != Target.Territory)
                 return Refuse("到达了行程之外的地图，未继续。");
             if (LastArea == Target.Territory || leftOrigin && area == startArea || ++Changes > 10)
                 return Refuse("换区路线出现回绕或经过地图过多，重新核对位置。");

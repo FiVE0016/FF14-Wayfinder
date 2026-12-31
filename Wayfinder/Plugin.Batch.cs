@@ -31,9 +31,8 @@ public sealed partial class Plugin
 
     private void StartBatch()
     {
-        if (run.Active || BatchActive || MapActive || disposed) return;
-        if (identity.ContentId == 0 || objects.LocalPlayer is not { } player ||
-            player.EntityId != owner || client.TerritoryType != zone)
+        if (Executing || disposed) return;
+        if (journalOwner == 0 || identity.ContentId != 0 && identity.ContentId != journalOwner)
         {
             hint = "等待当前角色和任务列表刷新。";
             hintUntil = Environment.TickCount64 + 4000;
@@ -51,13 +50,15 @@ public sealed partial class Plugin
 
     private void BeginBatch(IEnumerable<QuestEntry> items, bool map)
     {
-        var queue = new AcceptedBatch(identity.ContentId, items, map);
+        var candidates=items.ToArray();
+        var queue = new AcceptedBatch(map ? sweep?.Owner ?? 0 : journalOwner,
+            candidates.Where(item=>!SkipWeapon(item.Id)), map);
         if (queue.Total == 0)
         {
             if (map) MapBatchFinished([]);
             else
             {
-                hint = "当前筛选范围内没有已接任务。";
+                hint = candidates.Length==0 ? "当前筛选范围内没有已接任务。" : WeaponHint;
                 hintUntil = Environment.TickCount64 + 4000;
             }
             return;
@@ -67,6 +68,12 @@ public sealed partial class Plugin
         hintUntil = 0;
         deferredFollows.Clear();
         batch = queue;
+#if JOURNAL
+        WayJournal.Begin("开始任务列表", $"共 {queue.Total} 项");
+        WayJournal.Note("列表就绪", $"共 {queue.Total} 项 地图模式 {map}");
+        foreach(var item in candidates.Where(item=>SkipWeapon(item.Id)))
+            WayJournal.Note("跳过发光武器任务",$"任务 {item.Id}");
+#endif
         nextBatch = 0;
         Note($"开始连续执行列表内的 {queue.Total} 项已接任务。", queue.Current.Id);
     }
@@ -76,16 +83,28 @@ public sealed partial class Plugin
     private void FinishBatchItem(long now, bool completed, string reason)
     {
         if (batch is not { } queue) return;
+        if (!completed && queue.Launched && (run.ReceiptPending || UnsettledTravel || AvoidRebill))
+        {
+            // A different task would discard the interaction or transaction receipt.
+            // Keep this run intact until its own journal or transfer confirms progress.
+            if (!recovery.Pending && run.State != Journey.Recovering)
+                Recover("等待当前操作回执，保留任务。", uncertain: UnsettledTravel, failure: false);
+            return;
+        }
         var title = queue.Current.Name;
         if (run.Active)
         {
             ResetInputs();
-            run.Pause(reason, completed);
+            if (completed) run.Pause(reason, true);
+            else run.Cancel(reason); // the retry queue now owns this objective
         }
         var completedId = queue.Current.Id;
         handIns.Ignore(queue.Owner, completedId);
         checkedCompletion = run.Revision;
         queue.Finish(completed);
+#if JOURNAL
+        WayJournal.Note(completed ? "列表任务完成" : "任务保留待复核", $"任务 {completedId}", !completed);
+#endif
         Note($"{(completed ? "已完成" : "暂放")}「{title}」 · {reason}", completedId);
         if (completed && BeginFollow(queue.Owner, completedId, now)) return;
         ContinueBatch(now);
@@ -96,7 +115,19 @@ public sealed partial class Plugin
         if (batch is not { } queue) return;
         if (queue.Done)
         {
+            if (!queue.Map && queue.RetryDeferred())
+            {
+                nextBatch = now + 15000;
+#if JOURNAL
+                WayJournal.Note("列表保留待重试");
+#endif
+                Note("本轮还有未完成的任务，稍后自动复核剩余列表。");
+                return;
+            }
             batch = null;
+#if JOURNAL
+            WayJournal.Note("列表本轮结束", $"完成 {queue.Completed} 暂放 {queue.Deferred.Count}");
+#endif
             var summary = $"列表执行结束，已完成 {queue.Completed} 项，暂放 {queue.Deferred.Count} 项。";
             Note(summary);
             hint = summary;
@@ -116,7 +147,7 @@ public sealed partial class Plugin
         var current = identity.ContentId;
         if (current != 0 && current != queue.Owner)
         {
-            Stop("角色已更换，停止列表执行。");
+            Note("等待原角色返回，再继续任务列表。");
             return true;
         }
         if (!loading && (current == 0 || !client.IsLoggedIn || flags[ConditionFlag.LoggingOut] ||
@@ -193,6 +224,9 @@ public sealed partial class Plugin
 
     private void RouteFailure(long now, string reason, bool exhausted)
     {
+#if JOURNAL
+        WayJournal.Note("本段路线未完成", $"任务 {chosen} 类别 {WayJournal.Category(reason)} 路线尝试用尽 {exhausted}", true);
+#endif
         if (exhausted && !ride.Flying && !ride.Transition && !dialog.InEvent && !UnsettledTravel &&
             run.TryAnotherSite(goals, now))
         {

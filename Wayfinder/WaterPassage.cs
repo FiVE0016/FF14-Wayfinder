@@ -15,6 +15,10 @@ internal readonly record struct WaterPassage(Vector3 Surface, Vector3 Below)
     }
 
     internal bool Under(Vector3 point) => point.Y < Below.Y + 1.4f;
+    internal static bool Shore(Vector3 player, Vector3 probe, Vector3 floor) =>
+        float.IsFinite(Vector3.DistanceSquared(player, floor)) &&
+        floor.Y - player.Y is >= .3f and <= 4f && Vector3.DistanceSquared(player, floor) <= 10016 &&
+        Vector2.DistanceSquared(new(floor.X, floor.Z), new(probe.X, probe.Z)) <= .01f;
     internal Vector3 Approach(bool surfacing) => surfacing ? Below : Surface;
     internal bool Ready(Vector3 actor, bool surfacing)
     {

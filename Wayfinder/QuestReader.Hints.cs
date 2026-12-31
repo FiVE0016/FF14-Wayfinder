@@ -68,6 +68,7 @@ internal sealed unsafe partial class QuestReader
         if (pending.Length > 0 && pending.All(s => s.AllRequired))
         {
             var conflict = journal && map && !pending.Any(s => hints.Active.Contains(s.LevelId) && hints.Map.Contains(s.LevelId));
+            var useItem = sites.Any(s => s.EventItemId != 0);
             var verified = false;
             var remaining = hints.Counts is [var tally] && tally.Total == sites.Length ? tally.Total - tally.Completed : -1;
             // Completion on the entire group cannot be inferred from the absence of markers.
@@ -79,10 +80,16 @@ internal sealed unsafe partial class QuestReader
                 pending.Count(s => hints.Map.Contains(s.LevelId)) == remaining && marked.All(s => hints.Map.Contains(s.LevelId));
             if (variables.Length == 6 && sites.All(s => s.CompletionMask != 0))
             {
-                // Native GetQuestUI8AL reads the low nibble of the first variable.
+                // Mixed item / enemy steps may use UI8AH for the visible count
+                // and UI8AL as an independent veto on one object.
                 // GetQuestBitFlag8 indexes the final byte from the high bit down.
                 var flags = variables[5];
-                var completed = variables[0] & 15;
+                var low = variables[0] & 15;
+                var completed = sites[0].UpperCount ? variables[0] >> 4 : low;
+                if (useItem)
+                    conflict |= sites.Any(s => s.UpperCount != sites[0].UpperCount ||
+                        s.LowGate && low >= 1 && (flags & s.CompletionMask) == 0) ||
+                        hints.Counts.Any(t => t.Total != sites.Length || t.Completed != completed);
                 if (completed == sites.Count(s => (flags & s.CompletionMask) != 0))
                 {
                     pending = pending.Where(s => (flags & s.CompletionMask) == 0).ToArray();
@@ -93,16 +100,19 @@ internal sealed unsafe partial class QuestReader
                 }
                 else conflict = true;
             }
-            else if (completeSet)
+            else if (completeSet && (!useItem || sites.All(s => s.CompletionMask == 0)))
             {
                 pending = marked;
                 verified = true;
             }
             if (conflict)
                 return pending.Select(s => s with { Confidence = 45, Reason = "任务进度或标记不一致，等待刷新" }).ToArray();
+            if (useItem && !verified)
+                return pending.Select(s => s with { Kind = GoalKind.Special, EventItemId = 0,
+                    Confidence = 75, Reason = "等待任务计数和逐个地点的进度一致，再使用道具" }).ToArray();
             if (verified)
                 return pending.Select(s => s with { ProgressVerified = true,
-                    Reason = $"已核实{(s.Kind == GoalKind.Interact ? "调查" : "对话")}进度 {sites.Length - pending.Length}/{sites.Length}" }).ToArray();
+                    Reason = $"已核实{(useItem ? "使用道具" : s.Kind == GoalKind.Interact ? "调查" : "对话")}进度 {sites.Length - pending.Length}/{sites.Length}" }).ToArray();
             return pending;
         }
         if (journal) pending = pending.Where(s => hints.Active.Contains(s.LevelId)).ToArray();

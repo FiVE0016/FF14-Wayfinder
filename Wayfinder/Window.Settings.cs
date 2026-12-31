@@ -21,9 +21,7 @@ public sealed partial class Plugin
         new("允许骑乘", c => c.Mount ? 1 : 0, (c, v) => c.Mount = v != 0, 1),
         new("允许飞行", c => c.Flight ? 1 : 0, (c, v) => c.Flight = v != 0, 1),
         new("优先飞行", c => c.PreferFlight ? 1 : 0, (c, v) => c.PreferFlight = v != 0, 1),
-        new("隐藏时继续", c => c.KeepRunningWhenHidden ? 1 : 0, (c, v) => c.KeepRunningWhenHidden = v != 0, 1),
         new("过场自动处理", c => c.AutoHandleScenes ? 1 : 0, (c, v) => c.AutoHandleScenes = v != 0, 1),
-        new("仅插件内停止", c => c.PluginStopOnly ? 1 : 0, (c, v) => c.PluginStopOnly = v != 0, 1),
         new("系列任务接续", c => c.ContinueChain ? 1 : 0, (c, v) => c.ContinueChain = v != 0, 1),
         new("接取后立即开始", c => c.StartOnAccept ? 1 : 0, (c, v) => c.StartOnAccept = v != 0, 1),
         new("接取时快速跳过", c => c.SkipOnAccept ? 1 : 0, (c, v) => c.SkipOnAccept = v != 0, 1),
@@ -122,15 +120,16 @@ public sealed partial class Plugin
         Toggle("自动处理副本解锁菜单", options.AutoUnlockDuties, static (s,v) => s.AutoUnlockDuties = v,
             "主动与解锁 NPC 或终端交互后，按菜单顺序选择可用且尚未解锁的副本。游戏确认后才继续下一项。不会排本。普通对白翻页和剧情回答由上方两项控制，/wf stop 可停止。");
         Section("任务对话与剧情");
+        ImGui.BeginDisabled(Executing || acceptance.Active);
+        Toggle("暂时跳过发光武器任务", options.SkipWeaponQuests, static (s,v) => s.SkipWeaponQuests = v,
+            "跳过古武、黄道、元灵、义军、曼德维尔和幻境武器制作与强化。保留任务与进度，可查看或仅带路。关闭后恢复自动执行。");
+        ImGui.EndDisabled();
+        Toggle("执行期间自动关闭无关窗口", options.CloseTaskWindows, static (s,v) => s.CloseTaskWindows = v,
+            "清理挡路的游戏菜单、无关对话、交易和旧确认框。当前任务的接取、交付、答题与交通窗口仍按原流程处理。");
         ImGui.TextWrapped("手动处理剧情、交付或行程后，会自动核对任务再继续。批量执行遇到多次尝试仍做不了的任务，会暂放并做下一项。");
         Toggle("过场或界面隐藏时自动处理", options.AutoHandleScenes, static (s,v) => s.AutoHandleScenes = v,
             "主动执行时可从正在播放的过场开始。缺少事件编号也按下方选项处理。界面隐藏时接续可见对白，恢复后重新核对进度。");
-        Toggle("仅从插件内停止", options.PluginStopOnly, static (s,v) => s.PluginStopOnly = v,
-            "开启后关窗只隐藏。关闭时沿用下方的关窗设置。按 WASD 时暂让移动，松开后自动继续，打字不影响执行。点「停止执行」或输入 /wf stop 结束任务。");
-        ImGui.BeginDisabled(options.PluginStopOnly);
-        Toggle("关闭窗口后继续执行", options.KeepRunningWhenHidden || options.PluginStopOnly, static (s,v) => s.KeepRunningWhenHidden = v,
-            "开启后点右上角 × 只隐藏 WAYFINDER。输入 /wf 可重新打开，/wf stop 随时停止。关闭本项后点 × 会停止当前行程。");
-        ImGui.EndDisabled();
+        ImGui.TextWrapped(StopHelp);
         Toggle("接取任务后立刻开始做接取的任务", options.StartOnAccept, static (s,v) => s.StartOnAccept = v,
             "默认开启。待命时确认新接到一项普通任务，接取剧情结束后自动选中它并连续执行，沿用当前传送和费用设置。手动接取也生效，输入 /wf stop 可停止。");
         Toggle("完成后自动接取并继续同系列任务", options.ContinueChain, static (s,v) => s.ContinueChain = v,
@@ -150,7 +149,7 @@ public sealed partial class Plugin
         Toggle("自动跳过所有动画 CG", options.SkipCutscenes, static (s,v) => s.SkipCutscenes = v,
             "包含首次观看的剧情。只跳过当前任务中游戏允许跳过的片段，不可跳过时等待自然播放。不会处理已有的跳过窗口。");
         Toggle("自动选择选项", options.SelectOptions, static (s,v) => s.SelectOptions = v,
-            "选择唯一同名任务，或依据下方偏好选择已核对的剧情回答。无法判断、付费、交通或奖励相关选项请手动操作。");
+            "选择唯一同名任务或已核对的剧情回答。依据线索、回复偏好和本轮已尝试的选项作答。任务奖励另由自动交付设置控制。");
         ImGui.BeginDisabled(!options.SelectOptions && !options.FreeChoices);
         try
         {
@@ -169,13 +168,13 @@ public sealed partial class Plugin
                 }
                 finally { ImGui.EndCombo(); }
             }
-            Help("日常对话和任务共用此偏好。默认仅处理唯一选项。多项回答按国服剧本顺序取首项或末项，无剧本的明确提问按屏幕顺序。不判断谜题的正确答案。");
+            Help("日常对话和任务共用此偏好。仅唯一选项不会回答多选题。允许多项时，任务优先采用线索，其次按剧本或可见顺序选可用回答。同题经对白重问、已选项消失或禁用时，换用未试过的回答。");
         }
         finally { ImGui.EndDisabled(); }
 
         Section("野外战斗");
         Toggle("自动处理寻路途中遭遇的敌人", options.AutoEncounter, static (s,v) => s.AutoEncounter = v,
-            "骑行或飞行中优先继续赶路。无法脱离时应战正在攻击自己的敌人，脱战后重新核对路线。");
+            "骑行或飞行中优先继续赶路。击杀后若仍在战斗，继续应战正在攻击自己的敌人。脱战后按最新任务进度恢复行程。");
         Toggle("自动完成野外战斗任务", options.AutoFieldCombat, static (s,v) => s.AutoFieldCombat = v,
             "接近任务要求的战斗地点，核实目标后攻击。仅带路不接管战斗。");
         ImGui.SetNextItemWidth(em * 14);
@@ -263,6 +262,6 @@ public sealed partial class Plugin
             }
             finally { ImGui.EndCombo(); }
         }
-        Help("仅影响 WAYFINDER 发起的骑乘。可搜索当前角色已解锁坐骑。跟随导航设置时，MTR 沿用自身偏好，SPARROW、Navex 和 vnavmesh 地面行程使用随机坐骑。换角后如未解锁指定坐骑，本次使用随机坐骑。");
+        Help("仅影响 WAYFINDER 发起的骑乘。可搜索当前角色已解锁坐骑。跟随导航设置时，SPARROW 行程使用随机坐骑。换角后如未解锁指定坐骑，本次使用随机坐骑。");
     }
 }

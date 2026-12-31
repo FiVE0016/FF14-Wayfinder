@@ -141,6 +141,7 @@ public sealed partial class Plugin
         if (native == 0 && title.Length == 0 && speaker.Length == 0) return;
         var live = reader.Introduction(native, title, area, position, speaker);
         if (live is not {} intro) { nextAcceptance = now + 200; return; }
+        if (SkipWeapon(intro.Quest.Id)) { ForgetOffer(); return; }
         if (offerSession is { } session && session.Quest.Id != intro.Quest.Id)
         {
             session.Yield();
@@ -193,13 +194,15 @@ public sealed partial class Plugin
     private bool StartAccepted(long now, ushort area)
     {
         if (registeredStart.Quest == 0) return false;
-        if (!options.StartOnAccept || BatchActive || MapActive || registeredStart.Owner != identity.ContentId)
+        if (!options.StartOnAccept || BatchActive || MapActive || registeredStart.Owner != identity.ContentId ||
+            SkipWeapon(registeredStart.Quest))
         {
             registeredStart = default;
             acceptance.CancelStart();
             return false;
         }
         if (nav.ManualMovement || !WayNavigation.InputAvailable) { HoldAcceptance(now); return true; }
+        if(!acceptance.Active && CloseTaskWindows(now,registered:true)) return true;
         // Never start the journey in the middle of a reply, even if the
         // quest was registered before its last page was displayed.
         var free = !dialog.InEvent && !dialog.RecoveryWindow && !gui.GameUiHidden &&
@@ -289,6 +292,13 @@ public sealed partial class Plugin
             EndAcceptance();
             return;
         }
+        if (fresh && SkipWeapon(acceptance.Quest))
+        {
+            registeredStart=default;
+            acceptance.CancelStart();
+            EndAcceptance("已暂时排除发光武器任务。");
+            return;
+        }
         if (fresh && stoppedOffer == (identity.ContentId, acceptance.Quest))
         {
             stoppedOffer = default;
@@ -298,6 +308,9 @@ public sealed partial class Plugin
         }
         if (fresh)
         {
+#if JOURNAL
+            WayJournal.Note("接取已确认", $"任务 {acceptance.Quest} 阶段 {acceptance.Stage}");
+#endif
             startMissing = startReady = 0;
             registeredStart = acceptance.PendingStart == 0 ? default : (identity.ContentId, acceptance.PendingStart);
         }

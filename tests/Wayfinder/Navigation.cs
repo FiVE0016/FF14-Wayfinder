@@ -5,8 +5,54 @@ namespace Wayfinder.OfflineTests;
 
 internal static partial class Program
 {
+    private static void NavigationProgress()
+    {
+        Vector3 player = new(8, 3, 5), target = new(20, 3, 5);
+        var progress = new RouteProgress();
+        RouteStall Sample(long now, float x = 0, float y = 0, float z = 0, bool driving = true) =>
+            progress.Observe(player + new Vector3(x, y, z), target, now, driving);
+
+        Check(Sample(0) == RouteStall.None && Sample(750, .05f) == RouteStall.None &&
+            Sample(1499, -.05f) == RouteStall.None && Sample(1500) == RouteStall.Stationary,
+            "自有路线原地跑步和轻微抖动持续 1.5 秒才重算");
+        Check(Sample(1700, driving: false) == RouteStall.None && Sample(2600) == RouteStall.None &&
+            Sample(3300) == RouteStall.None && Sample(4200, driving: false) == RouteStall.None &&
+            Sample(4900) == RouteStall.None && Sample(6200) == RouteStall.None,
+            "规划、读条、换区、释放和采样中断不能跨帧累计卡住时间");
+        progress = default;
+        for (var i = 0; i <= 60; ++i)
+            Check(Sample(i * 250, x: .04f * i) == RouteStall.None, "缓慢向目标靠近不算卡住");
+        progress = default;
+        for (var i = 0; i <= 60; ++i)
+            Check(Sample(i * 250, z: .08f * i) == RouteStall.None, "绕路远离目标但持续移动不算卡住");
+        progress = default;
+        for (var i = 0; i <= 60; ++i)
+            Check(Sample(i * 250, y: .3f * i) == RouteStall.None, "垂直起飞与潜水按三维进度检查");
+        progress = default;
+        for (var i = 0; i < 18; ++i)
+            Check(Sample(i * 250, z: i % 2) == RouteStall.None, "短时往返先观察");
+        Check(Sample(4500) == RouteStall.Circling, "位置反复回摆但离目标并未更近，不能当作有效进展");
+        progress = default;
+        for (var i = 0; i <= 60; ++i)
+            Check(Sample(i * 250, x: i * .08f, z: i % 2) == RouteStall.None, "连续之字路线仍然接近目标");
+        progress = default;
+        for (var i = 0; i <= 50; ++i)
+            Check(Sample(i * 250, driving: false) == RouteStall.None, "长时间规划或其他人持有路线不产生误报");
+        Check(Sample(13000) == RouteStall.None && Sample(14000) == RouteStall.None &&
+            Sample(14500) == RouteStall.Stationary, "从实际移动阶段才开始计时");
+        Check(RouteProgress.SidePoint(player, target, 2.85f, 1, true) is { } first &&
+            RouteProgress.SidePoint(player, target, 2.85f, 2, true) is { } second &&
+            first.Y == target.Y && second.Y == target.Y && Vector3.Dot(first - target, second - target) < 0 &&
+            WayRoute.ValidPath([player, first], target, 2.85f) && WayRoute.ValidPath([player, second], target, 2.85f),
+            "两次重算从目标两侧接近，验证原目标和高度");
+        Check(RouteProgress.SidePoint(player, target, 1, 0, true) == null &&
+            RouteProgress.SidePoint(player, target, 1, 1, false) == null &&
+            RouteProgress.SidePoint(player, target, 1, 3, true) == null, "不修改首次、精确触发点和耗尽后的请求");
+    }
+
     private static void Navigation()
     {
+        NavigationProgress();
         var point = new Vector3(4, 3, 5);
         Check(WayRoute.Valid(point, point * 5, 4), "合法目标");
         Check(!WayRoute.Valid(point, new(float.NaN, 2, 3), 5), "拒绝非数值坐标");
@@ -179,8 +225,8 @@ internal static partial class Program
             "已到交互范围，无插件时仍可原生交互");
         var prompt = NavigationGuide.Missing(default, ground);
         Check(ground == NavigationNeed.Ground && prompt != null && prompt.Contains("卫月插件安装器") &&
-            prompt.Contains("Navex、vnavmesh 或 MappingTheRealm") && prompt.Contains("下载安装并启用"),
-            "同图无导航插件时说明如何任选一个安装");
+            prompt.Contains("SPARROW") && prompt.Contains("允许 WAYFINDER"),
+            "同图无导航插件时引导启用 SPARROW 和外部导航");
         Check(NavigationGuide.Need(goal, 129, point, true, true, false, false) == NavigationNeed.Direct &&
             direct == NavigationNeed.Direct && NavigationGuide.Missing(default, direct)?.Contains("直达水晶") == true &&
             NavigationGuide.Missing(vnav, direct) == null && NavigationGuide.Missing(vnav, ground) == null,
@@ -197,8 +243,10 @@ internal static partial class Program
         })
         {
             var message = NavigationGuide.Missing(default, need);
-            Check(message != null && message.Contains(label) && message.Contains("MappingTheRealm") &&
-                message.Contains("vnavmesh") && message.Contains("Navex") && NavigationGuide.Missing(nav, need) == null &&
+            Check(message != null && message.Contains(label) && message.Contains("SPARROW") &&
+                NavigationGuide.Missing(default, need, sparrowInstalled:true)?.Contains("SPARROW 已安装") == true &&
+                NavigationGuide.Missing(new(default, default, default, idle), need) == null &&
+                NavigationGuide.Missing(nav, need) == null &&
                 NavigationGuide.Missing(navex, need) == null && NavigationGuide.Missing(vnav, need) == null,
                 $"单装引擎不误报依赖，{label}");
         }
@@ -252,7 +300,20 @@ internal static partial class Program
             var gate = graph.Next(130, Vector3.Zero, steps, 20);
             Check(gate is { To: 141 } && steps[130] == 1 && !steps.ContainsKey(1224) &&
                 graph.Next(141, Vector3.Zero, steps, 20) == null, "本地地图解析有效，剔除副本及自循环");
+            var hint = (1, (uint)gate!.Value.To, gate.Value.Id, gate.Value.Approach, gate.Value.Point);
+            Check(graph.Next(130, Vector3.Zero, steps, 20, hint) == gate,
+                "国服双向出口可接收 SPARROW 建议");
             graph.Failed(gate!.Value, 20);
+            Check(graph.Next(130, Vector3.Zero, steps, 21, hint) != gate,
+                "SPARROW 建议不能绕过已失败出口");
+            var catalog = new TransportCatalog(files.Excel.GetSheet<Lumina.Excel.Sheets.TerritoryType>(),
+                files.Excel.GetSheet<Lumina.Excel.Sheets.ENpcBase>(), files.Excel.GetSheet<Lumina.Excel.Sheets.ChocoboTaxiStand>(),
+                files.Excel.GetSheet<Lumina.Excel.Sheets.Warp>());
+            Check(catalog.Load(p => files.GetFile<Lumina.Data.FileResource>(p)?.Data, 4096), "加载国服原生交通");
+            var boats = catalog.Routes.Where(r => !r.Taxi && r.Question.Contains("船")).ToArray();
+            Check(boats.Length != 0 && catalog.Routes.Any(r => r.Taxi && r.Cost > 0) &&
+                catalog.Routes.Any(r => r.From != r.To && !r.Taxi), "仅从游戏数据得到渡船、驿站及跨区交通");
+            Console.WriteLine($"国服原生交通 {catalog.Routes.Count} 段，其中明确乘船 {boats.Length} 段，驿站 {catalog.Routes.Count(r => r.Taxi)} 段。");
             Check(graph.Next(130, Vector3.Zero, graph.Distances(141, 22), 22) != gate &&
                 graph.Next(130, Vector3.Zero, graph.Distances(141, 130020), 130020) == gate, "出口失败后临时改道");
             var nextMap = new AetheryteQuote(9, 0, 130, default, 30, "中转", 1192, 10);

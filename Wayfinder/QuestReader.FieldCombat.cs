@@ -113,6 +113,7 @@ internal sealed unsafe partial class QuestReader
                     center = nearest;
             }
             return site with { Position = center, BaseId = 0, Kind = GoalKind.Fight, Confidence = 88,
+                RoamingHunt = spawns.Count == 0 && levels.GetRow(site.LevelId).Type == 51,
                 Alternatives = sites.Length > 1, Reason = "已核对当前阶段和本区讨伐目标" };
         }).ToArray();
     }

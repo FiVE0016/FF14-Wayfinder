@@ -8,9 +8,9 @@
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
+  <Import Project="../Wayfinder/QuestSources.props" />
   <ItemGroup>
     <Compile Include="../../Wayfinder/QuestCutscene*.cs" />
-    <Compile Include="../../Wayfinder/QuestAnswers.cs" />
     <Compile Include="../../Wayfinder/DailyCompatibility.cs" />
     <Reference Include="Dalamud" HintPath="$(DALAMUD_HOME)/Dalamud.dll" />
     <Reference Include="Lumina" HintPath="$(DALAMUD_HOME)/Lumina.dll" />

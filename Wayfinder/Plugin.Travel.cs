@@ -118,14 +118,30 @@ public sealed partial class Plugin
         internal long AtExit;
     }
 
-    // Native travel is composed of one verified leg at a time. In a party,
-    // build only a free walking route and do not even refresh teleport prices.
+    // Native travel is composed of one verified leg at a time. Never refresh
+    // ordinary teleport prices in a party. Personal transport is independent.
     private bool TryFieldRoute(Objective goal, long now, bool offer, bool canTeleport)
     {
-        if (goal.Territory == zone || !options.CrossZones || ride.InWater || ride.Transition ||
+        if (goal.Territory == zone || !options.CrossZones || ride.Transition ||
             ride.Restricted || identity.ContentId == 0 || nav.ManualMovement || crystals.ConfirmPending ||
             data.GetExcelSheet<TerritoryType>().GetRowOrDefault(goal.Territory)
                 is not { IsPvpZone: false, ContentFinderCondition.RowId: 0 }) return false;
+        if (ride.InWater)
+        {
+            // Never send a remote map's coordinates to the local movement
+            // engine. Surface, then seek dry ground before pricing travel.
+            if (!nav.NativeWater(now)) return false;
+            var diving = ride.Diving;
+            var anchor = diving ? position : nav.Shore(position, now);
+            if (anchor == null) return false;
+            var approach = new SpatialTrip(identity.ContentId, zone,
+                goal with { Territory = zone, Position = anchor.Value }, now, true)
+                { BeforeTransfer = true, Ground = !diving, Change = diving ? new DiveLeg(true) : null };
+            if (offer) { mapSpatial = approach; mapWait = now; }
+            else passage = approach;
+            Note(diving ? "先上浮，再核实跨区通路。" : "先游向附近地面，上岸后重新规划。");
+            return true;
+        }
         if (ride.Flying)
         {
             var start = new SpatialTrip(identity.ContentId, zone, goal with { Territory = zone, Position = position },
@@ -137,21 +153,26 @@ public sealed partial class Plugin
         }
         var fares = CurrentFares;
         var grouped = PartyTravel;
-        var useCrystals = canTeleport && fares.Teleport && !grouped;
+        var useCrystals = fares.NativeCrystals(canTeleport, grouped);
         var quotes = useCrystals ? crystals.Read() : [];
         var direct = DirectRoute.Select(quotes, goal, fares.Strategy);
         if (direct != null && (direct.Cost == 0 || fares.Strategy == FareMode.Fastest))
             return Transfer(direct);
 
+        // Ask early so SPARROW and the local verifier can both warm up
+        // incrementally. Continue with native data when the IPC is absent.
+        var hint = nav.SuggestedExit(zone, goal.Territory, now);
         fieldGates ??= new(data.GetExcelSheet<TerritoryType>());
         if (!fieldGates.Load(path => data.GetFile<Lumina.Data.FileResource>(path)?.Data))
         {
             Note("正在核对本地地图之间的免费出入口。");
             return true;
         }
-        if (TryTicket(goal, now, offer, directCost: direct?.Cost)) return true;
         var steps = fieldGates.Distances(goal.Territory, now);
-        if (fieldGates.Next(zone, position, steps, now) is { } exit)
+        var walking = fieldGates.Next(zone, position, steps, now, hint);
+        if (TryTicket(goal, now, offer, directCost: direct?.Cost,
+                verifiedWalk: hint.Status == 1 && walking?.Id == hint.Gate && walking?.To == hint.Next)) return true;
+        if (walking is { } exit)
         {
             var walk = new GateTrip(identity.ContentId, goal, exit, now);
             if (offer) { mapGate = walk; mapWait = now; }
@@ -237,7 +258,7 @@ public sealed partial class Plugin
             ride.Flying || ride.InWater || ride.Restricted || crystals.ConfirmPending || ferry.Occupied ||
             (ride.Mounted && ride.CurrentMount != 0 && ride.CurrentMount != leg.Mount) ||
             nav.ManualMovement || !nav.Inspect(now, out var realm, out var ground, out var snapshot) ||
-            !(realm || ground) || (leg.Fare != FareMode.FreeOnly && snapshot.Realm.State != LocalToolkit.NavigationState.Missing))
+            !(realm || ground) || (leg.Fare != FareMode.FreeOnly && !WayRoute.NativeTransfer(snapshot)))
         { Recover("直达水晶、费用策略或角色状态变化，未发起传送。"); return; }
         if (leg.Mount != 0)
         {
@@ -270,6 +291,7 @@ public sealed partial class Plugin
         internal long LandingSince, LastAction;
         internal int Adjustments;
         internal Vector3 Point = goal.Position;
+        internal Vector3? HuntPoint;
     }
 
     private bool TryLocalPath(Objective goal, long now, bool wet, bool flight, bool realm, bool offer)
@@ -305,6 +327,9 @@ public sealed partial class Plugin
             manager->GetActionStatus(type, 23, 0xE0000000) != 0) return;
         // The game decides whether a descent can start. Never infer touchdown
         // from a submitted action or try to dismount during the transition.
+#if JOURNAL
+        using var scope = PluginActionScope.Enter((uint)type, 23);
+#endif
         manager->UseAction(type, 23, 0xE0000000);
     }
 
@@ -317,10 +342,63 @@ public sealed partial class Plugin
         if (ChangeLayer(trip, now, offer)) return;
         var wet = trip.Water;
         var target = trip.Target;
+        if (wet && trip.BeforeTransfer && trip.Ground)
+        {
+            if (ride.Diving || ride.Flying) { Recover("水面状态变化，重新核对通路。"); return; }
+            if (!ride.InWater)
+            {
+                if (nav.Running || nav.GroundLeg) nav.StopForInteraction(now);
+                if (ReadyAfterStop(now)) FinishLocal();
+                return;
+            }
+            var swim = nav.Move(position, target.Position, .5f, now);
+            if (swim == TravelState.Arrived) Fail("已接近岸边，仍未确认离开水面，未请求交通。");
+            else if (swim == TravelState.Blocked && nav.Exhausted) Fail(nav.Status);
+            else if (swim == TravelState.Blocked) Recover(nav.Status);
+            else Note(nav.Status);
+            return;
+        }
+        if (!offer && !wet && !trip.BeforeTransfer && !trip.RealmLeg && target.RoamingHunt &&
+            !trip.Landing && trip.Adjustments == 0 && HuntApproach(target, now) is { } enemy)
+        {
+            // Keep the navigation endpoint fixed while the mob wanders.
+            // A closer confirmed mob may allow us to land earlier. Never
+            // replace the quest marker used for credit or target validation.
+            var nearby = FieldCombatPolicy.NearHunt(position, enemy);
+            if (trip.HuntPoint == null || nearby)
+            {
+                trip.HuntPoint = trip.Point = enemy;
+                if (nearby)
+                {
+                    trip.Landing = true;
+                    Note("已接近本阶段讨伐目标，结束本段飞行，落地后重新核实。");
+                }
+                else Note("已发现本阶段讨伐目标，按现场位置接近。");
+            }
+        }
+        if (!offer && !wet && !trip.BeforeTransfer && !trip.RealmLeg && !trip.Landing &&
+            trip.HuntPoint == null && trip.Adjustments == 0 && options.AutoFieldCombat && run.Mode != RouteMode.Lead &&
+            Expedition.AboveHuntMarker(target, zone, position) && !ride.InWater &&
+            selected != null && run.Current(selected, reader.ReadProgress(selected)))
+        {
+            trip.HuntPoint = trip.Point = position;
+            trip.Landing = true;
+            Note("已在讨伐区中心上方，按脚下地面降落并重新查找目标。");
+        }
+        if (trip.HuntPoint is { } point) target = target with { Position = point };
         if (trip.RealmLeg)
         {
             var leg = nav.CheckRoute(now, out var reason);
-            if (leg == TravelState.Moving) return;
+            if (leg == TravelState.Moving)
+            {
+                if (!nav.StopStalledLocalLeg(position, trip.Point, now, localMotion: true)) return;
+                trip.RealmLeg = false;
+                trip.RealmFailed = true;
+                trip.Landing = !wet && ride.Flying && WayRoute.NearLanding(position, target.Position);
+                trip.Ground = !wet && !ride.Flying;
+                Note("MTR 本区移动没有进展，等原路线释放后重新选择接近方向。");
+                return;
+            }
             if (leg == TravelState.Blocked && !nav.FailedRoute) { Recover(reason); return; }
             trip.RealmLeg = false;
             trip.RealmFailed = true;
@@ -477,10 +555,21 @@ public sealed partial class Plugin
         }
         var remote = goal.Territory != zone;
         if (remote && !options.CrossZones) { Recover("当前设置不允许自动换区，等待同图路线。"); return; }
+        // On foot, finish a short approach on the actual ground. Do not
+        // take off again because the quest marker's height is inaccurate.
+        if (!remote && goal.RoamingHunt && !ride.Flying && !ride.Mounted && !ride.Pending &&
+            HuntApproach(goal, now) is { } live && Vector3.DistanceSquared(position, live) <= 45 * 45)
+        {
+            var walk = nav.Move(position, live, 3f, now, approach: true);
+            if (walk == TravelState.Blocked) RouteFailure(now, nav.Status, nav.Exhausted);
+            else Note(walk == TravelState.Arrived ? "已靠近讨伐目标，复核可攻击状态。" : nav.Status);
+            return;
+        }
         var continuingRide = initialMount != 0 && ride.CurrentMount == initialMount;
         var distance = Vector3.Distance(position, goal.Position);
         var layer = !remote && !nav.Running ? nav.Layer(zone, goal.Position, now) : WaterLayer.Unknown;
         var wet = WaterRouting.NeedsGraph(ride.InWater, layer);
+        if (TryPathfinder(goal, now, distance, wet, offer: false)) return;
         if (ride.InWater && nav.Running)
         {
             nav.StopForInteraction(now);
@@ -501,18 +590,25 @@ public sealed partial class Plugin
             if (!nav.Inspect(now, out var realm, out var ground, out var state))
             {
                 Recover(state.Yield ? "已有导航、暂停或接口状态不明，未接管移动。" :
-                    "无法核实行程接口，请检查 MappingTheRealm 的兼容性和导航状态。");
+                    "无法核实行程接口，请检查 SPARROW 的外部导航权限和导航状态。");
                 return;
             }
 
             if (!realm && ground && (cityCandidate || remote) && BeginCity(goal, now, offer: false)) return;
-            // A mismatched MTR installation can still leave local ground paths
-            // usable. It must not silently bypass full cross-zone fare comparison.
+            // SPARROW uses native transport even if an idle MTR is installed.
+            // With older providers retain the incompatible-MTR fare guard.
             if (!realm && remote && ground &&
-                TryFieldRoute(goal, now, false, state.Realm.State == LocalToolkit.NavigationState.Missing)) return;
-            if (!realm && remote && state.Realm.State != LocalToolkit.NavigationState.Missing)
+                TryFieldRoute(goal, now, false, WayRoute.NativeTransfer(state))) return;
+            if (!realm && remote && !WayRoute.NativeTransfer(state))
             { Recover("当前无法核实跨区接口，也未找到可用免费出口。"); return; }
             if (!remote && TryLocalPath(goal, now, wet, preferFlight, realm, false)) return;
+            // MTR or a ground-only ride can be the only local provider.
+            // Change only its local destination, never the expedition lock.
+            if (!remote && !wet && HuntApproach(goal, now) is { } approach)
+            {
+                goal = goal with { Position = approach };
+                distance = Vector3.Distance(position, approach);
+            }
             if (!remote && !realm && ground && !wet && distance >= LongLeg && TryTicket(goal, now, false)) return;
             if (WayRoute.UseGroundRide(realm, remote, wet, ride.Flying, continuingRide, ride.Stable))
             {
@@ -718,6 +814,9 @@ public sealed partial class Plugin
 
         zone = area;
         position = actor.Position;
+#if JOURNAL
+        WayJournal.Frame(now, zone, position, run.State, trip.Target);
+#endif
         owner = actor.EntityId;
         var destination = area == trip.Target.Territory;
         if (trip.ReplanForParty)
@@ -892,6 +991,30 @@ public sealed partial class Plugin
                 {
                     trip.SeenMount = options.Mount && !taxi && ride.Mounted;
                     if (WatchFerry(trip, now)) return;
+                    var localMotion = destination && !trip.CrossZone && !trip.CityNetwork && !trip.MayCharge &&
+                        !trip.FerryUsed && !taxi && !ride.Transition && !actor.IsCasting && !ferry.Occupied &&
+                        !crystals.ConfirmPending && !dialog.InEvent && !dialog.RecoveryWindow;
+                    if (localMotion && !ride.Mounted && !ride.Flying && !ride.InWater &&
+                        run.Mode != RouteMode.Lead && Expedition.CanAct(trip.Target, area) && dialog.CanReach(trip.Target))
+                    {
+                        nav.StopForInteraction(now);
+                        if (ReadyAfterStop(now)) Resume(now);
+                        return;
+                    }
+                    if (nav.StopStalledLocalLeg(position, trip.Target.Position, now, localMotion))
+                    {
+                        if (ride.Flying || ride.InWater || swimmingRoute)
+                            passage = new SpatialTrip(journeyOwner, area, trip.Target, now, ride.InWater || swimmingRoute,
+                                failedRealm: true) { Riding = ride.Mounted,
+                                Landing = ride.Flying && WayRoute.NearLanding(position, trip.Target.Position) };
+                        else
+                        {
+                            passage = new(Transport.Ride, journeyOwner, area, trip.Target, now) { Riding = ride.Mounted };
+                            if (!ride.Mounted) passage.ContinueOnFoot();
+                        }
+                        Note("MTR 本区行程没有进展，释放后从当前位置换方向继续，不重复传送。");
+                        return;
+                    }
                     // Keep transport, flight, water and paid route comparison with MTR.
                     // Once safely on foot in the destination, hand the final walk
                     // back to the preferred engine. Never resubmit a cross-zone leg.
@@ -1019,7 +1142,7 @@ public sealed partial class Plugin
                 if (TryLocalPath(trip.Target, now, false, true, false, false)) return false;
                 if (!nav.Launch(trip.Target, true, FareMode.FreeOnly, true, true, false, now))
                 {
-                    Note("MTR 飞行接口暂不可用，落地后自动继续地面寻路。");
+                    Note("飞行导航暂不可用，落地后自动继续地面寻路。");
                     return false;
                 }
                 passage = new(Transport.Realm, journeyOwner, zone, trip.Target, now)

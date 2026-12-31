@@ -146,7 +146,8 @@ internal sealed class FieldGates
         return steps;
     }
 
-    internal Exit? Next(ushort area, Vector3 position, Dictionary<ushort, int> steps, long now)
+    internal Exit? Next(ushort area, Vector3 position, Dictionary<ushort, int> steps, long now,
+        (int Status, uint Next, uint Gate, Vector3 Approach, Vector3 Point) hint = default)
     {
         if (!gates.TryGetValue(area, out var candidates) || !steps.TryGetValue(area, out var n) ||
             n == 0 || !Expedition.Valid(position)) return null;
@@ -157,6 +158,11 @@ internal sealed class FieldGates
             if (!steps.TryGetValue(gate.To, out var remaining) || remaining >= n ||
                 failed.GetValueOrDefault((area, gate.Id)) > now || !gates.TryGetValue(gate.To, out var reverse) ||
                 !reverse.Any(r => r.To == area && r.Return == gate.Arrival && r.Arrival == gate.Return)) continue;
+            // Use SPARROW's first hop only after verifying the reciprocal
+            // gate, decreasing distance, failure blacklist and both anchors.
+            if (hint.Status == 1 && hint.Next == gate.To && hint.Gate == gate.Id &&
+                Vector3.DistanceSquared(hint.Approach, gate.Approach) <= .01f &&
+                Vector3.DistanceSquared(hint.Point, gate.Point) <= .01f) return gate;
             var score = Vector3.DistanceSquared(position, gate.Approach);
             if (score >= best) continue;
             result = gate;

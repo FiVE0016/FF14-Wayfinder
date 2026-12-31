@@ -7,16 +7,20 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>Wayfinder</AssemblyName>
     <RootNamespace>Wayfinder</RootNamespace>
-    <Version>1.0.0.48</Version>
-    <AssemblyVersion>1.0.0.48</AssemblyVersion>
-    <FileVersion>1.0.0.48</FileVersion>
+    <Version>1.0.0.66</Version>
+    <AssemblyVersion>1.0.0.66</AssemblyVersion>
+    <FileVersion>1.0.0.66</FileVersion>
+    <DefineConstants>$(DefineConstants);JOURNAL</DefineConstants>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../JourneyJournal.cs" Link="Shared/JourneyJournal.cs" />
+    <Compile Include="../PluginActionScope.cs" Link="Shared/PluginActionScope.cs" />
+    <Compile Include="../FieldMovementGuard.cs;../TargetHarmonyPatch.cs;../ReloadBridge.cs;../PluginCompatibility.cs;../VerifiedPluginMethods.cs;../BossRebornMethods.cs;../BossProvider.cs" LinkBase="Shared" />
     <Compile Include="../RotationSolverLink.cs;../UiAppearance.cs;../RecommendedPreset.cs;../TravelActivity.cs;../LicenseAcceptance.cs;../LicenseGate.cs" LinkBase="Shared" />
     <EmbeddedResource Include="../LICENSE" LogicalName="LocalToolkit.License" WithCulture="false" />
-    <Compile Include="../NavigationPolicy.cs;../NavexNavigation.cs;../VnavNavigation.cs;../RealmNavigation.cs" LinkBase="Shared" />
+    <Compile Include="../NavigationPolicy.cs;../PathfinderTravel.cs;../NavexNavigation.cs;../VnavNavigation.cs;../RealmNavigation.cs" LinkBase="Shared" />
     <EmbeddedResource Include="images/icon.png" LogicalName="Wayfinder.Compass.png" />
     <None Include="images/icon.png" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Wayfinder.json" CopyToOutputDirectory="PreserveNewest" />

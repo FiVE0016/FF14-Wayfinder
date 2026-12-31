@@ -206,14 +206,28 @@ internal sealed class QuestDialogue
 }
 
 // Group by contiguous rows. Q1 may be reused and the A suffix is not an answer index.
-internal sealed class QuestAnswers
+internal sealed partial class QuestAnswers
 {
-    private readonly List<(int Row, string Question, List<string> Labels)> groups = [];
+    private sealed class Group(int row, string key, string question)
+    {
+        internal readonly int Row = row;
+        internal readonly string Key = key;
+        internal readonly List<string> Keys = [];
+        internal readonly string Question = question;
+        internal readonly List<string> Labels = [];
+        internal readonly Dictionary<string, int> Feedback = new(StringComparer.Ordinal);
+        internal bool Static = true;
+        internal bool Finished;
+        internal int Clue = -1;
+    }
+
+    private readonly List<Group> groups = [];
     private int rows;
-    private List<string>? current;
+    private Group? current;
+    private Group? preceding;
     private readonly HashSet<int> nonLiteral = [];
 
-    internal void Read(string key, string text, bool literal = true)
+    internal void Read(string key, string text, bool literal = true, bool layoutOnly = false)
     {
         var parts = key.Split('_');
         var row = rows++;
@@ -222,16 +236,26 @@ internal sealed class QuestAnswers
         var code = token.Length >= 2 && uint.TryParse(token.AsSpan(1), out _) ? token[0] : '\0';
         if (code == 'A' && current != null)
         {
-            current.Add(text);
+            current.Keys.Add(key);
+            current.Labels.Add(text);
+            current.Static &= literal || layoutOnly;
             return;
         }
+        if (current != null) FinishQuestion(current);
         current = null;
+        if (code == 'Q') preceding = null;
+        else if (code != 'A' && (literal || layoutOnly) && key.StartsWith("TEXT_", StringComparison.Ordinal))
+        {
+            if (token is not ("" or "SEQ" or "TODO")) ReadEvidence(text);
+            else if (key.Contains("_SEQ_", StringComparison.Ordinal) || key.Contains("_TODO_", StringComparison.Ordinal))
+                ReadClues(text, journal: true);
+        }
         // The Q/A structure belongs to the sheet for this quest. Its author
         // can phrase a question freely. Match still requires the complete
         // contiguous answer group and rejects duplicate groups.
         if (code == 'Q' && (ScriptPrompt(text) || Narrative(text)))
         {
-            groups.Add((row, text, current = []));
+            groups.Add(preceding = current = new(row, key, text) { Static = literal || layoutOnly });
             if (!literal) nonLiteral.Add(row);
         }
     }
@@ -293,7 +317,7 @@ internal sealed class QuestAnswers
 
     internal static bool Operation(string text) => Operations.Any(text.Contains) || text.StartsWith('给') && (text.Contains("几个") || text.Contains("多少"));
 
-    internal static bool ScriptPrompt(string text) => StoryPrompt(text) ||
+    internal static bool ScriptPrompt(string text) => StoryPrompt(text) || CodePrompt(text) ||
         !string.IsNullOrWhiteSpace(text) && text.Length <= 512 && !Sensitive(text) &&
         !Operation(text) && (text.EndsWith('？') || text.EndsWith('?'));
 
@@ -335,11 +359,12 @@ internal sealed class QuestAnswers
         return preference == 2 ? names.Length - 1 : 0;
     }
 
-    internal readonly record struct Reply(int Question, int Start);
-    private readonly HashSet<int> submitted = [];
+    internal readonly record struct Reply(int Question, int Start, int Answer = -1, int Attempt = 0, bool FromClue = false);
+    private readonly HashSet<(int Question, int Attempt)> submitted = [];
 
     // A popup can be rebuilt in a different order after the callback.
-    internal bool Reserve(Reply reply) => submitted.Add(reply.Question);
+    internal bool Reserve(Reply reply) => submitted.Add((reply.Question, reply.Attempt));
+    internal void Release(Reply reply) => submitted.Remove((reply.Question, reply.Attempt));
 
     // Map the player's preference back to an actual enabled row. Only a
     // complete, unique group from this quest is evidence for a story reply.
@@ -350,7 +375,7 @@ internal sealed class QuestAnswers
     {
         reply = null;
         if (preference is < 0 or > 2 || values.Length is < 1 or > 16 || preference == 0 && values.Length != 1 ||
-            values.Any(v => string.IsNullOrWhiteSpace(v) || v.Length > 256 || Sensitive(v)) ||
+            values.Any(v => string.IsNullOrWhiteSpace(v) || v.Length > 256 || Sensitive(v) && v != "取消") ||
             values.Distinct(StringComparer.Ordinal).Count() != values.Length) return -1;
         var found = -1;
         Reply? matched = null;
@@ -362,8 +387,16 @@ internal sealed class QuestAnswers
             if (!StoryPrompt(group.Question) && labels.Any(Operation)) return -1;
             // An identical group elsewhere in this quest is still ambiguous.
             if (found >= 0 || questionRow.HasValue && questionRow.Value != group.Row) return -1;
-            found = Array.IndexOf(values, preference == 2 ? labels[^1] : labels[0]);
-            matched = new(group.Row, group.Row + labels.Count + 1);
+            if (group == current) FinishQuestion(group);
+            if (group.Clue < 0 && labels.Count == 3 && QuizAllowed(group, provenDialogue: true)) CheckBranches();
+            var hint = group.Clue >= 0;
+            // Some code-word menus include a cancel row. Only allow a proven
+            // non-cancel answer to an explicit code-word question.
+            if ((CodePrompt(group.Question) || values.Contains("取消")) &&
+                !(hint && CodeWord(group.Question) && labels[group.Clue] != "取消")) return -1;
+            var index = hint ? group.Clue : preference == 2 ? labels.Count - 1 : 0;
+            found = Array.IndexOf(values, labels[index]);
+            matched = new(group.Row, group.Row + labels.Count + 1, index, FromClue: hint);
         }
         reply = matched;
         return found;

@@ -21,6 +21,16 @@ internal static partial class Program
         Check(Pick([other, money, gear]) == 2 && Pick([other, money]) == 1 &&
             Pick([other, other]) == 0 && Pick([gear, gear]) == 0, "装备优先，其次货币，同类按原顺序");
         var owned = gear with { OwnedUnique = true };
+        var pending = new Selection(70712, 101, 38, 1000, 4);
+        Check(pending.Matches(70712, 101, 38) && !pending.Matches(70713, 101, 38) &&
+            !pending.Matches(70712, 102, 38) && !pending.Matches(70712, 101, 39) &&
+            !pending.Another(6999, true, false) && !pending.Another(7000, true, true) &&
+            !pending.Another(8000, false, false) && pending.Another(7000, true, false) &&
+            !new Selection(70712, 101, 38, 1000, 0).Another(7000, true, false),
+            "奖励需同任务窗口职业，等待游戏启用按钮，不覆盖既有选择");
+        Check(Pick([other, money, gear], pending.Tried) == 1 && Pick([other, money, gear], 6) == 0 &&
+            Pick([other, money, gear], 7) < 0 && Pick([owned, money, gear], 6) < 0,
+            "奖励跳过无事件或未生效的候选，不偏移原槽，不重选唯一物品");
         Check(Pick([owned, money]) == 1 && Pick([owned]) == -1 &&
             Pick([]) == -1 && Pick([gear, default]) == -1 && Pick([gear, gear, gear, gear, gear, gear]) == -1,
             "排除已持有唯一物品、空槽和越界候选");

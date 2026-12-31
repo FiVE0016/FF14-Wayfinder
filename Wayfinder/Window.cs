@@ -105,17 +105,13 @@ public sealed partial class Plugin
             return;
         }
         finally { ImGui.PopStyleVar(6); ImGui.PopStyleColor(Palette.Length); }
-        if (!open && Executing)
-        {
-            if (options.PluginStopOnly || options.KeepRunningWhenHidden) HideWindow();
-            else Stop("已关闭窗口，本次操作停止。");
-        }
+        if (!open && Executing) HideWindow();
     }
 
     private void HideWindow()
     {
         open = false;
-        if (Executing) Note("已隐藏窗口，任务继续。输入 /wf 重新打开，/wf stop 停止。");
+        if (Executing) Note($"已隐藏窗口，任务继续。输入 {ChatCommand} 重新打开，{ChatCommand} stop 停止。");
     }
 
     private void PageBody(float em, float width, float height)
@@ -228,6 +224,7 @@ public sealed partial class Plugin
         }
         if (context.Length != 0) return context;
         if (run.Active) return run.Status;
+        if (SkipWeapon(selected.Id)) return WeaponHint;
         if (run.ForMode(RouteMode.Continuous, goals, zone, position) == null)
             return "可以启动，自动接续剧情并查找目标。";
         return $"已选 · {selected.Name}    {run.Status}";
@@ -245,7 +242,7 @@ public sealed partial class Plugin
             }
             hintUntil = 0;
             Start(mode);
-            if (!run.Active)
+            if (!run.Active && hintUntil==0)
             {
                 hint = run.Status;
                 hintUntil = Environment.TickCount64 + 5000;
@@ -285,7 +282,8 @@ public sealed partial class Plugin
                 ImGui.PushID((int)q.Id);
                 try
                 {
-                    if (ImGui.Selectable(q.Name, chosen == q.Id, ImGuiSelectableFlags.None, new Vector2(0, ImGui.GetFontSize() * 1.37f))) Select(q.Id);
+                    var label=SkipWeapon(q.Id)?q.Name+"  ·  已跳过":q.Name;
+                    if (ImGui.Selectable(label, chosen == q.Id, ImGuiSelectableFlags.None, new Vector2(0, ImGui.GetFontSize() * 1.37f))) Select(q.Id);
                     if (chosen == q.Id)
                     {
                         var min = ImGui.GetItemRectMin();
@@ -317,7 +315,7 @@ public sealed partial class Plugin
             finally { ImGui.PopStyleColor(); }
         }
         if (run.Active && lastEvent.Length > 0 && lastEvent != run.Status) ImGui.TextWrapped(lastEvent);
-        Section("下一步", "仅带路到目标附近。单步执行到首次确认进度变化。连续执行可自动接续后续任务。传送和换区不消耗单步次数。" + StopHelp + "点 × 默认只隐藏窗口，已被游戏接受的传送可能仍会完成。");
+        Section("下一步", "仅带路到目标附近。单步执行到首次确认进度变化。连续执行可自动接续后续任务。传送和换区不消耗单步次数。" + StopHelp + "已被游戏接受的传送可能仍会完成。");
         var standard = run.ForMode(RouteMode.Continuous, goals, zone, position);
         if (!run.Active && standard != null && !Expedition.CanAct(standard, standard.Territory))
             ImGui.TextColored(Gold, "连续执行会先到标记处，等任务进度更新后继续。");
@@ -352,16 +350,18 @@ public sealed partial class Plugin
         if (ImGui.Button("调整设置", new Vector2(7 * ImGui.GetFontSize(),0))) page = View.Settings;
     }
 
+    private string ChatCommand => alias ? "/wf" : "/wayfinder";
     private void StopButton(float em, float width)
     {
         ImGui.PushStyleColor(ImGuiCol.Button, UiPaint.Color(UiPart.Button, new(.45f,.16f,.24f,1)));
-        try { if (ImGui.Button("停止执行  /wf stop", new Vector2(width, 2.1f * em))) Stop("手动停止。"); }
+        try
+        {
+            if (ImGui.Button("停止执行", new Vector2(width, 2.1f * em))) Stop("已手动停止。");
+        }
         finally { ImGui.PopStyleColor(); }
     }
 
-    private string StopHelp => options.PluginStopOnly
-        ? "已开启仅从插件内停止。点击停止执行或输入 /wf stop 可停止。"
-        : "按 WASD 只暂时让出移动，打字不影响任务。点停止执行或输入 /wf stop 可停止。";
+    private string StopHelp => $"关窗只隐藏，手动移动时暂时让出控制。点击「停止执行」或输入 {ChatCommand} stop 可停止当前行程并清除待恢复计划。";
 
     private void Records()
     {
@@ -371,7 +371,7 @@ public sealed partial class Plugin
         Section("使用说明");
         ImGui.TextWrapped("已接任务支持按搜索结果批量执行。「当前地图」按接取地统计，自动执行覆盖整张地图，不受浏览筛选影响。");
         ImGui.TextWrapped("选择一项已接任务，查看地点和判断依据。「仅带路」到达后停止，「单步执行」推进一次任务进度，「连续执行」可自动接续后续任务。");
-        ImGui.TextWrapped("查看任务、在目标旁交互无需寻路插件。同图移动优先使用已加载且允许外部控制的 SPARROW。也可在卫月插件安装器中任选 Navex、vnavmesh 或 MappingTheRealm（MTR）。路线失败时会检查其他可用导航，手动取消时不切换。");
+        ImGui.TextWrapped("查看任务、在目标旁交互无需寻路插件。普通地点优先使用探路者，跨区委托探路者需允许传送和付费且未组队。近距离调整、水面和战斗等仍可使用 SPARROW。手动取消时不切换导航。");
         ImGui.TextWrapped("同区可骑乘、飞行或走免费都市传送网。跨区会核对费用、队伍、直达水晶和可用出口。特殊水域、渡船和驿站受当前导航能力与地图限制。野外遇敌和任务战斗可在设置中分别开关。");
         ImGui.TextWrapped("进度以游戏任务日志为准。接取后默认自动连续执行，可在设置中关闭。" + StopHelp + "已提交的操作仍可能完成。");
         ImGui.TextWrapped(alias ? "/wf 打开任务，/wf settings 打开设置，/wf stop 停止。" : "请使用 /wayfinder、/wayfinder settings 或 /wayfinder stop。");
@@ -401,7 +401,7 @@ public sealed partial class Plugin
                 {
                     var ferryEnabled = prefs.FerryFallback;
                     if (Switch("渡船异常自动接续", ref ferryEnabled)) { prefs.FerryFallback = ferryEnabled; Save(prefs); }
-                    Help("仅限允许付费的本次跨区行程。MTR 未认出船票时，接续本次新弹出的原票。登船超时或停滞时，等导航释放后再联系船员。核对航线、船员、目的地、票价和余额，每张票最多确认一次。旧窗口、手动操作或报价变化时不付款。");
+                    Help("此项仅补救 MappingTheRealm（MTR）的异常船票。SPARROW 带路时，WAYFINDER 直接核对船员、目的地、票价和余额。每张票最多确认一次。旧窗口、手动操作或报价变化时不付款。");
                 }
                 finally { ImGui.EndDisabled(); }
                 ImGui.SetNextItemWidth(ImGui.GetFontSize() * 8);
@@ -415,7 +415,7 @@ public sealed partial class Plugin
                     }
                     finally { ImGui.EndCombo(); }
                 }
-                Help("最短耗时按 MTR 的时间估算选路。最低费用优先免费，可支付时再比较费用。禁止付费只用零金币直达水晶或免费通道，禁用付费驿站和渡船。前两项可能直接扣费。");
+                Help("最短耗时优先直达水晶，再看可用交通。最低费用优先免费，可支付时再比较费用。禁止付费只用零金币水晶或免费通道，禁用付费驿站和渡船。前两项可能直接扣费。组队时不用大水晶传送。");
             }
             finally { ImGui.EndDisabled(); }
         }
@@ -430,7 +430,7 @@ public sealed partial class Plugin
             MountPicker();
             var flight = prefs.Flight;
             if (Switch("允许飞行", ref flight)) { prefs.Flight = flight; Save(prefs); }
-            Help("在已解锁飞行的区域，根据 SPARROW、Navex、vnavmesh 和 MappingTheRealm 当前可用的三维路线飞行。目标旁无法降落时尝试附近落点。手动停止后不会在空中强制下马。");
+            Help("探路者自行规划骑乘和飞行。SPARROW 在已解锁飞行的区域优先尝试飞行，目标旁无法降落时尝试附近落点。手动停止后不会在空中强制下马。");
             ImGui.BeginDisabled(!flight);
             try
             {
