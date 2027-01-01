@@ -86,6 +86,7 @@ internal sealed unsafe partial class QuestReader(IDataManager data, IObjectTable
         {
             cachedRow = data.GetExcelSheet<Quest>().GetRowOrDefault(quest.Id);
             cachedSites = [];
+            EmoteIssue = null;
             entrance = null;
             if (cachedRow is { } row)
             {
@@ -95,23 +96,27 @@ internal sealed unsafe partial class QuestReader(IDataManager data, IObjectTable
                     id => data.GetExcelSheet<ENpcResident>().GetRowOrDefault(id)?.Singular.ToString(),
                     id => data.GetExcelSheet<EObjName>().GetRowOrDefault(id)?.Singular.ToString(),
                     ReadLayout, name => data.GetFile(name)?.Data, out entrance);
+                ResolveEmote(row, quest.Sequence);
             }
             cached = (quest.Id, quest.Sequence);
             // The first read after loading can miss a layout or a quest resource.
             // Re-read incomplete static evidence slowly. Live progress is never cached.
-            retrySitesAt = cachedSites.Length == 0 || cachedSites.Any(s =>
-                s.Confidence < 80 || (s.AllRequired || s.RewardItemId != 0) && s.CompletionMask == 0) ? now + 6000 : long.MaxValue;
+            retrySitesAt = EmoteIssue != null || cachedSites.Length == 0 || cachedSites.Any(s =>
+                s.Confidence < 80 && (s.Search == null || s.Search.Any(t => t.Placement == null)) ||
+                s.Drop == null && (s.AllRequired || s.RewardItemId != 0) && s.CompletionMask == 0) ? now + 6000 : long.MaxValue;
         }
         var hints = ReadHints(quest);
         var candidates = cachedSites.Length > 0 ? cachedSites :
             Recover(quest, cachedRow, hints, data.GetExcelSheet<Level>());
         var sites = Select(candidates, hints, variables);
+        if (candidates.Any(s => s.InstructionOrder > 0))
+            sites = OrderedSites(candidates, sites, hints, variables);
         List<Objective> result = [];
         foreach (var site in sites)
         {
             var source = hints.Active.Contains(site.LevelId) ? "任务栏" :
                 hints.Map.Contains(site.LevelId) ? "地图标记" : "任务表";
-            var obj = MakeObjective(site, territory, source);
+            var obj = MakeObjective(site, territory, source, quest);
             if (entrance is { } gate && obj.Kind == GoalKind.Talk && obj.Confidence >= 80)
                 obj = obj with { GateTo = gate.Destination, GatePrompt = gate.Question };
             result.Add(obj);
@@ -128,7 +133,7 @@ internal sealed unsafe partial class QuestReader(IDataManager data, IObjectTable
         out StoryEntrance? gate)
     {
         var sites = Resolve(row, sequence, levels, script, npc);
-        sites = WithFieldCombat(row, sequence, sites, levels);
+        sites = WithFieldCombat(row, sequence, sites, levels, script, items);
         sites = WithEventObjects(row, sequence, sites, levels, zone => zones.GetRowOrDefault(zone)?.Bg.ToString(), layout, script);
         sites = WithNamedTalkers(row, sequence, sites, script, npc);
         sites = WithInterviews(row, sequence, sites, levels, zones, layout, script);
@@ -136,6 +141,8 @@ internal sealed unsafe partial class QuestReader(IDataManager data, IObjectTable
         sites = WithEventItem(row, sequence, sites, levels, script, items,
             id => id is >= 1000000 and < 2000000 ? npc(id) : scenery(id));
         sites = WithDelivery(row, sequence, sites, levels, script, npc);
+        sites = WithInstructions(row, sequence, sites, script, npc, scenery);
+        sites = WithStageLinks(row, sequence, sites, levels, zones, layout, script, npc, scenery);
         gate = FindEntrance(row, sequence, sites, levels, zones, script);
         return WithProgressFlags(row, sequence, sites, load);
     }
@@ -164,7 +171,20 @@ internal sealed unsafe partial class QuestReader(IDataManager data, IObjectTable
         return true;
     }
 
-    private Objective MakeObjective(Site site, ushort territory, string source)
+    // The event item and scenery must independently belong to this quest.
+    // A search-circle center or an ordinary targeted action cannot be used as an aim point.
+    internal static GroundItem? GroundAction(QuestEntry quest, Site site, EventItem item, EObj scenery,
+        Lumina.Excel.Sheets.Action action) =>
+        quest.Sequence is > 0 and < 255 && site is { Kind: GoalKind.Interact, AllRequired: true,
+            ProgressVerified: true, Confidence: >= 80 and <= 100, CompletionMask: > 0,
+            SearchRadius: 0, LevelId: > 0, Territory: > 0, BaseId: >= 2000000 and < 3000000,
+            EventItemId: >= 2000000 and < 3000000 } && Valid(site.Position) && site.Position != default &&
+        item.RowId == site.EventItemId && item.Quest.RowId == quest.Id &&
+        scenery.RowId == site.BaseId && scenery.Data.RowId == quest.Id && item.Action.RowId == action.RowId &&
+        action.TargetArea && action.Range > 0 && action.EffectRange > 0
+            ? new(quest.Id, quest.Sequence, action.RowId, action.Range, site.Position) : null;
+
+    private Objective MakeObjective(Site site, ushort territory, string source, QuestEntry quest)
     {
         var title = site.BaseId switch
         {
@@ -176,10 +196,23 @@ internal sealed unsafe partial class QuestReader(IDataManager data, IObjectTable
         var evidence = $"{source} · {site.Reason}";
         var best = site.Position;
         var score = site.Confidence;
+        var ambiguous = false;
         ulong id = 0;
-        if (site.Territory == territory && site.Kind is GoalKind.Talk or GoalKind.TurnIn or GoalKind.Interact)
+        GroundItem? ground = null;
+        if (site.EventItemId != 0 &&
+            data.GetExcelSheet<EventItem>().GetRowOrDefault(site.EventItemId) is { } item &&
+            data.GetExcelSheet<Lumina.Excel.Sheets.Action>().GetRowOrDefault(item.Action.RowId) is { TargetArea: true } action)
         {
-            var kind = site.Kind == GoalKind.Interact && !Objective.UsesNpc(site.BaseId, site.EventItemId)
+            if (data.GetExcelSheet<EObj>().GetRowOrDefault(site.BaseId) is { } scenery)
+                ground = GroundAction(quest, site, item, scenery, action);
+            if (ground == null) score = Math.Min(score, 65);
+            else evidence += " · 已核实对地道具和物件布置";
+        }
+        else if (site.Territory == territory && (site.Kind is GoalKind.Talk or GoalKind.TurnIn or GoalKind.Interact ||
+            site.Emote is { Aim: EmoteAim.Npc or EmoteAim.Scenery }))
+        {
+            var kind = site.Emote?.Aim == EmoteAim.Scenery ||
+                site.Kind == GoalKind.Interact && !Objective.UsesNpc(site.BaseId, site.EventItemId)
                 ? ObjectKind.EventObj : ObjectKind.EventNpc;
             foreach (var actor in objects)
             {
@@ -188,7 +221,8 @@ internal sealed unsafe partial class QuestReader(IDataManager data, IObjectTable
                     Vector3.DistanceSquared(actor.Position, site.Position) > 36) continue;
                 if (id != 0)
                 {
-                    score = 55;
+                    if (site.Emote == null) score = 55;
+                    else ambiguous = true;
                     id = 0;
                     best = site.Position;
                     evidence = "同一地点存在多个相同对象，等待确认";
@@ -206,6 +240,8 @@ internal sealed unsafe partial class QuestReader(IDataManager data, IObjectTable
         return new(site.BaseId, id, title, site.Territory, best, site.Kind, score, evidence,
             source is "任务栏" or "地图标记", site.AllRequired, site.ProgressVerified,
             EventItemId: site.EventItemId, Alternatives: site.Alternatives, RoamingHunt: site.RoamingHunt,
-            RewardItemId: site.RewardItemId);
+            RewardItemId: site.RewardItemId, Drop: site.Drop, SearchRadius: site.SearchRadius, DropTally: site.DropTally)
+            { Emote = site.Emote, AmbiguousEmote = ambiguous, Marker = site.LevelId,
+              InstructionOrder = site.InstructionOrder, Search = site.Search, GroundUse = ground };
     }
 }

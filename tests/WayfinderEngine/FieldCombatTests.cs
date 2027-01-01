@@ -3,6 +3,22 @@ using Wayfinder;
 
 internal static class FieldCombatTests
 {
+    internal static void HuntLanding()
+    {
+        var player = new Vector3(499.398f, 6.528f, 148.293f);
+        var target = new Vector3(518.639f, 14.003f, 140.642f);
+        if (!FieldCombatPolicy.NearHunt(player, target) || FieldCombatPolicy.HuntLanding(player, target))
+            throw new InvalidOperationException("已发现坡上目标，不能在坡下提前降落");
+        if (!FieldCombatPolicy.HuntLanding(target + new Vector3(3, 5, 4), target) ||
+            FieldCombatPolicy.HuntLanding(target - Vector3.UnitY * 4, target) ||
+            FieldCombatPolicy.HuntLanding(target + Vector3.UnitZ * 6, target))
+            throw new InvalidOperationException("降落需同时核对平面距离与垂直方向");
+        if (!FieldCombatPolicy.RefreshHuntPoint(player, target + Vector3.UnitX * 6, target) ||
+            FieldCombatPolicy.RefreshHuntPoint(player, target + Vector3.UnitX, target))
+            throw new InvalidOperationException("只在现场位置明显改变时重算接近点");
+        Console.WriteLine("通过 讨伐区坡地降落与移动目标 3 项");
+    }
+
     internal static void Run()
     {
         static void Check(bool result, string text)

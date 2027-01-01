@@ -86,18 +86,31 @@ internal static partial class Program
         SimulateProviders();
         travelling = false;
         Check(!nav.Pathfinder.Busy && !nav.Pathfinder.Ready, "无可用探路者接口时快雀可以接手");
-        Check(WayRoute.Pathfinder(false, 10, false, true, true, true, true) &&
-            !WayRoute.Pathfinder(false, 9, false, true, true, true, true), "任务坐标优先探路者，交互微调留在本地");
+        channels["Pathfinder.Version"].Func = () => 1;
+        channels["Pathfinder.Ready"].Func = () => true;
+        Check(nav.Pathfinder.Ready && !nav.CanUsePathfinder(8, false), "两端可用时首选 SPARROW");
+        ready = false;
+        Check(nav.CanUsePathfinder(8, false), "SPARROW 未开放导航时可用探路者");
+        foreign = true;
+        Check(!nav.CanUsePathfinder(8, false) && !nav.CanUsePathfinder(8, true), "快雀已有行程，不交给探路者");
+        foreign = false;
+        ready = true;
+        travelling = true;
+        Check(!nav.CanUsePathfinder(8, true), "探路者已有行程，即使当前路线失败也不能抢占");
+        travelling = false;
+        Check(WayRoute.Pathfinder(false, 9, false, true, true, true, true) &&
+            !WayRoute.Pathfinder(false, 4.5f, false, true, true, true, true), "普通坐标可回退探路者，交互微调留在本地");
         Check(WayRoute.Pathfinder(true, 0, true, true, true, true, true) &&
             !WayRoute.Pathfinder(true, 0, false, true, true, true, true) &&
             !WayRoute.Pathfinder(true, 0, true, true, true, true, false), "跨区行程尊重费用和禁飞约束");
         Check(nav.Inspect(10, out var realm, out var ground, out var observed) && !realm && ground &&
             observed.CanSubmit(NavigationEngine.Sparrow) && WayRoute.NativeTransfer(observed) &&
-            nav.CanMoveSpatial(10, true) && nav.NativeWater(10), "仅有 SPARROW 时使用原生交通、飞行和水层切换");
+            nav.CanMoveSpatial(10, true) && nav.NativeWater(10), "同时装有探路者时首选 SPARROW 和原生交通、飞行和水层切换");
         Check(nav.SuggestedExit(130, 141, 10) is { Status: 1, Next: 141, Gate: 45 } &&
             nav.SuggestedExit(141, 130, 10).Status == 0, "同一出发区才可读取 SPARROW 的下一段免费出口");
         Check(nav.Move(origin, npc, 10) == TravelState.Waiting && moves.Single().Mode == 0 &&
             nav.Move(origin, npc, 100) == TravelState.Moving, "同图地面请求使用 SPARROW 令牌");
+        Check(!nav.CanUsePathfinder(100, true), "自身仍持有快雀令牌，不提交第二条行程");
         state = 3;
         Check(nav.Move(origin, npc, 200) == TravelState.Waiting && nav.Move(origin, npc, 500) == TravelState.Waiting &&
             moves.Count == 2 && moves[^1].Target != goal && moves[^1].Target.Y == .2f && nearest == 1 &&
@@ -112,6 +125,7 @@ internal static partial class Program
         Check(nav.MoveSpatial(origin, goal, 2, 1100, false, true, true) == TravelState.Blocked &&
             !nav.Exhausted && stops == 1 && moves.Count == 3, "手动取消不得被当成飞行技术失败");
         SimulateProviders();
+        Check(!nav.CanUsePathfinder(1100, nav.Exhausted), "手动取消不触发探路者回退");
         Check(nav.MoveSpatial(origin, goal, 2, 2000, true, true, false) == TravelState.Waiting &&
             moves[^1].Mode == 2, "潜水模式");
         state = 2;

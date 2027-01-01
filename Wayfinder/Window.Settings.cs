@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using MountRow = Lumina.Excel.Sheets.Mount;
@@ -36,25 +37,39 @@ public sealed partial class Plugin
         new("回复偏好", c => c.AnswerStyle, (c, v) => c.AnswerStyle = v, 1, "回答"),
         new("自动交付", c => c.HandIn ? 1 : 0, (c, v) => c.HandIn = v != 0, 1));
 
+    private int? readingSpeedDraft;
+    private bool readingSpeedActive;
+    private int LiveReadingSpeed => readingSpeedDraft ?? options.ReadingSpeed;
+
+    private void CommitReadingSpeed()
+    {
+        if (readingSpeedDraft is not { } speed) return;
+        readingSpeedDraft = null;
+        if (speed == options.ReadingSpeed) return;
+        // This is the one setting that may also be edited during an active quest.
+        var updated = options.Copy();
+        updated.ReadingSpeed = speed;
+        Persist(updated);
+    }
+
     private void SettingsPage(float em)
     {
         // Reading speed applies to the current page and can be edited without
         // changing any permissions or resetting the running interaction.
-        var speed = options.ReadingSpeed;
+        var speed = LiveReadingSpeed;
         ImGui.SetNextItemWidth(em * 9);
         if (ImGui.SliderInt("自动翻页阅读速度", ref speed, QuestInteraction.MinReadingSpeed,
             QuestInteraction.MaxReadingSpeed, "%d 字/秒", ImGuiSliderFlags.AlwaysClamp))
-        {
-            var updated = options.Copy();
-            updated.ReadingSpeed = speed;
-            Persist(updated);
-        }
+            readingSpeedDraft = speed;
+        readingSpeedActive = ImGui.IsItemActive();
+        if (readingSpeedDraft != null && ImGui.IsKeyPressed(ImGuiKey.Escape, false)) readingSpeedDraft = null;
+        if (!readingSpeedActive) CommitReadingSpeed();
         Help("默认每秒 8 字。日常对话、接取剧情和任务对白共用这个速度。按当前页正文计时，标点算字，名字、空白和换行不计。调整后当前页立即生效，不影响快速跳过和过场自动播放。");
         if (ImGui.GetContentRegionAvail().X >= 30 * em)
             ImGui.SameLine(ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X - 7 * em);
         (colorEditor ??= new()).Draw(options.UiColors, 0, SaveUiColors);
-        ImGui.TextWrapped($"按当前速度，20 字约需 {QuestInteraction.ReadingTime(20, options.ReadingSpeed) / 1000.0:0.#} 秒，" +
-            $"40 字约需 {QuestInteraction.ReadingTime(40, options.ReadingSpeed) / 1000.0:0.#} 秒。");
+        ImGui.TextWrapped($"按当前速度，20 字约需 {QuestInteraction.ReadingTime(20, LiveReadingSpeed) / 1000.0:0.#} 秒，" +
+            $"40 字约需 {QuestInteraction.ReadingTime(40, LiveReadingSpeed) / 1000.0:0.#} 秒。");
         if (Executing) ImGui.TextColored(Warning, "任务执行中，停止后可调整其他设置。");
         if (saveIssue.Length != 0) ImGui.TextColored(Warning, saveIssue);
         ImGui.BeginDisabled(Executing);
@@ -99,6 +114,42 @@ public sealed partial class Plugin
 
     private static readonly string[] RewardPolicies = ["智能选择", "金币优先", "装备优先", "最高售价", "手动选择"];
     private static readonly string[] AnswerStyles = ["仅唯一选项", "优先剧本首项", "优先剧本末项"];
+
+    // Keep intermediate values out of Settings. SavePluginConfig waits for disk I/O.
+    private string? deliveryPriceDraft;
+    private bool drewDeliveryPrice;
+
+    private void DeliveryPriceField(float em)
+    {
+        drewDeliveryPrice = true;
+        var text = deliveryPriceDraft ?? options.DeliveryPriceCap.ToString(CultureInfo.InvariantCulture);
+        ImGui.SetNextItemWidth(em * 13);
+        if (ImGui.InputText("每件最高价（金币）", ref text, 32,
+            ImGuiInputTextFlags.CharsDecimal | ImGuiInputTextFlags.AutoSelectAll))
+            deliveryPriceDraft = text;
+        if (deliveryPriceDraft == null) return;
+        if (ImGui.IsKeyPressed(ImGuiKey.Escape, false)) deliveryPriceDraft = null;
+        else if (!ImGui.IsItemActive() || ImGui.IsKeyPressed(ImGuiKey.Enter, false) ||
+                 ImGui.IsKeyPressed(ImGuiKey.KeypadEnter, false))
+            CommitDeliveryPrice();
+    }
+
+    private void CommitDeliveryPrice()
+    {
+        var text = deliveryPriceDraft;
+        deliveryPriceDraft = null;
+        if (Executing || string.IsNullOrEmpty(text)) return;
+        if (!uint.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var value) || value > 999_999_999)
+        {
+            saveIssue = "每件最高价须为 0 至 999999999 的整数，已保留原价。";
+            return;
+        }
+        if (options.DeliveryPriceCap == value && (value != 0 || !options.AutoBuyDelivery)) return;
+        var fresh = options.Copy();
+        fresh.DeliveryPriceCap = (int)value;
+        if (value == 0) fresh.AutoBuyDelivery = false;
+        Save(fresh);
+    }
 
     private void DialogueSettings(float em)
     {
@@ -227,7 +278,23 @@ public sealed partial class Plugin
             });
         }
         finally { ImGui.EndDisabled(); }
+        Section("任务物品采购");
+        DeliveryPriceField(em);
+        ImGui.BeginDisabled(!options.HandIn || options.DeliveryPriceCap <= 0);
+        try
+        {
+            Toggle("自动购买缺少的交付品", options.AutoBuyDelivery, static (s,v) => s.AutoBuyDelivery = v,
+                "仅连续执行。比较金币商店与各服市场，跨服购买后返回出发服。整组不超缺口，含税单价不超上限。交通费另计。");
+            Toggle("包含其他大区", options.IncludeOtherDistricts, static (s,v) => s.IncludeOtherDistricts = v,
+                "开启后也比较其他国服大区可跨界前往的服务器。关闭后只比较出发服所在大区。");
+        }
+        finally { ImGui.EndDisabled(); }
+        ImGui.TextWrapped(!options.HandIn ? "请先开启自动交付。" :
+            options.DeliveryPriceCap <= 0 ? "默认关闭。先设置单价上限，再开启自动采购。填 0 关闭。" :
+            "用 Universalis 查询挂牌，到场复核含税价。跨服往返优先由 SPARROW 带到主城大水晶，探路者备用。交通费另计。超限暂放，保留任务进度。");
         Section("插件协作");
+        Toggle("自动恢复热键栏和界面输入", options.RecoverHudInput, static (s,v) => s.RecoverHudInput = v,
+            "默认开启，待命时也会检查。仅在原本可用的热键栏和多处常驻界面一起被锁、事件结束且连续 8 秒确认没有其他窗口占用后，尝试解除一层残留阻塞。关掉后清除本次观察记录。");
         Toggle("记录步骤诊断", options.Diagnostics, static (s,v) => s.Diagnostics = v,
             "记录任务编号、步骤、交互和等待原因。不写入角色名、完整对白和账号。");
         ImGui.Spacing();

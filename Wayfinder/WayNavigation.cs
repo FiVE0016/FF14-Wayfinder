@@ -32,6 +32,11 @@ internal sealed partial class WayNavigation : IDisposable
     private uint zone;
     private int retries, approachIndex, standIndex;
     private bool adjusting;
+    // Navigation can switch from an estimated point to a live target without
+    // changing the expedition's objective or even moving the endpoint.
+    private readonly record struct RouteIntent(GoalKind? Kind, uint DataId, ulong Instance,
+        bool Approach, bool Adjust, bool LiveHunt, bool Spatial, bool Water);
+    private RouteIntent routeIntent;
     internal enum StandSite { TaskActor, Issuer, CityCrystal, Station, RetryActor }
     internal readonly record struct StandTarget(StandSite Site, ulong Instance, uint DataId, Objective? Actor = null)
     {
@@ -375,7 +380,7 @@ internal sealed partial class WayNavigation : IDisposable
         WayRoute.ReachedEnd(state, selected, player, route[^1],
             selected == NavigationEngine.Navex && state.CanSubmit(selected) && navex.Arrived(issuedBy, route));
 
-    internal bool CanReleaseAtGoal(Vector3 player, long now, bool landedInRange = false)
+    internal bool CanReleaseAtGoal(Vector3 player, long now, bool landedInRange = false, bool retarget = false)
     {
         if (!Running)
         {
@@ -393,7 +398,7 @@ internal sealed partial class WayNavigation : IDisposable
                 SparrowState.Arrived => !sparrow.Busy(sp),
                 // A flight can technically fail when the game touches down
                 // first. Accept only verified proximity on the ground.
-                SparrowState.Failed when landedInRange && spatial && !waterPath => !sparrow.Busy(sp),
+                SparrowState.Failed when retarget || landedInRange && spatial && !waterPath => !sparrow.Busy(sp),
                 _ => false,
             };
         }
@@ -470,20 +475,22 @@ internal sealed partial class WayNavigation : IDisposable
             vnav.CalculateSpatial(issuedBy!, start, end, cancel!.Token);
 
     internal TravelState MoveSpatial(Vector3 player, Vector3 target, float tolerance, long now, bool water, bool allowVnav,
-        bool airborne) => Move(player, target, tolerance, now, approach: false, threeDimensional: true, water: water,
-            allowVnav: allowVnav, airborne: airborne);
+        bool airborne, bool liveHunt = false) => Move(player, target, tolerance, now, approach: false,
+            threeDimensional: true, water: water, allowVnav: allowVnav, airborne: airborne, liveHunt: liveHunt);
 
     internal TravelState Move(Vector3 player, Objective target, long now, bool adjust = false,
-        StandSite site = StandSite.TaskActor) =>
+        StandSite site = StandSite.TaskActor, bool liveHunt = false) =>
         Move(player, target.Position, Expedition.Tolerance(target), now, WayRoute.CanApproach(target), adjust,
-            interaction: adjust ? new StandTarget(site, target.ObjectId, target.DataId, target) : null);
+            interaction: new StandTarget(site, target.ObjectId, target.DataId, target), liveHunt: liveHunt);
 
     internal TravelState Move(Vector3 player, Vector3 destination, float tolerance, long now, bool approach = false,
         bool adjust = false, bool threeDimensional = false, bool water = false, bool allowVnav = false,
-        bool airborne = false, StandTarget? interaction = null)
+        bool airborne = false, StandTarget? interaction = null, bool liveHunt = false)
     {
         Exhausted = false;
         if (disposed || Stopping) return TravelState.Blocked;
+        if (GroundRelay is { } relay && (destination != relay.Position || interaction.HasValue || threeDimensional))
+            GroundRelay = null;
         try
         {
             if (!WayRoute.Valid(player, destination, tolerance)) return Halt("目标坐标或到达距离无效");
@@ -515,16 +522,45 @@ internal sealed partial class WayNavigation : IDisposable
 #endif
                 return TravelState.Arrived;
             }
+            var intent = new RouteIntent(interaction?.Actor?.Kind, interaction?.DataId ?? 0,
+                interaction?.Instance ?? 0, approach, adjust, liveHunt, threeDimensional, water);
             if (zone == 0)
             {
                 zone = current;
+                routeIntent = intent;
                 spatial = threeDimensional;
                 waterPath = water;
                 goal = destination;
                 waitStart = now;
             }
-            if (spatial != threeDimensional || waterPath != water) return Halt("路线维度变化，重新核对导航。");
-            if (Vector3.DistanceSquared(goal, destination) > 2.25f)
+            var offset = Vector3.DistanceSquared(goal, destination);
+            // A failure belongs to this destination, not the whole quest. Keep
+            // the existing cooldown for drift inside the 3 m failure radius.
+            var failed = skipSparrow || skipRealm || skipNavex || skipVnav;
+            if (intent != routeIntent || offset > 9 && failed)
+            {
+                if (Running && !CanReleaseAtGoal(player, now, retarget: true))
+                    return Halt("原路线已取消或被接管。");
+                var releasing = Running;
+                if (releasing) Release(now);
+                var reason = liveHunt && !routeIntent.LiveHunt ? "发现现场讨伐目标" :
+                    intent != routeIntent ? "目标或移动方式变化" : "目标移出原失败范围";
+#if JOURNAL
+                if (Diagnostics?.Invoke() == true) WayJournal.Motion("切换寻路目标",
+                    $"{reason}，终点偏移 {MathF.Sqrt(offset):F1} 米，清除原导航失败 {failed}，释放旧路线 {releasing}");
+#endif
+                ResetAttempts();
+                goal = destination;
+                routeIntent = intent;
+                spatial = threeDimensional;
+                waterPath = water;
+                waitStart = now;
+                // Do not extend the delay on successive samples of a moving target.
+                retryAt = releasing ? now + 250 : Math.Min(retryAt, now + 250);
+                Status = $"{reason}，重新选择导航。";
+                if (releasing) return TravelState.Waiting;
+            }
+            else if (offset > 2.25f && now >= retryAt)
             {
                 if (sparrowToken != 0 && !CanReleaseAtGoal(player, now)) return Halt("原路线已取消或被接管。");
                 goal = destination;
@@ -884,8 +920,19 @@ internal sealed partial class WayNavigation : IDisposable
 
     internal void StopForInteraction(long now) => StopCore(now);
 
+    private void ResetAttempts()
+    {
+        approachIndex = retries = standIndex = stalls = 0;
+        adjusting = false;
+        standTarget = null;
+        changeReason = null;
+        landing = default;
+        skipNavex = skipVnav = skipRealm = skipSparrow = transportFailed = false;
+    }
+
     private void StopCore(long? arrival)
     {
+        GroundRelay = null;
         Exhausted = false;
         if (Pathfinder.Active) Pathfinder.Stop();
         if (Running) Release(arrival);
@@ -894,12 +941,9 @@ internal sealed partial class WayNavigation : IDisposable
         crossedAt = settledAt = 0;
         ForgetProviders();
         zone = 0;
-        approachIndex = retries = standIndex = stalls = 0;
-        spatial = waterPath = adjusting = false;
-        standTarget = null;
-        changeReason = null;
-        landing = default;
-        skipNavex = skipVnav = skipRealm = skipSparrow = transportFailed = false;
+        routeIntent = default;
+        spatial = waterPath = false;
+        ResetAttempts();
         retryAt = waitStart = 0;
         Status = "未发起寻路";
     }

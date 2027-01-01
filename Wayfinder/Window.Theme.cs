@@ -6,8 +6,9 @@ namespace Wayfinder;
 
 public sealed partial class Plugin
 {
-    private enum View { Quests, All, Map, Settings, Records, Thanks, Guide }
+    private enum View { Quests, All, Map, Settings, Manual }
     private View page;
+    private int manualTab;
 
     private static readonly (ImGuiCol Slot, Vector4 Value)[] Palette =
     [
@@ -59,9 +60,7 @@ public sealed partial class Plugin
         (View.All, "全部任务", "角色完成情况与任务检索", "02"),
         (View.Map, "当前地图", "按接取地点查看任务", "03"),
         (View.Settings, "设置", "对话、交付与行程偏好", "04"),
-        (View.Records, "记录", "执行记录与使用说明", "05"),
-        (View.Thanks, "致谢", "插件介绍与项目链接", "06"),
-        (View.Guide, "新手教程", "选任务、设偏好与控制行程", "07"),
+        (View.Manual, "使用说明", "入门、版本与插件推荐", "05"),
     ];
 
     private static readonly string BuildLabel = "v" + typeof(Plugin).Assembly.GetName().Version;
@@ -117,24 +116,21 @@ public sealed partial class Plugin
                     d.AddCircle(P(knob, i * 7), em * .115f, ink, 12, weight);
                 }
                 break;
-            case View.Thanks:
-                for (var side = -1; side <= 1; side += 2)
-                {
-                    Stroke(0, -4, side * 3, -7); Stroke(side * 3, -7, side * 7, -7);
-                    Stroke(side * 7, -7, side * 10, -4); Stroke(side * 10, -4, side * 10, -1);
-                    Stroke(side * 10, -1, 0, 9);
-                }
-                break;
-            case View.Guide:
+            case View.Manual:
                 Stroke(-10,-3,0,-8); Stroke(0,-8,10,-3); Stroke(10,-3,0,2); Stroke(0,2,-10,-3);
                 Stroke(-6,-1,-6,5); Stroke(-6,5,0,8); Stroke(0,8,6,5); Stroke(6,5,6,-1);
                 Stroke(10,-3,10,5);
                 break;
-            case View.Records:
-                d.AddCircle(center, em * .46f, ink, 24, weight);
-                Stroke(0,-6,0,0); Stroke(0,0,4,3);
-                break;
         }
+    }
+
+    private static void ClockIcon(Vector2 center, float em, uint ink)
+    {
+        var draw = ImGui.GetWindowDrawList();
+        var weight = Math.Max(1.15f, em * .08f);
+        draw.AddCircle(center, em * .46f, ink, 24, weight);
+        draw.AddLine(center, center - Vector2.UnitY * (.29f * em), ink, weight);
+        draw.AddLine(center, center + new Vector2(.21f, .14f) * em, ink, weight);
     }
 
     private static void Gear(Vector2 center, float size, uint ink)

@@ -63,6 +63,73 @@ internal static partial class Program
 
     private static int Main(string[] args)
     {
+        if (args is ["--hud-recovery"])
+        {
+            Run("原生界面残留判定", HudRecoveryChecks);
+            Run("界面输入恢复与回滚", HudRepairChecks);
+            return 0;
+        }
+        if (args is ["--offers", var offerPath])
+        {
+            using var game = new Lumina.GameData(offerPath, new Lumina.LuminaOptions
+                { DefaultExcelLanguage = Lumina.Data.Language.ChineseSimplified });
+            Run("国服任务目录、标记与系列续接", () =>
+                CatalogCoverage(game, game.Excel.GetSheet<Lumina.Excel.Sheets.Quest>()));
+            Run("多任务接取、回执与复核", OfferRecovery);
+            Run("发放人现场复核", AutonomousOfferChecks);
+            Run("接任务误开服务界面", ServiceWindowChecks);
+            return 0;
+        }
+        if (args is ["--npc-landing"])
+        {
+            Run("NPC 同层降落与换位", NpcLandingTests);
+            return 0;
+        }
+        if (args is ["--autonomy", var autonomyPath])
+        {
+            Run("任务现场探索与反馈", AutonomyChecks);
+            Run("跨轮复核和飞行恢复", RetryAndFlightChecks);
+            Run("阶段语义与顺序", StageInstructionChecks);
+            Run("发放人现场复核", AutonomousOfferChecks);
+            Run("行程失败换方案", AdaptiveRouteChecks);
+            using var game = new Lumina.GameData(autonomyPath, new Lumina.LuminaOptions
+                { DefaultExcelLanguage = Lumina.Data.Language.ChineseSimplified });
+            Run("任务表结构抽查", () => AutonomyDataChecks(game));
+            Run("战后同阶段对话", () => AfterBattleTalkChecks(game));
+            return 0;
+        }
+        if (args is ["--emote-routing", var actionPath])
+        {
+            using var game = new Lumina.GameData(actionPath, new Lumina.LuminaOptions
+                { DefaultExcelLanguage = Lumina.Data.Language.ChineseSimplified });
+            Run("目标与地点情感动作", () => EmoteRouting(game));
+            Run("副本阶段与批次重试", () => DutyShelving(game));
+            return 0;
+        }
+        if (args is ["--purchase-scope"])
+        {
+            Run("跨服范围与中间阶段交付", PurchaseScope);
+            return 0;
+        }
+        if (args is ["--supply", var supplyPath])
+        {
+            using var game = new Lumina.GameData(supplyPath, new Lumina.LuminaOptions
+                { DefaultExcelLanguage = Lumina.Data.Language.ChineseSimplified });
+            Run("多组野怪掉落与导航停滞恢复", () => HuntRouting(game));
+            Run("交付要求与任务回执", () => DeliveryNeeds(game));
+            Run("采购、限价与批量暂放", ProcurementChecks);
+            return 0;
+        }
+        if (args is ["--field-recovery", var fieldPath])
+        {
+            using var game = new Lumina.GameData(fieldPath, new Lumina.LuminaOptions
+                { DefaultExcelLanguage = Lumina.Data.Language.ChineseSimplified });
+            Run("多任务接取、回执与复核", OfferRecovery);
+            Run("无计数动作和供奉", () => EmotesAndOfferings(game));
+            Run("区域搜索和野怪掉落", () => SearchAndDropSites(game));
+            Run("任务目标切换后的导航恢复", FieldRouteRecovery);
+            return 0;
+        }
         if (args is ["--dialogue-compat"])
         {
             Run("跨版本对白参数", ScriptBodyCompatibility);
@@ -100,6 +167,8 @@ internal static partial class Program
         }
         if (args is ["--dual-navigation"])
         {
+            Run("途中更改目的地与回执归属", PathfinderReceipts);
+            Run("任务目标切换后的导航恢复", FieldRouteRecovery);
             Run("探路者、快雀与移动归属", Sparrow);
             Run("抵达和控制权释放", Arrival);
             return 0;

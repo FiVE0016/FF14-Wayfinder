@@ -15,6 +15,10 @@ internal sealed record CatalogQuest(uint Id, string Name, ushort Territory, int 
     internal uint IssuerLevel { get; init; }
     internal uint AvailableIcon { get; init; }
     internal bool WeaponTask { get; init; }
+    // Static prerequisites can suggest where a chain continues. Only the
+    // game's matching offer marker authorizes opening a new interaction.
+    internal bool PendingOffer { get; init; }
+    internal bool OfferCandidate => CanOffer || PendingOffer;
 }
 
 // Static data is shared across snapshots. Journal entries, completion flags and
@@ -39,8 +43,9 @@ internal sealed unsafe partial class QuestCatalog
     private readonly Dictionary<uint, bool> excluded = [];
     private readonly List<CatalogQuest> staging = [];
     private Dictionary<(uint Id, uint Level), uint> markers = [];
+    private readonly OfferReviews reviews = new();
     private int cursor;
-    private bool scanning, needsRefresh = true;
+    private bool scanning, markerFieldVisible, needsRefresh = true;
     private long pollAt;
     internal bool Ready { get; private set; }
     internal int Version { get; private set; }
@@ -65,6 +70,7 @@ internal sealed unsafe partial class QuestCatalog
         excluded.Clear();
         staging.Clear();
         markers.Clear();
+        reviews.Clear();
         completion = [];
         profile = default;
         Version++;
@@ -72,7 +78,7 @@ internal sealed unsafe partial class QuestCatalog
     }
 
     internal void Update(IDataManager data, IPlayerState player, ulong ownerContentId, ushort area,
-        long now, bool visible)
+        long now, bool visible, bool fieldVisible = true)
     {
         SetOwner(ownerContentId);
         if (owner == 0 || !visible || area == 0 || now < pollAt || !player.IsLoaded ||
@@ -104,6 +110,7 @@ internal sealed unsafe partial class QuestCatalog
             company.ValueNullable is { } gc ? player.GetGrandCompanyRank(gc) : 0u, area);
         if (current != profile || !manager->CompletedQuests.SequenceEqual(completion) || Changed(manager))
         {
+            if (current != profile) reviews.Clear();
             profile = current;
             completion = manager->CompletedQuests.ToArray();
             active.Clear();
@@ -111,9 +118,11 @@ internal sealed unsafe partial class QuestCatalog
                 if (work.QuestId != 0 && work.Sequence != 0) active[0x10000u | work.QuestId] = work.Sequence;
             needsRefresh = true;
         }
+        if (fieldVisible != markerFieldVisible) needsRefresh = true;
         if (!scanning || needsRefresh)
         {
             var local = ReadMarkers(area);
+            markerFieldVisible = fieldVisible;
             if (!needsRefresh && local.Count == markers.Count &&
                 local.All(pair => markers.TryGetValue(pair.Key, out var icon) && pair.Value == icon))
             {
@@ -147,8 +156,9 @@ internal sealed unsafe partial class QuestCatalog
             var icon = e.Item.Territory == area ? markers.GetValueOrDefault((e.Item.Id, e.Item.IssuerLevel)) : 0;
             if (Evaluate(e, profile, entries, done, active, excluded, icon) is { } item)
             {
-                if (item.CanOffer && !series.Ready(item.Id, done))
-                    item = item with { CanOffer = false, Reason = "系列前置任务未完成" };
+                if (item.OfferCandidate && !series.Ready(item.Id, done))
+                    item = item with { CanOffer = false, PendingOffer = false, Reason = "系列前置任务未完成" };
+                if (item.Territory == area) item = reviews.Apply(item, icon, markerFieldVisible);
                 staging.Add(item);
             }
         }
@@ -172,6 +182,14 @@ internal sealed unsafe partial class QuestCatalog
             count++;
         }
         return count != active.Count;
+    }
+
+    internal void ReviewOffer(CatalogQuest entry, string reason)
+    {
+        reviews.Record(entry.Id, reason);
+        // Invalidate the in-flight scan as well. A rejected offer must not
+        // return via an older staged row or the filtered automation cache.
+        Refresh();
     }
 
     internal static Entry? Describe(Quest q, ExcelSheet<ENpcResident> npcs, ExcelSheet<EObjName> objects)
@@ -269,7 +287,10 @@ internal sealed unsafe partial class QuestCatalog
         var completed = done.Contains(item.Id);
         var accepted = active.ContainsKey(item.Id);
         var reason = completed ? "已完成" : accepted ? "已接取" : OfferReason(e, p, done, active, icon);
-        return item with { Completed = completed, Accepted = accepted, CanOffer = reason.Length == 0, Reason = reason };
+        var pending = reason.Length == 0 && (item.Territory != p.Area || icon == 0);
+        return item with { Completed = completed, Accepted = accepted,
+            CanOffer = reason.Length == 0 && !pending, PendingOffer = pending,
+            Reason = !pending ? reason : item.Territory != p.Area ? "需在接取地图核实" : "尚未确认该任务的可接标记" };
     }
 
     private static string OfferReason(Entry e, Profile p, HashSet<uint> done, Dictionary<uint, byte> active, uint icon)
@@ -310,6 +331,15 @@ internal sealed unsafe partial class QuestCatalog
     internal static bool AvailableHere(CatalogQuest quest, ushort area) =>
         area != 0 && quest.Territory == area && quest.AvailableIcon != 0 &&
         ReadMarkers(area).GetValueOrDefault((quest.Id, quest.IssuerLevel)) == quest.AvailableIcon;
+
+    internal static string MarkerReport(ushort area)
+    {
+        var map = NativeMap.Instance();
+        if (map == null || area == 0) return "地图尚未就绪";
+        var active = ReadMarkers(area);
+        var examples = string.Join("、", active.Take(4).Select(x => $"{x.Key.Id}/{x.Key.Level}/{x.Value}"));
+        return $"区域 {area} 原生未接标记组 {map->UnacceptedQuestMarkers.LongCount} 可核对 {active.Count} 任务/地点/图标 {examples}";
+    }
 
     private static Dictionary<(uint Id, uint Level), uint> ReadMarkers(ushort area)
     {

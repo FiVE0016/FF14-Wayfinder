@@ -5,12 +5,12 @@ namespace Wayfinder;
 
 // Structural evidence only. No Lua execution, no script asset retained. The caller still
 // verifies quest ownership, complete localized question/answer keys, settings and risk.
-internal static class QuestQuizScript
+internal static partial class QuestQuizScript
 {
     private enum Op
     {
         Move, LoadK, LoadBool, LoadNil, Global = 5, Get, Set = 9, New, Self,
-        Jump = 22, Equal, LessEqual = 25, Call = 28, SetList = 34, Closure = 36,
+        Jump = 22, Equal, Less, LessEqual, Call = 28, Return = 30, SetList = 34, Closure = 36,
     }
 
     private readonly record struct Word(uint Bits)
@@ -25,9 +25,15 @@ internal static class QuestQuizScript
 
     internal static Dictionary<string, string> Read(byte[] bytes,
         Func<string, IReadOnlySet<string>, bool>? accepts = null)
+        => Scan(bytes, accepts, null, null) ?? [];
+
+    // Delivery and quiz bindings use the same bounded reader. Never interpret the
+    // scene or retain its bytes. Only visit the named method on this quest class.
+    private static Dictionary<string, string>? Scan(byte[] bytes,
+        Func<string, IReadOnlySet<string>, bool>? accepts, string? owner, Action<Word[], object?[]>? qualified)
     {
         if (bytes is not { Length: >= 12 and <= 1048576 } ||
-            !bytes.AsSpan(0, 12).SequenceEqual("\u001bLuaQ\0\u0001\u0004\u0004\u0004\b\0"u8)) return [];
+            !bytes.AsSpan(0, 12).SequenceEqual("\u001bLuaQ\0\u0001\u0004\u0004\u0004\b\0"u8)) return null;
         try
         {
             using var stream = new MemoryStream(bytes, 12, bytes.Length - 12, false);
@@ -54,11 +60,13 @@ internal static class QuestQuizScript
             Dictionary<string, string> result = [];
             HashSet<string> seen = [];
             int functions = 2048, references = 256;
-            void Function(int depth, bool scene)
+            void Function(int depth, bool scene, bool qualification = false)
             {
                 if (depth > 12 || --functions < 0) throw new InvalidDataException();
                 Skip(Count(1048576));
-                Skip(12);
+                Skip(9);
+                int arity = reader.ReadByte();
+                Skip(2);
                 var code = new Word[Count(65536)];
                 for (int i = 0; i < code.Length; i++) code[i] = new(reader.ReadUInt32());
                 var keys = new object?[Count(16384)];
@@ -69,11 +77,30 @@ internal static class QuestQuizScript
                         _ => throw new InvalidDataException(),
                     };
                 var children = Count(2048);
+                if (qualification)
+                {
+                    if (arity != 7) throw new InvalidDataException();
+                    qualified!(code, keys);
+                }
+                int check = -1;
                 HashSet<int> scenes = [];
                 var scan = new Scene(code, keys);
                 for (int i = 0; i < code.Length; i++)
                 {
                     var x = code[i];
+                    if (qualified != null)
+                    {
+                        if (depth != 1) break;
+                        if (i >= 2 && x.Kind == Op.Set && x.B >= 256 && keys[x.B - 256] as string == "IsQualified" &&
+                            code[i - 2].Kind == Op.Global && code[i - 2].A == x.A &&
+                            keys[code[i - 2].Index] as string == owner && code[i - 1].Kind == Op.Closure &&
+                            code[i - 1].A == x.C)
+                        {
+                            if (check >= 0 || code[i - 1].Index >= children) throw new InvalidDataException();
+                            check = code[i - 1].Index;
+                        }
+                        continue;
+                    }
                     if (depth == 1 && i >= 2 && x.Kind == Op.Set && x.B >= 256 &&
                         keys[x.B - 256] is string label && label.Length == 12 &&
                         label.StartsWith("OnScene", StringComparison.Ordinal) && int.TryParse(label.AsSpan(7), out _) &&
@@ -88,18 +115,18 @@ internal static class QuestQuizScript
                     if (!seen.Add(question)) result.Remove(question);
                     else if (scene && scan.Solve(i, question, accepts) is { } answer) result.Add(question, answer);
                 }
-                for (int i = 0; i < children; i++) Function(depth + 1, scenes.Contains(i));
+                for (int i = 0; i < children; i++) Function(depth + 1, scenes.Contains(i), i == check);
                 Skip(Count(65536) * 4);
                 for (int n = Count(16384); n > 0; n--) { Skip(Count(1048576)); Skip(8); }
                 for (int n = Count(256); n > 0; n--) Skip(Count(1048576));
             }
             Function(0, false);
-            return stream.Position == stream.Length ? result : [];
+            return stream.Position == stream.Length ? result : null;
         }
         catch (Exception)
         {
             // Incomplete, unsupported or differently compiled scripts provide no evidence.
-            return [];
+            return null;
         }
     }
 

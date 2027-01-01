@@ -21,7 +21,19 @@ internal static partial class Program
         CatalogQuest? Item(uint id, QuestCatalog.Profile state, HashSet<uint>? completed = null,
             Dictionary<uint, byte>? accepted = null, uint icon = 0) =>
             QuestCatalog.Evaluate(entries[id], state, entries, completed ?? [], accepted ?? [], [], icon);
-        var target = Item(70701, p, [70473]);
+        var unconfirmed = Item(70701, p, [70473]);
+        var target = Item(70701, p, [70473], icon: entries[70701].Item.AvailableIcon);
+        Check(unconfirmed is { PendingOffer: true, CanOffer: false } &&
+              Item(70701, p, [70473], icon: uint.MaxValue) is { PendingOffer: false, CanOffer: false },
+            "普通条件达标需待核实，不可用图标不能标为可接");
+        foreach (var (quest, previous) in new[] { (67093u, 67060u), (67923u, 67092u) })
+        {
+            var local = p with { Area = entries[quest].Item.Territory };
+            var candidate = Item(quest, local, [previous]);
+            Check(candidate is { CanOffer: false, PendingOffer: true } &&
+                new MapSweep(7, local.Area).Next([candidate], [], default, local.Area) == null,
+                $"现场样本 {quest} 只有普通前置、没有匹配标记时不调度交互");
+        }
         Check(target is { CanOffer: true, Territory: 1186, Issuer: 1051389, Level: 90 } &&
             target.Position != default && target.Name == "映射人心的小巷", "同步等级不限制高等级角色，按接取地归属");
         Check(Item(70701, p) is { CanOffer: false } && Item(70701, p with { Level = 85 }, [70473]) is { CanOffer: false } &&
@@ -33,7 +45,8 @@ internal static partial class Program
         var repeat = entries.Values.First(e => e.Item.Repeatable).Item.Id;
         Check(Item(repeat, p, [repeat], new() { [repeat] = 1 }) is
             { Accepted: true, Completed: true, CanOffer: false }, "重复任务仅占一条，已完成和再次接受可以并存");
-        Check(Item(70709, p, [70480]) is { CanOffer: false } && Item(70709, p, [70480, 70690]) is { CanOffer: true },
+        Check(Item(70709, p, [70480]) is { OfferCandidate: false } &&
+            Item(70709, p, [70480, 70690]) is { PendingOffer: true, CanOffer: false },
             "全部前置必须同时满足");
         var series = new QuestSeries(game.Excel.GetSheet<QuestRedo>(), game.Excel.GetSheet<QuestRedoChapterUI>(),
             game.Excel.GetSheet<QuestAcceptAdditionCondition>(), quests);
@@ -122,6 +135,28 @@ internal static partial class Program
             QuestCatalog.MarkerId(70701, 70702) == 0 && QuestCatalog.MarkerId(0, 0) == 0,
             "同一发放人多个任务时严格核对标记编号");
         var first = entries[70701].Item with { CanOffer = true };
+        var pending = first with { CanOffer = false, PendingOffer = true };
+        var plan = new MapSweep(123, first.Territory);
+        Check(plan.Next([pending], [], default, first.Territory) == null &&
+            plan.Next([pending], [], default, 399) == null, "目录估算不能启动本地或跨区接取");
+        plan.Remember([first]);
+        Check(plan.Next([pending], [], default, 399) != null &&
+            plan.Next([pending], [], default, first.Territory) == null, "跨区可返回已确认的地图，点击前需重验");
+        var reviews = new OfferReviews();
+        reviews.Record(first.Id, "发放人只打开服务窗口");
+        var denied = reviews.Apply(first, first.AvailableIcon);
+        Check(!denied.CanOffer && denied.PendingOffer && plan.Next([denied], [], default, first.Territory) == null &&
+            !reviews.Apply(first, first.AvailableIcon).CanOffer, "服务窗口后同一标记反复刷新不能重开");
+        plan.TryOffer(first.Id);
+        plan.Defer(first.Id, 0);
+        plan.Withdraw(first.Id);
+        Check(!plan.CanRetry && plan.Next([pending], [], default, 399) == null &&
+            plan.Accepted([pending], [new(first.Id, first.Name, 1)]).Length == 1, "撤回失败候选仍接受迟到登记");
+        reviews.Apply(pending, 0, fieldVisible: false);
+        Check(!reviews.Apply(first, first.AvailableIcon).CanOffer, "过场和事件临时隐藏标记不能解禁");
+        reviews.Apply(pending, 0);
+        Check(reviews.Apply(first, first.AvailableIcon).CanOffer && plan.TryOffer(first.Id),
+            "游戏重新出现可接证据后恢复");
         var second = first with { Id = 70702, Accepted = true, CanOffer = false };
         var prior = first with { Id = 70703, Completed = true, Repeatable = true };
         var locked = first with { Id = 70704, CanOffer = false };

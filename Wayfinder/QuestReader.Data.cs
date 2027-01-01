@@ -12,8 +12,17 @@ internal sealed unsafe partial class QuestReader
     internal readonly record struct Site(uint LevelId, uint BaseId, ushort Territory,
         Vector3 Position, GoalKind Kind, int Confidence, string Reason, bool AllRequired = false,
         byte CompletionMask = 0, bool ProgressVerified = false, uint EventItemId = 0, bool Alternatives = false,
-        bool RoamingHunt = false, bool UpperCount = false, bool LowGate = false,
-        uint RewardItemId = 0, byte HuntTotal = 0);
+        bool RoamingHunt = false, bool UpperCount = false, byte ItemGate = 0,
+        uint RewardItemId = 0, byte HuntTotal = 0, HuntDrop? Drop = null, float SearchRadius = 0,
+        (int Have, int Need) DropTally = default, EmoteOrder? Emote = null, byte InstructionOrder = 0,
+        SearchTarget[]? Search = null);
+
+    internal static bool IsDutyArea(ExcelSheet<TerritoryType> areas, uint territory) =>
+        territory != 0 && areas.GetRowOrDefault(territory) is { } area &&
+        (area.ContentFinderCondition.RowId != 0 || area.IsPvpZone);
+
+    internal static bool OnlyDutyTargets(ExcelSheet<TerritoryType> areas, Objective[] goals) =>
+        goals.Length > 0 && goals.All(goal => IsDutyArea(areas, goal.Territory));
 
     // Batch runs can reach a mandatory instance before the route planner has a
     // usable coordinate. Inspect the current objective in the game tables first.
@@ -32,9 +41,7 @@ internal sealed unsafe partial class QuestReader
             foreach (var link in todo.ToDoLocation)
             {
                 if (link.RowId == 0) continue;
-                if (levels.GetRowOrDefault(link.RowId) is not { } level ||
-                    areas.GetRowOrDefault(level.Territory.RowId) is not { } area ||
-                    area.ContentFinderCondition.RowId == 0 && !area.IsPvpZone)
+                if (levels.GetRowOrDefault(link.RowId) is not { } level || !IsDutyArea(areas, level.Territory.RowId))
                 {
                     // Alternative open-world locations may still be accessible.
                     duty = false;
@@ -140,7 +147,10 @@ internal sealed unsafe partial class QuestReader
                     id = 0;
                     (kind, confidence, reason) = (GoalKind.Visit, 65, "位置触发区，等待当前任务标记确认");
                 }
-                sites.Add(new(level.RowId, id, (ushort)level.Territory.RowId, point, kind, confidence, reason));
+                sites.Add(new(level.RowId, id, (ushort)level.Territory.RowId, point, kind, confidence, reason,
+                    SearchRadius: kind is GoalKind.Unknown or GoalKind.Fight && level.Type == 51 && id == 0 &&
+                        (level.EventId.RowId == 0 || level.EventId.RowId == row.RowId) &&
+                        level.Radius is > 0 and <= 240 ? level.Radius : 0));
             }
         }
         // ToDo text uses the slot in TodoParams, not the stage number. Only
@@ -222,11 +232,17 @@ internal sealed unsafe partial class QuestReader
 
     internal static bool TalkInstruction(string? text, string? npc, bool group)
     {
-        if (text == null || !text.EndsWith("对话", StringComparison.Ordinal)) return false;
-        if (text.StartsWith("再次和", StringComparison.Ordinal)) text = text[2..];
-        if (!text.StartsWith('和') || text.Length <= 3) return false;
+        if (text is not { Length: > 0 and <= 128 }) return false;
+        text = text.Trim().TrimEnd('。');
+        if (text.StartsWith("再次", StringComparison.Ordinal)) text = text[2..];
+        if (!group && MentionsAction(text, npc, GoalKind.Talk)) return true;
+        if (text.Length <= 3 || text[0] is not ('和' or '与' or '同') ||
+            text[^2..] is not ("对话" or "交谈" or "谈话")) return false;
         var subject = text[1..^2];
         if (subject.IndexOfAny(['，', '。', '、', '；', '！', '？', '\n', '\r']) >= 0) return false;
+        if (subject.Contains('或') || subject.Contains("然后", StringComparison.Ordinal) ||
+            subject.Contains("随后", StringComparison.Ordinal) || subject.Contains("后再", StringComparison.Ordinal) ||
+            subject.Contains("任选", StringComparison.Ordinal)) return false;
         return group || !string.IsNullOrWhiteSpace(npc) &&
             (subject == npc || subject.EndsWith("的" + npc, StringComparison.Ordinal));
     }

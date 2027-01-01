@@ -48,6 +48,12 @@ internal sealed class FieldCombatPolicy
     internal static bool CanDefendAgainst(ulong enemy, ulong selected, bool selectedLive) =>
         enemy is not (0 or 0xE0000000 or ulong.MaxValue) && (!selectedLive || selected == enemy);
 
+    // Only an explicitly bound drop may extend the old search distance.
+    // Never use a large marker to relax the live combat range.
+    internal static float SearchRange(Objective area) => area is
+        { Drop: not null, RoamingHunt: true, SearchRadius: > 0 and <= 240 }
+            ? Math.Min(96f, area.SearchRadius) : 48f;
+
     // A hunt circle describes an area. Its centre can be below a cliff.
     // Only use a live, idle quest enemy as terrain evidence. The actual
     // attack still requires Classify and the native checks on the ground.
@@ -57,7 +63,7 @@ internal sealed class FieldCombatPolicy
         if (!matches || busy || !area.RoamingHunt || area.Kind != GoalKind.Fight ||
             !Expedition.CanAct(area, area.Territory) || !Expedition.Valid(player) ||
             !Expedition.Valid(enemy) || enemy == default ||
-            Vector3.DistanceSquared(area.Position, enemy) > 48 * 48)
+            Vector3.DistanceSquared(area.Position, enemy) > SearchRange(area) * SearchRange(area))
             return float.PositiveInfinity;
         return Vector3.DistanceSquared(player, enemy);
     }
@@ -68,14 +74,27 @@ internal sealed class FieldCombatPolicy
         return MathF.Abs(delta.Y) <= 8 && delta.X * delta.X + delta.Z * delta.Z <= 22 * 22;
     }
 
+    // Seeing a hunt target across a slope is useful for steering, but is
+    // not a reason to descend on the lower side of the slope.
+    internal static bool HuntLanding(Vector3 player, Vector3 enemy)
+    {
+        var delta = player - enemy;
+        return delta.Y is >= -2 and <= 8 && delta.X * delta.X + delta.Z * delta.Z <= 5 * 5;
+    }
+
+    internal static bool RefreshHuntPoint(Vector3 player, Vector3 previous, Vector3 enemy) =>
+        Vector3.DistanceSquared(previous, enemy) > 4 * 4 &&
+        (NearHunt(player, enemy) || Vector3.DistanceSquared(player, previous) <= 8 * 8);
+
     internal static FieldOpponent Classify(bool encounter, bool playerInCombat, bool enemyInCombat,
-        bool targetingPlayer, bool inQuest, float distance, float siteDistance, bool ownEnmity = false)
+        bool targetingPlayer, bool inQuest, float distance, float siteDistance, bool ownEnmity = false,
+        float searchRange = 48)
     {
         if (!float.IsFinite(distance) || distance > 45) return FieldOpponent.None;
         if ((encounter || inQuest) && Retaliate(playerInCombat, enemyInCombat, targetingPlayer, ownEnmity))
             return FieldOpponent.Attacker;
         if (inQuest && playerInCombat && enemyInCombat && ownEnmity) return FieldOpponent.Objective;
-        if (inQuest && !playerInCombat && !enemyInCombat && siteDistance <= 48)
+        if (inQuest && !playerInCombat && !enemyInCombat && siteDistance <= searchRange)
             return FieldOpponent.Objective;
         return FieldOpponent.None;
     }

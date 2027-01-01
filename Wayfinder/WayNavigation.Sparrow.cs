@@ -14,13 +14,22 @@ internal sealed partial class WayNavigation
     private long sparrowRetryAfter;
     private uint failedArea;
     private Vector3 failedDestination;
-    private bool failedSpatial, failedWater;
+    private RouteIntent failedIntent;
 
     // The task runner recreates legs after checking progress. A technical failure
     // should not poison other destinations or be forgotten on that first recheck.
     private bool RecentSparrowFailure(long now) => now < sparrowRetryAfter &&
-        zone == failedArea && failedSpatial == spatial && failedWater == waterPath &&
+        zone == failedArea && failedIntent == routeIntent &&
         Vector3.DistanceSquared(goal, failedDestination) <= 9f;
+
+    // Only the caller that just exhausted its own local leg may bypass a
+    // healthy SPARROW. Never infer a failure from an idle frame or a stop.
+    internal bool CanUsePathfinder(long now, bool localExhausted)
+    {
+        if (disposed || Running || GroundLeg || Stopping || ManualMovement) return false;
+        Scan(now);
+        return (localExhausted || !sparrow.Ready(sp)) && !sparrow.Busy(sp) && Pathfinder.Ready;
+    }
 
     // Keep token ownership separate from the other providers' occupancy.
     // Optional calls are bound to the same assembly as the active lease.
@@ -201,8 +210,13 @@ internal sealed partial class WayNavigation
         if (sparrow.Busy(sp)) return Halt("SPARROW 正在执行其他路线，已让出控制。");
         failedArea = zone;
         failedDestination = goal;
-        failedSpatial = spatial;
-        failedWater = waterPath;
+        failedIntent = routeIntent;
+#if JOURNAL
+        if (Diagnostics?.Invoke() == true)
+            WayJournal.Motion("记录快雀路线失败", $"{MovementKind} · " +
+                (routeIntent.LiveHunt ? "现场讨伐目标" : routeIntent.Kind == GoalKind.Fight ? "讨伐区" : "当前目标") +
+                "，仅同目标同方式附近优先检查备用导航");
+#endif
         sparrowRetryAfter = now + 30000;
         // A technical failure allows a different local engine. Never start a
         // separate MTR itinerary or treat a cancellation as a failed query.

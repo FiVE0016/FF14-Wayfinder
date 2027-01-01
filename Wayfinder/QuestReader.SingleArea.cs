@@ -36,7 +36,7 @@ internal sealed unsafe partial class QuestReader
         {
             var todo = row.TodoParams[i];
             if (todo.ToDoCompleteSeq != sequence) continue;
-            if (index != -1 || todo.ToDoQty is 0 or > 8) return sites;
+            if (index != -1 || todo.ToDoQty > 8) return sites;
             quantity = todo.ToDoQty;
             index = i;
             foreach (var l in todo.ToDoLocation)
@@ -49,20 +49,39 @@ internal sealed unsafe partial class QuestReader
             if (locations == 0) return sites;
         }
         if (index < 0 || counts.Values.Contains(0)) return sites;
+        // An unnumbered TODO normally describes one named actor. Some item
+        // groups repeat the very same circle once per object instead. Its
+        // actual total and individual flags still have to agree before use.
+        var unnumbered = quantity == 0;
+        if (unnumbered && sequence == 255) return sites;
         HashSet<uint> actors = [];
         bool? usesItem = null;
         foreach (var l in row.QuestListenerParams)
         {
             if (l.ActorSpawnSeq != sequence || l.Listener == 0 || l.ActorDespawnSeq == 255) continue;
             var itemListener = l.QuestUInt8A == 8;
+            if (unnumbered && l.ActorDespawnSeq != index) return sites;
             if (usesItem.HasValue && usesItem.Value != itemListener) return sites;
             usesItem = itemListener;
-            if (itemListener && (sequence == 255 || l.ActorDespawnSeq != index || l.Listener >= 2000000)) return sites;
+            if (itemListener && (sequence == 255 || l.ActorDespawnSeq != index)) return sites;
             if (l.Listener is < 1000000 or >= 3000000 || l.QuestUInt8A is not (1 or 8) || l.ItemBool ||
                 l.AcceptBool || l.BehaviorBool || l.QualifiedBool || l.ConditionType != 0 || l.ConditionValue != 0 ||
                 l.Behavior != 0) return sites;
             if (!actors.Add(l.Listener)) return sites;
         }
+        var sceneItems = usesItem == true && sites.Length == 1 && actors.Count is >= 2 and <= 8 &&
+            locations == actors.Count && actors.All(id => id >= 2000000);
+        if (sceneItems)
+        {
+            if (quantity != 0 && quantity != actors.Count) return sites;
+            quantity = actors.Count;
+        }
+        else if (unnumbered)
+        {
+            if (usesItem == true || actors.Count != 1 || locations != 1) return sites;
+            quantity = 1;
+        }
+        if (usesItem == true && !sceneItems && actors.Any(id => id >= 2000000)) return sites;
         if (actors.Count is 0 or > 8 || locations != actors.Count && (locations != 1 || quantity != 1) ||
             quantity != 1 && quantity != actors.Count) return sites;
         var final = sequence == 255;
@@ -71,9 +90,9 @@ internal sealed unsafe partial class QuestReader
         var talk = actors.Any(id => id < 2000000);
         var group = talk && actors.Count > 1;
         if (sites.Length > 1 && (!group || locations != actors.Count)) return sites;
-        if (group)
+        if (group || sceneItems)
         {
-            if (quantity != actors.Count || actors.Any(id => id >= 2000000)) return sites;
+            if (group && actors.Any(id => id >= 2000000)) return sites;
             foreach (var l in row.QuestListenerParams)
                 if (l.ActorSpawnSeq == sequence && actors.Contains(l.Listener) && l.ActorDespawnSeq != index &&
                     !(usesItem == true && l.ActorDespawnSeq == 255 && l.QuestUInt8A == 1))
@@ -102,8 +121,9 @@ internal sealed unsafe partial class QuestReader
                 // Use only the active TODO's targets and resolve their real quest-layer positions.
                 if (items == null || quantity != actors.Count || locations != actors.Count) return sites;
                 var first = actors.First();
-                var title = npcName(first);
-                if (string.IsNullOrWhiteSpace(title) || actors.Any(id => npcName(id) != title)) return sites;
+                var labelFor = sceneItems ? objectName : npcName;
+                var title = labelFor(first);
+                if (string.IsNullOrWhiteSpace(title) || actors.Any(id => labelFor(id) != title)) return sites;
                 var (tool, reward) = TaskItem(row, index, first, script, actors, title, items);
                 if (tool == 0 || reward != 0) return sites;
                 return PlaceActors(expected, false, tool);
@@ -113,6 +133,7 @@ internal sealed unsafe partial class QuestReader
             if (sheet.Count is 0 or > 2000) return sites;
             var match = false;
             var alternatives = false;
+            Site[]? plan = null;
             foreach (var line in sheet)
             {
                 if (!string.Equals(line.ReadStringColumn(0).ToString(), label, StringComparison.OrdinalIgnoreCase)) continue;
@@ -121,14 +142,46 @@ internal sealed unsafe partial class QuestReader
                 // Permit only an item placeholder at the very end of an
                 // explicit object action. Never strip an embedded instruction.
                 var suffix = false;
+                uint collected = 0;
                 foreach (var payload in value.AsSpan())
                 {
                     if (suffix) return sites;
                     if (payload.Type == ReadOnlySePayloadType.Text) continue;
                     if (talk || payload.Type != ReadOnlySePayloadType.Macro || payload.MacroCode != MacroCode.Sheet) return sites;
+                    if (unnumbered && !SheetCell(payload, "EventItem", out collected)) return sites;
                     suffix = true;
                 }
                 var instruction = value.ToString();
+                if (unnumbered)
+                {
+                    var id = actors.Single();
+                    var title = talk ? npcName(id) : objectName(id);
+                    if (string.IsNullOrWhiteSpace(title) || !SearchInstruction(instruction, talk, title, suffix)) return sites;
+                    if (suffix)
+                    {
+                        if (items == null || !QuestItemAlias(row, collected, items, out var item) ||
+                            item.StackSize != 1 || item.Singular.ToString() != title) return sites;
+                    }
+                    else if (!talk && !instruction.EndsWith(title, StringComparison.Ordinal)) return sites;
+                    match = true;
+                    continue;
+                }
+                if (!suffix && actors.Count > 1)
+                {
+                    var targets = actors.Select(id => sites[0] with { BaseId = id,
+                        Kind = talk ? GoalKind.Talk : GoalKind.Interact }).ToArray();
+                    plan = BindInstructions(instruction, targets, quantity,
+                        target => talk ? npcName(target.BaseId) : objectName(target.BaseId));
+                    if (plan != null)
+                    {
+                        foreach (var l in row.QuestListenerParams)
+                            if (l.ActorSpawnSeq == sequence && actors.Contains(l.Listener) &&
+                                l.ActorDespawnSeq != index) return sites;
+                        match = true;
+                        alternatives = plan[0].Alternatives;
+                        continue;
+                    }
+                }
                 var clue = !suffix && ClueSearch(instruction);
                 if (final && !clue || locations != actors.Count && !clue) return sites;
                 if (clue && !group && quantity == 1 && (!talk || final))
@@ -142,7 +195,7 @@ internal sealed unsafe partial class QuestReader
                 }
                 else if (group)
                 {
-                    if (!(TalkInstruction(instruction, null, true) || InterviewInstruction(instruction)) ||
+                    if (quantity != actors.Count || !(TalkInstruction(instruction, null, true) || InterviewInstruction(instruction)) ||
                         instruction.IndexOfAny(['或', '任', '选', '先', '再', ' ']) >= 0) return sites;
                 }
                 else if (!SearchInstruction(instruction, talk, talk ? npcName(actors.Single()) : null, suffix)) return sites;
@@ -166,32 +219,34 @@ internal sealed unsafe partial class QuestReader
                 }
                 match = true;
             }
-            return match ? PlaceActors(expected, alternatives, 0) : sites;
+            return match ? PlaceActors(expected, alternatives, 0, plan) : sites;
         }
         catch (Exception) { return sites; }
 
-        Site[] PlaceActors(string expected, bool alternatives, uint tool)
+        Site[] PlaceActors(string expected, bool alternatives, uint tool, Site[]? plan = null)
         {
             var bg = area.Bg.ToString();
             if (bg.LastIndexOf('/') < 0) return sites;
-            var layout = load("bg/" + bg[..(bg.LastIndexOf('/') + 1)] + "planevent.lgb");
-            if (layout == null) return sites;
+            var path = "bg/" + bg[..(bg.LastIndexOf('/') + 1)];
             Dictionary<uint, Vector3> points = [];
-            foreach (var layer in layout.Layers)
-            foreach (var obj in layer.InstanceObjects)
+            foreach (var file in new[] { "planevent.lgb", "planner.lgb" })
             {
-                var id = obj.Object switch
+                if (load(path + file) is not { } layout) continue;
+                foreach (var layer in layout.Layers)
+                foreach (var obj in layer.InstanceObjects)
                 {
-                    LayerCommon.ENPCInstanceObject e when talk => e.ParentData.ParentData.BaseId,
-                    LayerCommon.EventInstanceObject e when !talk => e.ParentData.BaseId,
-                    _ => 0u
-                };
-                if (!actors.Contains(id)) continue;
-                if (!SearchLayer(layer.Name, expected)) return sites;
-                var p = obj.Transform.Translation;
-                Vector3 pos = new(p.X, p.Y, p.Z);
-                if (!Valid(pos) || pos == default) return sites;
-                if (!points.TryAdd(id, pos)) return sites;
+                    var id = obj.Object switch
+                    {
+                        LayerCommon.ENPCInstanceObject e when talk => e.ParentData.ParentData.BaseId,
+                        LayerCommon.EventInstanceObject e when !talk => e.ParentData.BaseId,
+                        _ => 0u
+                    };
+                    if (!actors.Contains(id)) continue;
+                    if (!SearchLayer(layer.Name, expected)) return sites;
+                    var p = obj.Transform.Translation;
+                    Vector3 pos = new(p.X, p.Y, p.Z);
+                    if (!Valid(pos) || pos == default || !points.TryAdd(id, pos)) return sites;
+                }
             }
             if (points.Count != actors.Count || points.Values.Distinct().Count() != actors.Count) return sites;
             // A shared circle can occur twice in a single objective. Keep its
@@ -202,14 +257,18 @@ internal sealed unsafe partial class QuestReader
                 var nearby = sites.OrderBy(s => Vector3.DistanceSquared(point, s.Position)).ToArray();
                 var nearest = nearby[0];
                 var distance = Vector3.Distance(point, nearest.Position);
-                if (distance > 64 || nearby.Length > 1 &&
+                if (distance > 64 || sceneItems && nearest.SearchRadius > 0 &&
+                    !InCircle(nearest.Position, nearest.SearchRadius, point) || nearby.Length > 1 &&
                     (Vector3.Distance(point, nearby[1].Position) - distance < 1 || --counts[nearest.LevelId] < 0))
                     return sites;
+                var task = plan?.Single(s => s.BaseId == id);
                 resolved.Add(nearest with { BaseId = id, Position = point, Confidence = 88,
                     AllRequired = quantity > 1, Alternatives = alternatives,
-                    EventItemId = tool,
+                    EventItemId = tool, InstructionOrder = task?.InstructionOrder ?? 0,
+                    SearchRadius = sceneItems ? 0 : nearest.SearchRadius,
                     Kind = final ? GoalKind.TurnIn : talk && tool == 0 ? GoalKind.Talk : GoalKind.Interact,
                     Reason = tool != 0 ? $"按任务场景中的实际位置使用道具，共 {quantity} 个目标" :
+                        task != null ? task.Value.Reason :
                         alternatives ? "依次调查本区域内的线索，任务更新后停止" :
                         group ? $"按任务地点逐一交谈，共 {quantity} 人" : quantity > 1 ? $"同一搜索区内需逐件调查，共 {quantity} 件" : "搜索区域、当前任务原文和场景对象一致" });
             }
@@ -250,11 +309,25 @@ internal sealed unsafe partial class QuestReader
         if (talk)
         {
             if (suffix || string.IsNullOrWhiteSpace(name)) return false;
+            if (MentionsAction(text, name, GoalKind.Talk)) return true;
+            if (text.StartsWith("找出", StringComparison.Ordinal))
+            {
+                if (text[2..] == name) return true;
+                // A hiding place can replace the actor's descriptive prefix.
+                // Match the entire noun, not a substring of an unrelated name.
+                var split = text.LastIndexOf('的');
+                return split > 4 && text.Length - split >= 3 &&
+                    (text.StartsWith("找出藏身于", StringComparison.Ordinal) ||
+                     text.StartsWith("找出躲在", StringComparison.Ordinal) ||
+                     text.StartsWith("找出藏在", StringComparison.Ordinal)) &&
+                    text[(split + 1)..] == name[(name.LastIndexOf('的') + 1)..];
+            }
             if (text.EndsWith(name + "对话", StringComparison.Ordinal) &&
                 (text.StartsWith('和') || text.StartsWith('与') || text.StartsWith("再次和", StringComparison.Ordinal))) return true;
             return text.EndsWith("寻找" + name, StringComparison.Ordinal) || text.EndsWith("搜索" + name, StringComparison.Ordinal) ||
                 text == "找到" + name || text == "向" + name + "报告" || text == "和" + name + "汇合";
         }
+        if (!suffix && MentionsAction(text, name, GoalKind.Interact)) return true;
         foreach (var verb in new[] { "调查", "寻找", "搜寻", "回收", "拾取", "检查", "查看", "获取", "获得", "收集", "取得", "捡起" })
         {
             if (suffix ? text.EndsWith(verb, StringComparison.Ordinal) :

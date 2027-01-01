@@ -64,6 +64,29 @@ internal struct RouteProgress
         allowed && stalls is 1 or 2 ? WayRoute.ApproachPoint(player, target, tolerance, stalls) : null;
 }
 
+// Pathfinder reports a whole itinerary, including planning and transfers.
+// Require a continuous local stall beyond the ordinary movement watchdog.
+internal struct PathfinderProgress
+{
+    private RouteProgress movement;
+    private long last, since;
+    private RouteStall stalled;
+
+    internal RouteStall Observe(Vector3 player, Vector3 target, long now, bool localMotion)
+    {
+        if (!localMotion || now < last || now - last > 1000) this = default;
+        last = now;
+        var signal = movement.Observe(player, target, now, localMotion);
+        if (signal == RouteStall.None || signal != stalled)
+        {
+            stalled = signal;
+            since = now;
+            return RouteStall.None;
+        }
+        return now - since >= 5000 ? signal : RouteStall.None;
+    }
+}
+
 internal sealed partial class WayNavigation
 {
     private RouteProgress motion;

@@ -9,7 +9,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../../Wayfinder/Ferry*.cs;../../Wayfinder/Models.cs" />
+    <Compile Include="../../Wayfinder/Ferry*.cs;../../Wayfinder/Models.cs;../../Wayfinder/Expedition.cs" />
     <Reference Include="Dalamud" HintPath="$(DALAMUD_HOME)/Dalamud.dll" />
     <Reference Include="Lumina" HintPath="$(DALAMUD_HOME)/Lumina.dll" />
     <Reference Include="Lumina.Excel" HintPath="$(DALAMUD_HOME)/Lumina.Excel.dll" />

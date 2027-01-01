@@ -55,6 +55,7 @@ internal sealed class Expedition
     internal int Revision { get; private set; }
     internal bool Expired(long now) => now >= limit;
     private readonly List<Objective> used = [];
+    internal bool Tried(Objective candidate) => AlreadyUsed(used, candidate);
     // A request is not proof of completion. Keep the last live dispatch
     // while rechecking the same step so a late journal update wins a retry.
     private Objective? requested;
@@ -65,6 +66,9 @@ internal sealed class Expedition
     private Objective? unconfirmed;
     private (Objective Target, Vector3 Position)? sidestep;
     private int retries, reopened;
+    internal bool WaitingToReopen(long now) => deliveryRetry && State == Journey.Planning && reopened > 0 && now < next;
+    private bool deliveryRetry;
+    internal bool DeliveryAttemptsExhausted => deliveryRetry && reopened >= 4 && State == Journey.Planning;
     private bool submitted;
     private Objective? rewardActor;
     internal bool HandInAlreadySent { get; private set; }
@@ -201,7 +205,7 @@ internal sealed class Expedition
             reopened = 0;
             requested = null;
             submitted = false;
-            used.RemoveAll(g => g.Alternatives);
+            used.RemoveAll(g => g.Alternatives || g.Drop != null);
         }
         if (sequence != seq) used.Clear();
         sequence = seq;
@@ -209,7 +213,7 @@ internal sealed class Expedition
 #if JOURNAL
         WayJournal.Note("阶段核对", $"任务 {QuestId} 阶段 {sequence} 已推进 {Steps} 步");
 #endif
-        atGoal = pendingSince = missingSince = 0;
+        atGoal = pendingSince = missingSince = huntContactUntil = 0;
         next = now + 400;
         limit = now + 180_000;
         State = Journey.Planning;
@@ -234,6 +238,7 @@ internal sealed class Expedition
         // enough idle time for a batch to move on, without consuming this NPC.
         NotSent();
         Recheck(now, reason);
+        deliveryRetry = false;
         reopened = Math.Min(5, reopened + 1);
         next = now + (batch && reopened > 2 ? 20_000 : 1500 << (reopened - 1));
     }
@@ -259,14 +264,16 @@ internal sealed class Expedition
 
     // A closed NPC conversation is not a hand-in. Only release this actor
     // after the UI has closed and a live journal recheck found no progress.
-    internal Decision AfterDialogue(long now, bool batch)
+    internal Decision AfterDialogue(long now, bool batch, uint deliveryRecipient = 0)
     {
         if ((!submitted || rewardActor != null) && State == Journey.Verifying && Mode != RouteMode.Lead &&
-            Locked is { Kind: GoalKind.TurnIn, GateTo: 0 } actor)
+            Locked is { GateTo: 0 } actor && (actor.Kind == GoalKind.TurnIn ||
+            actor.Kind == GoalKind.Talk && deliveryRecipient != 0 && actor.DataId == deliveryRecipient && actor.EventItemId == 0))
         {
             var rewardClosed = rewardActor != null;
             ReleaseTurnIn(actor);
             Plan(sequence, progress, now);
+            deliveryRetry = true;
             reopened = Math.Min(5, reopened + 1);
             var seconds = batch && reopened > 2 ? 20 : Math.Min(60, 4 << (reopened - 1));
             next = now + seconds * 1000;
@@ -279,8 +286,9 @@ internal sealed class Expedition
 
     internal bool TryAnotherSite(Objective[] goals, long now)
     {
-        if (Mode == RouteMode.Lead || !Active || Locked is not { Alternatives: true, Kind: GoalKind.Interact or GoalKind.Fight } old ||
-            !goals.Any(g => g.Alternatives && g.Territory == old.Territory && CanAct(g, old.Territory) &&
+        if (Mode == RouteMode.Lead || !Active || Locked is not { Kind: GoalKind.Interact or GoalKind.Fight } old ||
+            !old.Alternatives && old.Drop == null ||
+            !goals.Any(g => (g.Alternatives || g.Drop != null) && g.Territory == old.Territory && CanAct(g, old.Territory) &&
                 !Same(g, old) && !AlreadyUsed(used, g))) return false;
         if (!AlreadyUsed(used, old)) used.Add(old);
         Recheck(now, "当前位置未找到目标，改查同一阶段的其他候选。");
@@ -415,10 +423,22 @@ internal sealed class Expedition
         (o.EventItemId == 0 || !o.AllRequired || o.ProgressVerified) &&
         Valid(o.Position) && o.Position != Vector3.Zero &&
         (o.Kind == GoalKind.Visit || o is { Kind: GoalKind.Fight, DataId: 0, ObjectId: 0 } ||
+         o is { Kind: GoalKind.Emote, Emote.Id: > 0, EventItemId: 0, GateTo: 0 } &&
+            (o.Emote.Aim switch
+            {
+                EmoteAim.Npc => o.DataId is >= 1000000 and < 2000000,
+                EmoteAim.Scenery => o.DataId is >= 2000000 and < 3000000,
+                EmoteAim.Point => o.DataId == 0 && o.ObjectId == 0 && o.Emote.Radius > 0,
+                _ => false
+            }) ||
          o.DataId != 0 && o.Kind is GoalKind.Talk or GoalKind.TurnIn or GoalKind.Interact);
 
     internal static bool Same(Objective a, Objective b) =>
+        a.GroundUse == b.GroundUse && a.Probe == b.Probe && (!a.Probe || a.Marker == b.Marker && a.Position == b.Position) &&
+        (a.InstructionOrder == 0 && b.InstructionOrder == 0 ||
+         a.InstructionOrder == b.InstructionOrder && a.Marker == b.Marker) &&
         a.Territory == b.Territory && a.Kind == b.Kind && a.DataId == b.DataId && a.EventItemId == b.EventItemId &&
+        a.Drop == b.Drop && a.Emote == b.Emote &&
         (a.ObjectId != 0 && b.ObjectId != 0 ? a.ObjectId == b.ObjectId :
             Vector3.DistanceSquared(a.Position, b.Position) <= 36);
 
@@ -452,7 +472,8 @@ internal sealed class Expedition
 
     // A respawn or refreshed object table may assign a new instance ID to the same point.
     private static bool SameSite(Objective prior, Objective candidate) =>
-        Same(prior, candidate) || prior.DataId == candidate.DataId && prior.Territory == candidate.Territory &&
+        Same(prior, candidate) || prior.Drop == candidate.Drop && prior.InstructionOrder == candidate.InstructionOrder &&
+        prior.DataId == candidate.DataId && prior.Territory == candidate.Territory &&
         Vector3.DistanceSquared(prior.Position, candidate.Position) <= 36;
 
     private static bool AlreadyUsed(List<Objective> used, Objective candidate)
@@ -479,7 +500,8 @@ internal sealed class Expedition
                 if (!(remote.AllRequired && g.AllRequired || remote.Alternatives && g.Alternatives) ||
                     remote.Territory != g.Territory ||
                     remote.Kind != g.Kind || g.Kind is not (GoalKind.Talk or GoalKind.Interact or GoalKind.Fight)) return null;
-                if (remote.Marked != g.Marked ? remote.Marked : remote.DataId <= g.DataId) continue;
+                if (remote.Marked != g.Marked ? remote.Marked :
+                    (remote.Drop?.Marker ?? remote.DataId) <= (g.Drop?.Marker ?? g.DataId)) continue;
             }
             remote = g;
         }
@@ -502,6 +524,15 @@ internal sealed class Expedition
                 .FirstOrDefault();
             if (site != null) return site;
         }
+        // Several active search circles can share a destination map. Choose
+        // one stable entry marker, then rank the unfinished sites after arrival.
+        if (mode == RouteMode.Continuous && CrossZones && goals.Length > 1 &&
+            goals[0].Territory != 0 && goals[0].Territory != territory &&
+            goals.All(s => s.Territory == goals[0].Territory && s is
+                { Marked: true, Kind: GoalKind.Unknown, DataId: 0, SearchRadius: > 0, Confidence: >= 70 and < 80 } &&
+                Valid(s.Position) && s.Position != default))
+            return goals.Where(s => (Locked == null || Same(s, Locked)) && (!Active || !AlreadyUsed(used, s)))
+                .OrderBy(s => s.Position.X).ThenBy(s => s.Position.Z).ThenBy(s => s.Position.Y).FirstOrDefault();
         if (mode == RouteMode.OneStep || goals.Length != 1) return null;
         var g = goals[0];
         // A destination alone can authorize a user-requested walk, never an
@@ -532,6 +563,20 @@ internal sealed class Expedition
 
     internal bool Current(QuestEntry quest, ulong stamp) =>
         quest.Id == QuestId && quest.Sequence == sequence && stamp == progress;
+
+    internal void ShoppingLeg(Objective destination)
+    {
+        Locked = destination;
+        State = Journey.Travelling;
+        Status = $"采购交付品，正在前往{destination.Name}。";
+    }
+
+    internal void ReturnFromShopping(ushort territory, long now)
+    {
+        if (State is not (Journey.Planning or Journey.Travelling) || territory == 0) return;
+        zone = territory;
+        Plan(sequence, progress, now);
+    }
 
     // A cutscene can transport the character without an active navigation route.
     // Wait without sending input. A new territory never counts as quest progress.
@@ -699,7 +744,34 @@ internal sealed class Expedition
         return now - journalGap.Value < 4000;
     }
 
-    internal static float Tolerance(Objective o) => o.Kind == GoalKind.Visit ? 1.4f : 2.85f;
+    private long huntContactUntil;
+
+    // A distant, verified monster may already be visible at the search area.
+    // Let normal travel approach it. FieldCombat must still recheck the live
+    // target and the native attack range on every scan.
+    internal void ObserveHuntContact(Objective goal, long now)
+    {
+        if (Mode == RouteMode.Lead || State is not (Journey.AwaitProgress or Journey.Travelling) ||
+            !goal.RoamingHunt || !CanAct(goal, zone) || Locked == null || !Same(Locked, goal)) return;
+        huntContactUntil = now + 600;
+    }
+
+    internal static float Tolerance(Objective o) => o.Emote?.Tolerance ?? (o.Kind == GoalKind.Visit ? 1.4f : 2.85f);
+
+    // Type 51 search markers describe a region, not a walkable floor. Limit
+    // the handoff to its central patch. Never apply it to a specific actor,
+    // event item or trigger. The caller must first verify actual ground state.
+    internal static bool AtSearchArea(Objective goal, ushort territory, Vector3 player)
+    {
+        if (territory == 0 || goal.Territory != territory || !Valid(player) ||
+            goal is not { SearchRadius: > 0 and <= 240, DataId: 0, ObjectId: 0, EventItemId: 0, RewardItemId: 0 } ||
+            !(goal.RoamingHunt && goal.Kind == GoalKind.Fight && CanAct(goal, territory) ||
+              goal is { Kind: GoalKind.Unknown, Marked: true, Confidence: >= 70 and < 80 } &&
+              Valid(goal.Position) && goal.Position != default)) return false;
+        var delta = player - goal.Position;
+        var radius = Math.Min(goal.SearchRadius, 16f);
+        return Math.Abs(delta.Y) <= 8 && delta.X * delta.X + delta.Z * delta.Z <= radius * radius;
+    }
 
     // A broad roaming marker can be embedded below the local terrain.
     // Stop descending at its footprint and rescan. This grants neither
@@ -753,8 +825,22 @@ internal sealed class Expedition
         // consuming the same stack at a different site while that cast is pending.
         if (State == Journey.Planning && submitted && requested is { EventItemId: > 0, AllRequired: true })
             return Wait("已提交任务道具，等待游戏确认后再处理下一个地点。");
+        if (State == Journey.AwaitProgress && now < huntContactUntil &&
+            Locked is { RoamingHunt: true } hunt && goals.Any(g => Same(g, hunt)))
+        {
+            State = Journey.Travelling;
+            limit = now + 180_000;
+        }
         if (State == Journey.AwaitProgress)
         {
+            if (Locked is { Kind: GoalKind.Emote, Emote: { } action } previous)
+            {
+                var target = goals.FirstOrDefault(g => Same(g, previous) && CanAct(g, zone));
+                if (target == null || !action.InRange(player, target.Position))
+                    return Recheck(now, "动作目标或站位已变化，重新核对。");
+                Locked = target;
+                return Wait(Status);
+            }
             if (Locked is { Kind: GoalKind.Fight } fight && goals.Any(g => Same(g, fight)))
             {
                 if (now < limit) return Wait(Status);
@@ -826,8 +912,15 @@ internal sealed class Expedition
         var moveAside = NeedsSidestep(current, player);
         if (!moveAside) sidestep = null;
         var near = live && d <= 4.5f;
-        var reached = live ? !moveAside && (reachable?.Invoke(current) ?? d <= 3.5f) : d <= Tolerance(current);
-        if (onHuntGround && Mode != RouteMode.Lead && AboveHuntMarker(current, zone, player)) reached = true;
+        var reached = current.Emote is { } emote ? emote.InRange(player, current.Position) :
+            live ? !moveAside && (reachable?.Invoke(current) ?? d <= 3.5f) : d <= Tolerance(current);
+        // Ground casts have no selectable object. Their usable range is independent
+        // of both the walking tolerance and the ordinary interaction radius.
+        if (current.GroundTarget && Mode != RouteMode.Lead && !requireLanding && current.Territory == zone)
+            reached = reachable?.Invoke(current) ?? reached;
+        if (onHuntGround && Mode != RouteMode.Lead &&
+            (AtSearchArea(current, zone, player) || AboveHuntMarker(current, zone, player))) reached = true;
+        if (current.RoamingHunt && now < huntContactUntil) reached = false;
         if (requireLanding || current.Territory != zone || !reached)
         {
             atGoal = 0;
@@ -836,6 +929,12 @@ internal sealed class Expedition
             return new(Intent.Travel, current, Status, Adjust: near);
         }
         if (Mode == RouteMode.Lead) return FinishStep("已带到目标附近，后续操作由你完成。");
+        if (current is { Kind: GoalKind.Emote, Emote: { } order } && CanAct(current, zone))
+        {
+            State = Journey.AwaitProgress;
+            Revision++;
+            return Wait($"已到动作地点，准备执行「{order.Name}」。");
+        }
         if (current.Kind == GoalKind.Fight && CanAct(current, zone))
         {
             State = Journey.AwaitProgress;
@@ -854,7 +953,7 @@ internal sealed class Expedition
         }
         if (atGoal == 0) atGoal = now;
         if (now - atGoal < 450) return Wait("已到附近，复核目标身份。");
-        if (current.ObjectId == 0 || current.Kind == GoalKind.Visit)
+        if (current.ObjectId == 0 && !current.GroundTarget || current.Kind == GoalKind.Visit)
         {
             if (now - atGoal > 5500)
             {
@@ -1026,6 +1125,9 @@ internal sealed class RecoveryPolicy
 // are read again for each launch. No input or client object survives a switch.
 internal sealed class AcceptedBatch
 {
+    private int stalledRounds, previousCompleted;
+    internal static int RetryDelay(int attempts) => 15000 << Math.Clamp(attempts - 1, 0, 4);
+    internal int RetryDelayMs => RetryDelay(stalledRounds);
     private readonly List<QuestEntry> items;
     private int index;
     private int step;
@@ -1036,6 +1138,13 @@ internal sealed class AcceptedBatch
     internal int Total => items.Count;
     internal int Completed => index - Deferred.Count;
     internal List<uint> Deferred { get; } = [];
+    private readonly HashSet<uint> shelved = [];
+    // Hints live only for the current character's queue. They influence the order
+    // of a retry pass, never the objective, permission to interact or completion.
+    private sealed record RetrySite(byte Stage, ulong Stamp, ushort Area, Vector3 Point,
+        uint[] Actors, int Misses);
+    private readonly Dictionary<uint, RetrySite> retrySites = [];
+    private bool retrying;
     internal bool Done => index >= Total;
     internal QuestEntry Current => items[index];
     internal string Status => $"列表 {Math.Min(index + 1, Total)}/{Total} · 完成 {Completed} · 暂放 {Deferred.Count}";
@@ -1059,6 +1168,54 @@ internal sealed class AcceptedBatch
     }
 
     internal void Present() => missingSince = null;
+    internal void RememberWait(QuestEntry quest, ulong stamp, ushort area, Vector3 player,
+        Objective[] remaining, bool advanced)
+    {
+        if (Map || Done || !Launched || Current.Id != quest.Id || stamp == 0 || area == 0 ||
+            !Expedition.Valid(player)) return;
+        var local = remaining.Where(g => g.Territory == area && Expedition.Valid(g.Position)).ToArray();
+        var ids = local.SelectMany(g => (g.Search ?? []).Select(t => t.Actor).Append(g.DataId))
+            .Where(id => id is >= 1000000 and < 3000000).Distinct().Take(32).ToArray();
+        var repeats = !advanced && retrySites.TryGetValue(quest.Id, out var old) &&
+            old.Stage == quest.Sequence && old.Stamp == stamp ? Math.Min(6, old.Misses + 1) : 1;
+        retrySites[quest.Id] = new(quest.Sequence, stamp, area, player, ids, repeats);
+    }
+
+    // Evaluate the remaining suffix once at each hand-off. Every non-shelved
+    // item still gets one turn per pass, including distant or unobserved sites.
+    internal bool PreferRetry(ushort area, Vector3 player, Func<uint, ulong> progress, Func<uint, bool> visible)
+    {
+        if (!retrying || Done || Launched || missingSince != null || index + 1 >= Total ||
+            area == 0 || !Expedition.Valid(player)) return false;
+        var best = index;
+        var score = float.PositiveInfinity;
+        for (int i = index; i < Total; ++i)
+        {
+            var id = items[i].Id;
+            float cost = 250;
+            if (retrySites.TryGetValue(id, out var site))
+            {
+                var stamp = progress(id);
+                if (stamp != 0 && stamp != site.Stamp) cost = -2000;
+                else if (site.Area != area) cost = 5000 + site.Misses * 30;
+                else
+                {
+                    float distance = Vector3.Distance(player, site.Point);
+                    cost = distance + site.Misses * 30;
+                    if (distance <= 120 && site.Actors.Any(visible)) cost = distance - 1000;
+                }
+            }
+            if (cost >= score) continue;
+            score = cost;
+            best = i;
+        }
+        if (best == index) return false;
+        var selected = items[best];
+        items.RemoveAt(best);
+        items.Insert(index, selected);
+        return true;
+    }
+
     internal bool Missing(long now)
     {
         missingSince ??= now;
@@ -1078,9 +1235,11 @@ internal sealed class AcceptedBatch
         return now - idleSince >= 15000;
     }
 
-    internal void Finish(bool completed)
+    internal void Finish(bool completed, bool skipRetry = false)
     {
         if (Done) return;
+        if (!completed && skipRetry) shelved.Add(Current.Id);
+        if (completed || skipRetry) retrySites.Remove(Current.Id);
         if (!completed) Deferred.Add(Current.Id);
         index++;
         Launched = false;
@@ -1092,12 +1251,15 @@ internal sealed class AcceptedBatch
     internal bool RetryDeferred()
     {
         if (!Done || Deferred.Count == 0) return false;
-        var retry = items.Where(q => Deferred.Contains(q.Id)).ToArray();
-        if (retry.Length != Deferred.Count) return false;
-        items.RemoveAll(q => Deferred.Contains(q.Id));
+        var retry = items.Where(q => Deferred.Contains(q.Id) && !shelved.Contains(q.Id)).ToArray();
+        if (retry.Length == 0 || retry.Length + shelved.Count != Deferred.Count) return false;
+        stalledRounds = Completed > previousCompleted ? 1 : stalledRounds + 1;
+        retrying = true;
+        previousCompleted = Completed;
+        items.RemoveAll(q => Deferred.Contains(q.Id) && !shelved.Contains(q.Id));
         index = items.Count;
         items.AddRange(retry);
-        Deferred.Clear();
+        Deferred.RemoveAll(id => !shelved.Contains(id));
         sampled = idleSince = missingSince = null;
         Launched = false;
         return true;

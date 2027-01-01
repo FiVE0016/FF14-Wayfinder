@@ -21,6 +21,11 @@ internal class PathfinderMonitor(IDalamudPluginInterface pi)
         value.Item3 > Environment.TickCount64 && value.Item1.TryGetTarget(out var gate) &&
         ReferenceEquals(gate, endpoint.Handler);
 
+    internal bool Releasing => Reserved && Thread.GetData(Dispatch) is
+        ValueTuple<WeakReference<Delegate>, WeakReference<object>, long> hold &&
+        hold.Item2.TryGetTarget(out var client) && ReferenceEquals(client, this) &&
+        Read().State == NavigationState.Calculating;
+
     protected void Reserve(Delegate gate) => Thread.SetData(Dispatch,
         (new WeakReference<Delegate>(gate), new WeakReference<object>(this), Environment.TickCount64 + 2000));
 
@@ -37,6 +42,8 @@ internal class PathfinderMonitor(IDalamudPluginInterface pi)
     private readonly ICallGateSubscriber<bool> ready = pi.GetIpcSubscriber<bool>("Pathfinder.Ready");
 
     internal bool Busy => Read().Yield;
+    protected bool AcceptsTrips => version.HasFunction && version.InvokeFunc() == 1 &&
+        ready.HasFunction && ready.InvokeFunc();
 
     // Ready excludes duties but does not imply idle. Check movement first, even
     // if the player has disabled new IPC requests since starting a trip.
@@ -55,7 +62,7 @@ internal class PathfinderMonitor(IDalamudPluginInterface pi)
         // disqualify this provider, not suppress a healthy ground driver.
         try
         {
-            if (version.HasFunction && version.InvokeFunc() == 1 && ready.HasFunction && ready.InvokeFunc())
+            if (AcceptsTrips)
                 return new(NavigationState.Idle, CanRoute: true);
         }
         catch (Exception) { }
@@ -150,6 +157,39 @@ internal sealed class PathfinderTravel(IDalamudPluginInterface pi) : PathfinderM
 
     private bool SameProvider => submitted != null && submitted.TryGetTarget(out var old) &&
         ReferenceEquals(old, endpoint.Handler);
+
+    // v1 delivers Finished(false, ...) for the old destination *inside* GoTo.
+    // Only the controller with the original receipt may replace that destination.
+    // Do not use Ready/Start here: they deliberately reject occupied routes.
+    internal PathfinderResult TryRetarget(uint area, Vector3 target)
+    {
+        var state = Poll();
+        if (state != PathfinderResult.Running) return state;
+        try
+        {
+            if (!SameProvider || endpoint.Handler is not { } binding)
+                return Clear(PathfinderResult.Interrupted);
+            if (!Travelling.InvokeFunc()) return PathfinderResult.Busy;
+            if (arrived != null || asker.InvokeFunc() is not { Length: > 0 } current ||
+                current != (owner ?? Caller)) return Clear(PathfinderResult.Interrupted);
+            if (SparrowOccupied()) { Stop(); return PathfinderResult.Interrupted; }
+            if (area > 0 && float.IsFinite(target.LengthSquared()) && AcceptsTrips && point.HasFunction)
+            {
+                Reserve(binding);
+                if (point.InvokeFunc(area, target) == "")
+                {
+                    // The old callback is consumed. Keep the provider, caller and
+                    // subscription, and await a distinct receipt for the new leg.
+                    arrived = null;
+                    idleSince = 0;
+                    return PathfinderResult.Running;
+                }
+            }
+        }
+        catch (Exception) { /* Retire our old destination before falling back. */ }
+        Stop();
+        return PathfinderResult.Failed;
+    }
 
     internal PathfinderResult Poll()
     {

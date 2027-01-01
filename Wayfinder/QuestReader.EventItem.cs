@@ -7,8 +7,8 @@ namespace Wayfinder;
 
 internal sealed unsafe partial class QuestReader
 {
-    // Literal CN instructions and sheet macros share the same grammar. Keep
-    // explicit references as tokens so a same-name item cannot replace a typed ID.
+    // Literal CN instructions and sheet macros share the same grammar.
+    // Keep typed references distinct from literal names and from each other.
     private static (uint Use, uint Collect) TaskItem(Quest row, int slot, uint target,
         Func<string, ExcelSheet<RawRow>> script, HashSet<uint>? targets = null, string? name = null,
         ExcelSheet<EventItem>? items = null)
@@ -72,6 +72,22 @@ internal sealed unsafe partial class QuestReader
             if (target == 0) return candidates.Count == 1 ? (candidates[0].Id, 0u) : default;
             if (string.IsNullOrWhiteSpace(name)) return default;
 
+            // A CN text macro can borrow another quest's item for its display
+            // name. Only a single explicit target and a single use instruction
+            // allow this. The usable ID must come from this quest's own ITEMs.
+            if (name == marker && targets?.Count == 1 && typed.Count == 1 && items != null)
+            {
+                var cited = typed.Single();
+                if (items.GetRowOrDefault(cited) is { } other && other.Quest.RowId != 0 &&
+                    other.Quest.RowId != row.RowId && !other.Singular.IsEmpty &&
+                    ItemInstruction(body, name, Token(cited)))
+                {
+                    var display = other.Singular.ToString();
+                    var matches = candidates.Where(c => c.Text == display).ToArray();
+                    return matches.Length == 1 ? (matches[0].Id, 0u) : default;
+                }
+            }
+
             (uint Use, uint Collect) found = default;
             foreach (var use in candidates)
             {
@@ -104,9 +120,19 @@ internal sealed unsafe partial class QuestReader
                 !body.EndsWith(collect, StringComparison.Ordinal) || body.Length <= collect.Length + 2) return false;
             var end = body.Length - collect.Length;
             if (body[(end - 2)..end] is not ("获取" or "获得" or "收集" or "取得")) return false;
-            body = body[..(end - 2)].TrimEnd(' ', '\u3000', '\n', '\r', '，', '。', '、', '并');
+            body = body[..(end - 2)].TrimEnd(' ', '\u3000', '\n', '\r', '，', '。', '、');
+            foreach (var connection in new[] { "接着", "随后", "然后", "再", "并" })
+                if (body.EndsWith(connection, StringComparison.Ordinal))
+                {
+                    body = body[..^connection.Length].TrimEnd(' ', '，', '。', '、');
+                    break;
+                }
+            if (body.StartsWith('先')) body = body[1..];
+            if (body.EndsWith(use + "后", StringComparison.Ordinal)) body = body[..^1];
         }
-        if (body == $"在{target}使用{use}" || body == $"对{target}使用{use}" || body == $"向{target}使用{use}")
+        if (body == $"在{target}使用{use}" || body == $"对{target}使用{use}" || body == $"向{target}使用{use}" ||
+            body == $"对着{target}使用{use}" || body == $"在{target}处使用{use}" ||
+            body == $"在{target}附近使用{use}")
             return true;
         // A capture can name a tool and a target without naming the item
         // awarded on success. Never treat a later delivery as the tool.
@@ -116,6 +142,8 @@ internal sealed unsafe partial class QuestReader
             var rest = body[start..];
             if (!rest.StartsWith(use, StringComparison.Ordinal)) return false;
             rest = rest[use.Length..];
+            if (rest == $"破坏{target}" || rest == $"爆破{target}" ||
+                rest == $"将{target}破坏" || rest == $"将{target}爆破") return true;
             foreach (var verb in new[] { "捕获", "捕捉", "抓住", "套住", "网住" })
             {
                 if (rest == verb + target || rest == $"将{target}{verb}") return true;
@@ -127,7 +155,8 @@ internal sealed unsafe partial class QuestReader
         }
         if (body.Length < 2 || body[0] is not ('把' or '将')) return false;
         var action = body[1..];
-        return action == $"{use}撒在{target}上" || action == $"{use}洒在{target}上" ||
+        return action == $"{use}供奉给{target}" ||
+            action == $"{use}撒在{target}上" || action == $"{use}洒在{target}上" ||
             action == $"{use}涂在{target}上" || action == $"{use}放在{target}上";
     }
 
@@ -217,7 +246,9 @@ internal sealed unsafe partial class QuestReader
         }
         var (item, reward) = TaskItem(row, slot, sites[0].BaseId, script, targets, name, items);
         if (item == 0 || items.GetRowOrDefault(item) is not { } key) return sites;
-        if (reward == 0 && row.TodoParams[slot].ToDoQty != sites.Length) return sites;
+        // An uncounted action is unambiguous only at a single verified site.
+        var quantity = row.TodoParams[slot].ToDoQty;
+        if (reward == 0 && quantity != sites.Length && (group || quantity != 0)) return sites;
         var reason = $"在任务指定对象上使用「{key.Singular}」";
         if (reward != 0)
         {

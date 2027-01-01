@@ -29,7 +29,7 @@ internal sealed unsafe partial class QuestCatalog
         bool hasChapter = false;
         bool Eligible(CatalogQuest item, Quest row) =>
             !item.Completed && !item.Repeatable && skip?.Contains(item.Id) != true &&
-            item.Accepted == active.ContainsKey(item.Id) && (item.Accepted || item.CanOffer) &&
+            item.Accepted == active.ContainsKey(item.Id) && (item.Accepted || item.OfferCandidate) &&
             item.Issuer != 0 && item.Territory != 0 && item.Position != default && Expedition.Valid(item.Position) &&
             Prerequisites(row, finished, active);
         foreach (var item in snapshot)
@@ -78,6 +78,7 @@ internal sealed unsafe partial class QuestCatalog
             source[id].Row.QuestLock.Any(l => l.RowId == c.Quest.Id) ||
             source[c.Quest.Id].Row.QuestLock.Any(l => l.RowId == id)));
         var best = choices.OrderByDescending(c => c.Rank).ThenByDescending(c => c.Quest.Accepted)
+            .ThenByDescending(c => c.Quest.CanOffer)
             .ThenByDescending(c => c.Quest.Issuer == prior.Row.TargetEnd.RowId)
             .ThenBy(c => c.Quest.Territory == current ? Vector3.DistanceSquared(player, c.Quest.Position) : float.MaxValue)
             .ThenBy(c => c.Quest.Id).FirstOrDefault().Quest;

@@ -5,8 +5,7 @@ using Dalamud.Plugin.Services;
 
 namespace LocalToolkit.Styling;
 
-// Shared source. Freeze the first-use decision before any initial settings save.
-// Pending survives a reload before the first visible frame, shown survives upgrades.
+// Each assembly and profile remembers only the last version it actually displayed.
 internal sealed class StarterGuide
 {
     internal readonly record struct Step(string Title, string Text, string Tip);
@@ -16,6 +15,7 @@ internal sealed class StarterGuide
     private readonly Step[] steps;
     private readonly IPluginLog? log;
     private readonly string? receipt;
+    internal static readonly string Version = typeof(StarterGuide).Assembly.GetName().Version!.ToString();
     private bool pending, requested, automatic;
     private int current;
 
@@ -25,7 +25,7 @@ internal sealed class StarterGuide
         this.log = log;
         try
         {
-            receipt = FirstUse(pi.ConfigFile.FullName, pi.ConfigDirectory.FullName);
+            receipt = FirstUse(pi.ConfigDirectory.FullName, Version);
             pending = receipt != null;
         }
         catch (Exception ex) { log.Warning("[新手教程] 无法读取展示记录，仍可手动查看。{Kind}", ex.GetType().Name); }
@@ -38,17 +38,12 @@ internal sealed class StarterGuide
         this.steps = steps;
     }
 
-    internal static string? FirstUse(string config, string directory)
+    internal static string? FirstUse(string directory, string version)
     {
         var file = Path.Combine(directory, "starter-guide.state");
-        if (File.Exists(file)) return File.ReadAllText(file) == "pending" ? file : null;
-        // A previous installation can have a journal or replay but no settings JSON.
-        if (File.Exists(config) || File.Exists(config + ".bak") ||
-            Directory.Exists(directory) && (Directory.EnumerateFiles(directory).Any() ||
-                Directory.EnumerateDirectories(directory).Any(dir => Directory.EnumerateFileSystemEntries(dir).Any()))) return null;
-        Directory.CreateDirectory(directory);
-        File.WriteAllText(file, "pending");
-        return file;
+        // Legacy "shown" and "pending" have no version. Old configuration,
+        // journals and replays do not exempt existing users from a new release.
+        return File.Exists(file) && File.ReadAllText(file).Trim() == "shown " + version ? null : file;
     }
 
     // The four assemblies use different load contexts. Share only a short-lived
@@ -82,7 +77,14 @@ internal sealed class StarterGuide
         if (automatic) Claim(ImGui.GetFrameCount());
         if (!pending) return;
         pending = false;
-        try { File.WriteAllText(receipt!, "shown"); }
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(receipt!)!);
+            var tmp = receipt + ".tmp";
+            File.WriteAllText(tmp, "shown " + Version);
+            File.Move(tmp, receipt!, true);
+            log?.Information("[新手教程] 本版本首次显示 {Version}", Version);
+        }
         catch (Exception ex) { log?.Warning("[新手教程] 无法保存展示记录。{Kind}", ex.GetType().Name); }
     }
 
@@ -99,13 +101,13 @@ internal sealed class StarterGuide
         var gap = ImGui.GetStyle().ItemSpacing;
         var button = ImGui.GetFrameHeight();
         var compact = area.X < 30 * em;
-        var accent = command switch
+        var accent = UiPaint.Color(UiPart.Accent, command switch
         {
             "/sparrow" => new Vector4(1f, .74f, .34f, 1),
             "/wf" => new Vector4(.78f, .72f, 1f, 1),
             "/dredgen" => new Vector4(1f, .75f, .51f, 1),
             _ => new Vector4(.49f, .85f, 1f, 1)
-        };
+        });
         ImGui.PushID("##StarterGuide");
         ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(accent.X, accent.Y, accent.Z, .36f));
         ImGui.PushStyleColor(ImGuiCol.ButtonActive, new Vector4(accent.X, accent.Y, accent.Z, .51f));
@@ -153,7 +155,7 @@ internal sealed class StarterGuide
                         ImGui.Spacing();
                         ImGui.Separator();
                         ImGui.Spacing();
-                        ImGui.TextUnformatted("再次查看   " + command + " guide");
+                        ImGui.TextUnformatted("再次查看   使用说明 → 新手教程   " + command + " guide");
                     }
                     finally { ImGui.PopTextWrapPos(); }
                 }
@@ -183,5 +185,108 @@ internal sealed class StarterGuide
             return leave;
         }
         finally { ImGui.PopStyleColor(2); ImGui.PopID(); }
+    }
+}
+
+// Keep the navigation row fixed. Small windows use one full-width selector,
+// leaving the same amount of space for each page and the lesson controls.
+internal static class GuideTabs
+{
+    internal static readonly string[] Titles = ["功能介绍", "新手教程", "更新历史", "致谢", "插件推荐"];
+
+    internal static void Draw(ref int selected, StarterGuide? guide, Action features, Action history, Action? thanks = null)
+    {
+        if ((uint)selected >= Titles.Length) selected=0;
+        var em=ImGui.GetFontSize();
+        var area=ImGui.GetContentRegionAvail();
+        if (area.X<=0 || area.Y<=0) return;
+        ImGui.PushID("##SeriesManual");
+        try
+        {
+            var page=selected;
+            var gap=ImGui.GetStyle().ItemSpacing.X;
+            var w=MathF.Floor((area.X-gap*(Titles.Length-1))/Titles.Length);
+            if (w<ImGui.CalcTextSize(Titles[0]).X+2*ImGui.GetStyle().FramePadding.X+em*.4f)
+            {
+                ImGui.SetNextItemWidth(-1);
+                if (ImGui.BeginCombo("##section",Titles[page]))
+                {
+                    try
+                    {
+                        for (int i=0;i<Titles.Length;i++)
+                        {
+                            if (ImGui.Selectable(Titles[i],page==i)) selected=i;
+                            if (page==i) ImGui.SetItemDefaultFocus();
+                        }
+                    }
+                    finally { ImGui.EndCombo(); }
+                }
+            }
+            else
+            {
+                var accent=ImGui.GetColorU32(ImGuiCol.CheckMark);
+                for (int i=0;i<Titles.Length;i++)
+                {
+                    if(i!=0) ImGui.SameLine();
+                    bool active=page==i;
+                    if(active) ImGui.PushStyleColor(ImGuiCol.Button,ImGui.GetColorU32(ImGuiCol.ButtonActive));
+                    try
+                    {
+                        var width=i==Titles.Length-1 ? area.X-(w+gap)*i : w;
+                        if(ImGui.Button(Titles[i],new Vector2(width,ImGui.GetFrameHeight()+em*.4f))) selected=i;
+                        if(active)
+                        {
+                            var a=ImGui.GetItemRectMin();
+                            var b=ImGui.GetItemRectMax();
+                            ImGui.GetWindowDrawList().AddRectFilled(new(a.X,b.Y-Math.Max(1,em*.11f)),b,accent);
+                        }
+                    }
+                    finally { if(active) ImGui.PopStyleColor(); }
+                }
+            }
+            if(selected==1 && page!=1) guide?.Restart();
+            ImGui.Spacing();
+            if (selected==1 && guide!=null)
+            {
+                if(guide.Draw()) selected=0;
+                return;
+            }
+            ImGui.PushID(selected);
+            var visible=ImGui.BeginChild("##sectionBody",Vector2.Zero,false);
+            try
+            {
+                if(!visible) return;
+                switch(selected)
+                {
+                    case 1: ImGui.TextWrapped("教程暂时不可用。"); break;
+                    case 2: history(); break;
+                    case 3: if(thanks!=null) thanks(); else CompanionPlugins.Draw(true); break;
+                    case 4: CompanionPlugins.Draw(); break;
+                    default: features(); break;
+                }
+            }
+            finally { ImGui.EndChild(); ImGui.PopID(); }
+        }
+        finally { ImGui.PopID(); }
+    }
+}
+
+internal static class GuideArt
+{
+    // Fade only freshly submitted decoration vertices. Preserve both the
+    // anti-aliased edge and the user's original opacity over any background.
+    internal static void FadeLeft(ImDrawListPtr draw, int first, float startX, float width)
+    {
+        if (!(width>0) || (uint)first>=(uint)draw.VtxBuffer.Size) return;
+        var vertices=draw.VtxBuffer.AsSpan();
+        for (int i=first;i<vertices.Length;i++)
+        {
+            ref var v=ref vertices[i];
+            float t=(v.Pos.X-startX)/width;
+            if (t>=1 || (v.Col>>24)==0) continue;
+            t=Math.Max(0,t);
+            float alpha=t*t*(3-2*t);
+            v.Col=(v.Col&0x00ffffffu) | ((uint)MathF.Round((v.Col>>24)*alpha)<<24);
+        }
     }
 }

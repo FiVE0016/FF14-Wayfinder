@@ -1,6 +1,6 @@
 namespace LocalToolkit;
 
-// Chinese BossMod Reborn 7.5.8.37 and 7.5.8.39. Both builds share these normalized IL fingerprints.
+// Chinese BossMod Reborn 7.5.8.37, .39 and .40. Only four of these methods changed in .40.
 internal static class BossRebornMethods
 {
     internal static readonly string[] Hashes =
@@ -33,5 +33,10 @@ internal static class BossRebornMethods
         "6154B91C33722C8B05ABED31E051108662EE239D6B5210C13B22F9579B17F67E", // AI.AIBehaviour.PlanNavigation
         "01BC441033592C2BD0870C85D75DB8BEAEABF57ECD36CB981160A73EA99295E9", // AI.AIBehaviour.PlanPositional
         "8626B87358E33FAB6EEA1D9A161BDCD45D22D22EF4964D1B6C533E93D056E694", // AI.AIBehaviour.WantedPositional
+        // .40 uses AISettings.Current and ModuleMovement instead of the previous preset.
+        "EEC63CD532EC9C67B6B9896ACAB9E75A65D90C3DD2DF3B830070E2BBF416F2F4", // AI.AIManager.Update
+        "4EC2B47D47372ED8D7E5A0C7DED9E3F28CEA57E96CB679F7B55B431391550AC0", // AI.AIManager.SwitchToFollow
+        "5395704E228B96A488B11A5E934F3B329926D4BEC761A8D18B21F3E5798F915D", // AI.AIBehaviour.PlanNavigation
+        "A26E50D26C87CBDF1E6F21ACDA489854E41EBF7E88D7BCA167C20F94973289ED", // AI.AIBehaviour.WantedPositional
     ];
 }

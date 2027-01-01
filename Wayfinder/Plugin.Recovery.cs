@@ -84,7 +84,7 @@ public sealed partial class Plugin
             return;
         }
         ResetAcceptance();
-        emoteStep = default;
+        EndEmote(Environment.TickCount64);
         sceneGrace = 0;
         journeyOwner = chosenOwner;
 #if JOURNAL
@@ -172,6 +172,7 @@ public sealed partial class Plugin
         var quest=registered ? registeredStart.Quest : run.Mode!=RouteMode.Lead && (run.Active || run.Requested) &&
             (!MapActive || BatchActive) && batch is not {Launched:false} ? run.QuestId : 0;
         if(!dialog.ClearWindows(now,quest,run.Locked?.ObjectId??0,travelling,out var closed)) return false;
+        if (dialog.ExitWait is { } wait && closed == null) Note(wait);
         if(closed!=null)
         {
             Note($"正在关闭无关窗口 {closed}，随后继续任务。");
@@ -201,8 +202,10 @@ public sealed partial class Plugin
             dialog.InEvent && !AvoidRebill && dialog.TaskEvent(chosen,run.Locked?.ObjectId??0) &&
             (dialog.OpenDialogue || options.SelectOptions && dialog.OpenConfirmation(chosen)) &&
             QuestCutscene.CurrentQuest(chosen, activeRun: true);
-        if (!resumeTalk && (crystals.ConfirmPending || dialog.RecoveryWindow || dialog.InEvent || InMovie || gui.GameUiHidden) ||
-            Unsafe(resumeTalk, travelling: true, allowMovie: resumeTalk && options.AutoHandleScenes) != null ||
+        var resumeOffer = recoveryMap && offerSession != null && !AvoidRebill && !crystals.ConfirmPending &&
+            !InMovie && !gui.GameUiHidden && !ferry.Submitted;
+        if (!resumeTalk && !resumeOffer && (crystals.ConfirmPending || dialog.RecoveryWindow || dialog.InEvent || InMovie || gui.GameUiHidden) ||
+            Unsafe(resumeTalk || resumeOffer, travelling: true, allowMovie: resumeTalk && options.AutoHandleScenes) != null ||
             ride.Mounted && !options.Mount || ride.Flying && !options.Flight)
         {
             recovery.Wait();
@@ -230,7 +233,8 @@ public sealed partial class Plugin
         position = actor.Position;
         zone = area;
 #if JOURNAL
-        WayJournal.Frame(now, zone, position, run.State, null);
+        if (recoveryMap) WayJournal.Frame(now, zone, position, "复核地图任务", offerSession?.Issuer);
+        else WayJournal.Frame(now, zone, position, run.State, null);
         WayJournal.Note("恢复条件已核实", $"地图模式 {recoveryMap} 任务 {item?.Id ?? 0} 阶段 {item?.Sequence ?? 0} 已完成 {done} 续接对白 {resumeTalk}");
 #endif
         journal = entries;
@@ -243,7 +247,7 @@ public sealed partial class Plugin
             RecoverMap(reason, now, defer && following == null);
             return true;
         }
-        if (defer && BatchActive && !run.ReceiptPending && !AvoidRebill && !resumeTalk && item != null && run.Current(item, stamp))
+        if (defer && procurement == null && BatchActive && !run.ReceiptPending && !AvoidRebill && !resumeTalk && item != null && run.Current(item, stamp))
         {
             recovery.Released();
             FinishBatchItem(now, false, "当前阶段多次重试未推进，保留任务。");

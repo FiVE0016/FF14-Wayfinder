@@ -10,6 +10,7 @@ internal static class WayJournal
     private static bool active;
     private static int? candidates, decision;
     private static Journey? state;
+    private static string? mapPhase;
     private static bool? manual;
     private static long nextFrame, nextMenuWait, lastMotionAt;
     private static int lastMotion;
@@ -22,6 +23,7 @@ internal static class WayJournal
             global::JourneyJournal.Begin(action, detail);
             active = true;
             state = null;
+            mapPhase = null;
             manual = null;
             candidates = decision = null;
             nextFrame = nextMenuWait = lastMotionAt = 0;
@@ -89,20 +91,24 @@ internal static class WayJournal
         return "其他";
     }
 
-    internal static void Phase(Journey value)
+    internal static void Phase(Journey value, string? map = null)
     {
-        if (!active || state == value) return;
+        if (!active || mapPhase == map && (map != null || state == value)) return;
+        mapPhase = map;
         state = value;
-        Note("任务状态", value.ToString());
+        Note("任务状态", map ?? value.ToString());
     }
 
     internal static void Frame(long now, ushort zone, Vector3 here, Journey value, Objective? target)
+        => Frame(now, zone, here, value.ToString(), target);
+
+    internal static void Frame(long now, ushort zone, Vector3 here, string value, Objective? target)
     {
         if (!active || now < nextFrame || zone == 0 || !Expedition.Valid(here)) return;
         nextFrame = now + 220;
         Vector3? point = target != null && target.Territory == zone && target.Position != default && Expedition.Valid(target.Position)
             ? target.Position : null;
-        try { global::JourneyJournal.Frame(zone, here, value.ToString(), point); }
+        try { global::JourneyJournal.Frame(zone, here, value, point); }
         catch (Exception) { }
     }
 
@@ -119,6 +125,8 @@ internal static class WayJournal
     // handles, free-form evidence, prompts or dialogue.
     private static string Basis(Objective g)
     {
+        if (g.Emote is { } action) return $"情感动作 {action.Id} {action.Name} {action.Label} 地点 {action.LevelId}";
+        if (g.Drop != null) return "讨伐掉落";
         if (g.RewardItemId != 0 && g.Kind == GoalKind.Fight) return "引怪后收集";
         if (g.RewardItemId != 0 && g.EventItemId != 0) return "使用道具引怪";
         if (Objective.UsesNpc(g.DataId, g.EventItemId)) return "对NPC使用道具";
@@ -134,10 +142,17 @@ internal static class WayJournal
     }
 
     private static int Key(Objective g) => HashCode.Combine(g.Kind, g.DataId, g.Territory, g.Confidence,
-        Basis(g), g.ObjectId != 0, g.Marked, g.AllRequired);
+        Basis(g), g.ObjectId != 0, g.Marked, HashCode.Combine(g.AllRequired, g.Drop, g.DropTally,
+            g.Marker, g.InstructionOrder, g.Probe, g.Discovered, g.Search?.Length));
 
     private static string Describe(Objective g) =>
         $"{g.Kind} 表号 {g.DataId} 区域 {g.Territory} 置信 {g.Confidence} {Basis(g)}" +
+        (g.Marker != 0 ? $" 地点 {g.Marker}" : "") +
+        (g.InstructionOrder > 0 ? $" 顺序 {g.InstructionOrder}" : "") +
+        (g.Search is { Length: > 0 } targets ? $" 关联对象 {targets.Length}" : "") +
+        (g.Probe ? " 搜索站位" : g.Discovered ? " 现场与监听吻合" : "") +
+        (g.Drop is { } d ? $" 条目 {d.Slot} 标记 {d.Marker} 讨伐表号 {d.Enemy} 掉落表号 {d.Item}" : "") +
+        (g.DropTally.Need > 0 ? $" 收集 {g.DropTally.Have}/{g.DropTally.Need}" : "") +
         (g.ObjectId is not (0 or 0xE0000000 or ulong.MaxValue) ? " 现场" : "") +
         (g.AllRequired ? " 全部必需" : g.Alternatives ? " 可替代" : "");
 

@@ -1,6 +1,8 @@
 using System.Numerics;
 using Wayfinder;
 
+FieldCombatTests.HuntLanding();
+if (args is ["--hunt-landing"]) return;
 FieldCombatTests.Run();
 var count = 0;
 void Check(bool ok, string description)

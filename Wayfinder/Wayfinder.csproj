@@ -7,15 +7,18 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>Wayfinder</AssemblyName>
     <RootNamespace>Wayfinder</RootNamespace>
-    <Version>1.0.0.77</Version>
-    <AssemblyVersion>1.0.0.77</AssemblyVersion>
-    <FileVersion>1.0.0.77</FileVersion>
+    <Version>1.0.0.103</Version>
+    <AssemblyVersion>1.0.0.103</AssemblyVersion>
+    <FileVersion>1.0.0.103</FileVersion>
     <DefineConstants>$(DefineConstants);JOURNAL</DefineConstants>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../StarterGuide.cs" Link="Shared/StarterGuide.cs" />
+    <Compile Include="../WorldVisitCatalog.cs;../PinyinOrder.cs" LinkBase="Shared" />
+    <Compile Include="../WorldVisitMenu.cs;../WorldVisitMenu.Opening.cs;../WorldVisitMenu.Departure.cs" LinkBase="Shared" />
+    <Compile Include="../InventoryCloseButton.cs" Link="Shared/InventoryCloseButton.cs" />
     <Compile Include="../CompanionPlugins.cs" Link="Shared/CompanionPlugins.cs" />
     <Compile Include="../DalamudRuntime.cs" Link="Shared/DalamudRuntime.cs" />
     <Compile Include="../JourneyJournal.cs" Link="Shared/JourneyJournal.cs" />

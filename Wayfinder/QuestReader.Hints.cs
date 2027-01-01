@@ -11,6 +11,7 @@ internal sealed unsafe partial class QuestReader
         internal readonly HashSet<uint> Active = [];
         internal readonly HashSet<uint> Done = [];
         internal readonly List<(int Completed, int Total)> Counts = [];
+        internal readonly Dictionary<uint, (int Completed, int Total)> ByMarker = [];
     }
 
     // Only bind a native marker to a Level row already belonging to this quest
@@ -53,15 +54,56 @@ internal sealed unsafe partial class QuestReader
                     hints.Counts.Add((goal.TodoArg0, goal.TodoArg1));
                 foreach (ref var level in goal.LevelEntries)
                     if (level.LevelId != 0)
+                    {
                         (goal.IsTodoChecked ? hints.Done : hints.Active).Add(level.LevelId);
+                        if (goal.TodoArg1 >= 1 && goal.TodoArg0 >= 0 && goal.TodoArg0 <= goal.TodoArg1)
+                            hints.ByMarker[level.LevelId] = (goal.TodoArg0, goal.TodoArg1);
+                    }
             }
         }
         return hints;
     }
 
+    // Combat can outlive the last objective refresh when a drop changes the
+    // journal without advancing the sequence. Check only the active slot.
+    internal bool DropFinished(QuestEntry quest, HuntDrop drop)
+    {
+        var hints = ReadHints(quest);
+        return hints.Done.Contains(drop.Marker) ||
+            hints.ByMarker.TryGetValue(drop.Marker, out var count) && count.Completed >= count.Total;
+    }
+
     internal static Site[] Select(Site[] sites, Hints hints, ReadOnlySpan<byte> variables = default)
     {
         if (sites.Length == 0) return [];
+        if (sites[0].Drop != null && sites.All(s => s.Drop != null))
+        {
+            // Each TODO can have several markers. Finishing one counter
+            // retires only that slot, even when two totals happen to match.
+            HashSet<int> finished = [];
+            List<Site> available = [];
+            foreach (var site in sites)
+            {
+                var slot = site.Drop!.Value.Slot;
+                var have = 0;
+                var total = 0;
+                if (hints.ByMarker.TryGetValue(site.LevelId, out var count))
+                    (have, total) = count;
+                if (variables.Length == 6 && site.HuntTotal != 0)
+                {
+                    var value = site.UpperCount ? variables[0] >> 4 : variables[0] & 15;
+                    if (total == 0 || total == site.HuntTotal && value > have)
+                        (have, total) = (value, site.HuntTotal);
+                }
+                if (hints.Done.Contains(site.LevelId) || total > 0 && have >= total)
+                    finished.Add(slot);
+                else available.Add(total == 0 ? site : site with { ProgressVerified = true, DropTally = (have, total),
+                    Reason = $"已核实讨伐掉落，收集进度 {have}/{total}" });
+            }
+            var active = available.Any(s => hints.Active.Contains(s.LevelId));
+            return available.Where(s => !finished.Contains(s.Drop!.Value.Slot) &&
+                (!active || hints.Active.Contains(s.LevelId))).ToArray();
+        }
         if (sites is [{ RewardItemId: > 0, EventItemId: > 0 } hunt])
         {
             if (variables.Length != 6 || hunt.CompletionMask == 0 || hunt.HuntTotal == 0)
@@ -92,16 +134,24 @@ internal sealed unsafe partial class QuestReader
                 pending.Count(s => hints.Map.Contains(s.LevelId)) == remaining && marked.All(s => hints.Map.Contains(s.LevelId));
             if (variables.Length == 6 && sites.All(s => s.CompletionMask != 0))
             {
-                // Mixed item / enemy steps may use UI8AH for the visible count
-                // and UI8AL as an independent veto on one object.
+                // UI8AH can hold the total while AL, BH, BL, ... each veto
+                // an individual action. Never reuse one object's gate for another.
                 // GetQuestBitFlag8 indexes the final byte from the high bit down.
                 var flags = variables[5];
                 var low = variables[0] & 15;
                 var completed = sites[0].UpperCount ? variables[0] >> 4 : low;
                 if (useItem)
-                    conflict |= sites.Any(s => s.UpperCount != sites[0].UpperCount ||
-                        s.LowGate && low >= 1 && (flags & s.CompletionMask) == 0) ||
-                        hints.Counts.Any(t => t.Total != sites.Length || t.Completed != completed);
+                {
+                    conflict |= hints.Counts.Any(t => t.Total != sites.Length || t.Completed != completed);
+                    foreach (var site in sites)
+                    {
+                        conflict |= site.UpperCount != sites[0].UpperCount;
+                        var slot = site.ItemGate;
+                        if (slot == 0 || (flags & site.CompletionMask) != 0) continue;
+                        conflict |= !site.UpperCount || slot > 9 ||
+                            (variables[slot / 2] & (slot % 2 == 0 ? 0xF0 : 0x0F)) != 0;
+                    }
+                }
                 if (completed == sites.Count(s => (flags & s.CompletionMask) != 0))
                 {
                     pending = pending.Where(s => (flags & s.CompletionMask) == 0).ToArray();

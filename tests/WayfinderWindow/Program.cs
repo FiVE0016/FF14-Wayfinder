@@ -10,9 +10,11 @@ internal static unsafe class Program
     public class ConfigStore : DispatchProxy
     {
         public object? Saved;
+        public int Saves;
         protected override object? Invoke(MethodInfo? method, object?[]? args)
         {
             if (method?.Name != "SavePluginConfig") throw new NotSupportedException(method?.Name);
+            Saves++;
             Saved = args!.Single();
             return null;
         }
@@ -101,6 +103,8 @@ internal static unsafe class Program
                 Read(legacy, "Fare") is 1 && Read(legacy, "Teleport") is false && Read(legacy, "Flight") is false,
                 "旧版不自动开启跳过，原费用和飞行偏好不变");
             Check(Read(legacy, "AutoPayFares") is true, "旧版保留自动付费默认，费用策略不变");
+            Check(Read(legacy, "RecoverHudInput") is true, "旧配置默认检查原生界面残留");
+            Write(legacy, "RecoverHudInput", false);
             Check(Read(legacy, "AutoHandleScenes") is true && Read(legacy, "KeepRunningWhenHidden") is true,
                 "旧版缺少新配置时默认处理剧情，关闭窗口继续执行");
             Check(Read(legacy, "FreeAdvance") is false && Read(legacy, "FreeChoices") is false,
@@ -139,6 +143,7 @@ internal static unsafe class Program
             Check(Read(updated, "AutoEncounter") is false && Read(updated, "AutoFieldCombat").Equals(advance) &&
                 Read(updated, "RestoreRotation").Equals(!advance), "野外三个开关可独立保存");
             Check(Read(updated, "FollowManualHandIns") is false, "保留待命时交付的开关");
+            Check(Read(updated, "RecoverHudInput") is false, "保留独立关闭界面恢复的选择");
             Check(Read(updated, "ContinueChain") is false, "后续任务开关可单独关闭并保留");
             Check(Read(updated, "StartOnAccept") is false, "关闭接取后启动后升级与复制仍保留");
             Check(Read(updated, "SkipOnAccept") is true && Read(updated, "AdvanceOnAccept") is false, "接取时跳过与正常推进独立保存");
@@ -265,6 +270,13 @@ internal static unsafe class Program
             var command = T("Plugin").GetMethod("Command", all)!.CreateDelegate<Action<string,string>>(plugin);
             var context = ImGui.GetCurrentContext();
             const string title = "###Wayfinder.Main";
+            const string recordTitle = "###Wayfinder.Records";
+            var guideType = assembly.GetType("LocalToolkit.Styling.StarterGuide", true)!;
+            var stepType = guideType.GetNestedType("Step", all)!;
+            var steps = Array.CreateInstance(stepType, 1);
+            steps.SetValue(Activator.CreateInstance(stepType, all, null, ["第一步", "模拟教程正文", "提示"], null), 0);
+            var guide = Activator.CreateInstance(guideType, all, null, ["/wf", "使用说明测试", steps], null)!;
+            Set("guide", guide);
             var contents = T("Plugin").GetMethod("Contents", all)!.CreateDelegate<Action<float>>(plugin);
             string Labels(float width)
             {
@@ -331,26 +343,30 @@ internal static unsafe class Program
                         Math.Abs(details.Pos.X + details.Size.X - root.Pos.X - width + inset) <= 2 &&
                         Math.Abs(list.Pos.Y - root.Pos.Y - 7.02f * em) <= 1, "侧栏和双行标题保留一致边距");
                     var waves = 0;
+                    var fades = new HashSet<uint>();
                     foreach (var v in root.DrawList.VtxBuffer.AsSpan())
+                    {
                         if (v.Col == 0xD6FFAABF) ++waves;
-                    Check(waves >= 65 * 5, "页标题绘制多层完整主题波纹");
+                        if ((v.Col & 0x00ffffff) == 0x00ffaabf && (v.Col >> 24) is >0 and <210)
+                            fades.Add(v.Col >> 24);
+                    }
+                    Check(waves >= 40 * 5 && fades.Count >= 12, "页标题波纹直接以不同顶点透明度平滑渐入");
                 }
                 Vector2 Tab(int index)
                 {
-                    // In compact mode the guide lives in the top toolbar.
                     if (!wide)
-                        return root.Pos + new Vector2(pad + (index + .5f) * (root.Size.X - pad * 2) / (pageCount - 1),
+                        return root.Pos + new Vector2(pad + (index + .5f) * (root.Size.X - pad * 2) / pageCount,
                             (2.55f + 1.07f) * em);
                     var brand = Math.Clamp(root.Size.Y * .117f, 2.6f * em, 5.3f * em);
                     var section = Math.Min(root.Size.Y * .046f, 2.14f * em);
-                    var slot = Math.Min(3.42f * em, (root.Size.Y - brand - 2 * section - 2.95f * em) / pageCount);
+                    var slot = Math.Min(3.42f * em, (root.Size.Y - brand - 2 * section - 5.35f * em) / pageCount);
                     return root.Pos + new Vector2(rail * .5f,
                         brand + .13f * em + section * (index >= 3 ? 2 : 1) + slot * (index + .5f));
                 }
                 foreach (var (index, name, marker) in new[]
                     { (1,"All","任务完成情况"), (2,"Map","自动完成当前地图所有任务"),
-                        (3,"Settings","自动跳过所有对话"), (4,"Records","使用说明"),
-                        (5,"Thanks","特别感谢"), (0,"Quests","下一步") })
+                        (3,"Settings","自动跳过所有对话"), (4,"Manual","已接任务支持按搜索结果批量执行"),
+                        (0,"Quests","下一步") })
                 {
                     var point = Tab(index);
                     io.AddMousePosEvent(point.X, point.Y); Render(width); Render(width);
@@ -377,17 +393,33 @@ internal static unsafe class Program
                             lastText.Contains("自动对话翻页") && lastText.Contains("自动选择对话选项") &&
                             lastText.Contains("自动选择选项") && lastText.Contains("传送与换区") &&
                             lastText.Contains("自动处理寻路途中遭遇的敌人") && lastText.Contains("自动完成野外战斗任务") &&
-                            lastText.Contains("战斗结束后恢复原有循环设置") && lastText.Contains("坐骑与飞行"), $"设置页两组控件均可见 {width}");
-                    if (name == "Thanks")
-                        Check(lastText.Contains("肥肥皇帝") && lastText.Contains("查看探路者接口文档") &&
-                            lastText.Contains("DACT") && lastText.Contains("FFUI") && lastText.Contains("WAYFINDER") &&
-                            lastText.Contains("AETHER GHOST") && lastText.Contains("DREDGEN") &&
-                            !lastText.Contains("SPARROW") && !lastText.Contains("快雀"),
-                            $"致谢页单列探路者并展示两组插件 {width}");
-                    if (name == "Records")
-                        Check(lastText.Contains("普通地点优先使用探路者") && lastText.Contains("近距离调整、水面和战斗等仍可使用 SPARROW") &&
-                            lastText.Contains("跨区委托探路者需允许传送和付费且未组队") && lastText.Contains("直达水晶") &&
-                            lastText.Contains("手动取消时不切换导航"), $"记录页提供独立导航和停止指引 {width}");
+                            lastText.Contains("战斗结束后恢复原有循环设置") && lastText.Contains("坐骑与飞行") &&
+                            lastText.Contains("自动恢复热键栏和界面输入"), $"设置页两组控件均可见 {width}");
+                    if (name == "Manual")
+                    {
+                        Check(lastText.Contains("优先使用 SPARROW") && lastText.Contains("适合的路段可改用探路者") &&
+                            lastText.Contains("委托探路者跨区需允许传送和付费且未组队") && lastText.Contains("跨区结合游戏交通") &&
+                            lastText.Contains("手动取消时不切换导航"), $"功能介绍提供导航和停止指引 {width}");
+                        command("/wf", "guide");
+                        Check(Get("manualTab") is 1 && Get("page").ToString()=="Manual" &&
+                            Labels(width).Contains("模拟教程正文"), $"手动重看新手教程 {width}");
+                        Set("manualTab", 2);
+                        Check(Labels(width).Contains("执行记录小窗"), $"更新历史可查看 {width}");
+                        Set("manualTab", 3);
+                        var thanks=Labels(width);
+                        Check(thanks.Contains("肥肥皇帝") && thanks.Contains("查看探路者接口文档") &&
+                            !thanks.Contains("DACT") && !thanks.Contains("Daily Routines"),
+                            $"致谢和推荐分开 {width}");
+                        Set("manualTab", 4);
+                        var recommendations=Labels(width);
+                        Check(recommendations.Contains("DACT") && recommendations.Contains("FFUI") &&
+                            recommendations.Contains("WAYFINDER") && recommendations.Contains("AETHER GHOST") &&
+                            recommendations.Contains("DREDGEN") && recommendations.Contains("SPARROW") &&
+                            recommendations.Contains("Daily Routines") && !recommendations.Contains("快雀"),
+                            $"推荐页包含系列插件和 DR 公告 {width}");
+                        command("/wf","help");
+                        Check(Get("manualTab") is 0, $"使用说明回到功能介绍 {width}");
+                    }
                     if (name == "Quests")
                     {
                         Check(lastText.Contains("自动完成列表内所有任务"), $"列表批量执行入口 {width}");
@@ -411,6 +443,15 @@ internal static unsafe class Program
                 }
                 io.AddMousePosEvent(2400,900); Render(width); Render(width);
                 Check(gate.GetValue(null) is false, $"窗外正常交还鼠标 {width}");
+                var quickButton = root.Pos + (wide ? new Vector2(rail * .5f, root.Size.Y - em * 3.92f) :
+                    new Vector2(root.Size.X - pad - 2.89f * em, 1.275f * em));
+                io.AddMousePosEvent(quickButton.X, quickButton.Y); Render(width); Render(width);
+                io.AddMouseButtonEvent(0,true); Render(width);
+                io.AddMouseButtonEvent(0,false); Render(width);
+                Check(Get("recordsOpen") is true && Get("page").ToString()=="Quests" &&
+                    ImGuiP.FindWindowByName(recordTitle).Active, $"侧栏或紧凑顶栏打开独立执行记录 {width}");
+                command("/wf","quick"); Render(width);
+                Check(Get("recordsOpen") is false && Get("open") is true, $"独立关闭记录时任务面板保持可用 {width}");
             }
 
             var pixel = T("Plugin").GetMethod("Pixel", all)!.CreateDelegate<Func<Vector2,Vector2>>();
@@ -436,17 +477,99 @@ internal static unsafe class Program
             TopClick(4.105f);
             Check(Get("page").ToString() == "Settings", "顶栏快捷打开设置");
             TopClick(6.655f);
-            Check(Get("page").ToString() == "Records", "顶栏快捷打开记录");
+            Check(Get("recordsOpen") is true && Get("page").ToString() == "Settings", "记录小窗不替换主窗口页面");
+            Render(840);
+            var records = ImGuiP.FindWindowByName(recordTitle);
+            Check(records.Handle!=null && records.Active && records.DC.ChildWindows.Size==1, "记录作为独立窗口绘制");
+            command("/wf","hide"); Render(840);
+            Check(!topWindow.Active && records.Active && Get("recordsOpen") is true, "主窗隐藏仍显示记录");
+            var recordPane=records.DC.ChildWindows[0];
+            io.AddMousePosEvent(recordPane.Pos.X+10,recordPane.Pos.Y+10);
+            Render(840);Render(840);
+            Check(gate.GetValue(null) is true && io.WantCaptureMouse, "独立记录区域阻止鼠标穿透");
+            void ClickRecords()
+            {
+                var em=ImGui.GetFontSize();
+                var p=records.Pos+new Vector2(records.Size.X-2.7f*em,records.TitleBarHeight()+.66f*em+ImGui.GetFrameHeight()*.5f);
+                io.AddMousePosEvent(p.X,p.Y); Render(840); Render(840);
+                io.AddMouseButtonEvent(0,true); Render(840);
+                io.AddMouseButtonEvent(0,false); Render(840); Render(840);
+            }
+            var storedPos = records.Pos;
+            var storedSize = records.Size;
+            ClickRecords();
+            Check(Get("recordsExpanded") is true && records.Pos==ImGui.GetMainViewport().WorkPos &&
+                records.Size==ImGui.GetMainViewport().WorkSize, "执行记录窗口铺满游戏可用区域");
+            var listArea=records.DC.ChildWindows[0];
+            Check(listArea.Size.X>records.Size.X-2*ImGui.GetFontSize() &&
+                listArea.Size.Y>records.Size.Y-6*ImGui.GetFontSize(), "执行记录列表使用全部剩余宽高");
+            ClickRecords();
+            Check(Get("recordsExpanded") is false && storedPos==records.Pos && storedSize==records.Size, "还原记录窗口尺寸和位置");
+            command("/wf","records"); command("/wf","settings"); Render(840);
+            Check(Get("recordsOpen") is false && !records.Active && topWindow.Active, "命令可独立关闭记录小窗");
             TopClick(12);
             io.AddInputCharacter('2'); Render(840);
             Check(Get("page").ToString() == "All" && filters.GetField("Text", all)!.GetValue(Get("allView")) as string == "2" &&
-                Get("filter") as string == "7", "在记录页输入转到全部任务检索，保留已接搜索词");
+                Get("filter") as string == "7", "在设置页输入转到全部任务检索，保留已接搜索词");
             TopClick(4.105f);
             Set("filter", "");
             Set("allView", Activator.CreateInstance(filters)!);
             command("/wf", "");
             var config = (ConfigStore)DispatchProxy.Create(T("Plugin").GetField("pi", all)!.FieldType, typeof(ConfigStore));
             Set("pi", config);
+            {
+                var drawPrice = T("Plugin").GetMethod("DeliveryPriceField", all)!.CreateDelegate<Action<float>>(plugin);
+                var original = Get("options");
+                var testOptions = Copy(original);
+                Write(testOptions, "DeliveryPriceCap", 600);
+                Write(testOptions, "AutoBuyDelivery", true);
+                Set("options", testOptions);
+                void PriceFrame()
+                {
+                    ImGui.NewFrame();
+                    ImGui.SetNextWindowPos(new(10, 10));
+                    ImGui.SetNextWindowSize(new(550, 220));
+                    ImGui.Begin("Price field", ImGuiWindowFlags.NoTitleBar);
+                    drawPrice(ImGui.GetFontSize());
+                    ImGui.End();
+                    ImGui.Render();
+                }
+                void ClickPrice(bool inside)
+                {
+                    io.AddMousePosEvent(35, inside ? 25 : 130); PriceFrame(); PriceFrame();
+                    io.AddMouseButtonEvent(0, true); PriceFrame();
+                    io.AddMouseButtonEvent(0, false); PriceFrame();
+                }
+                void PriceKey(ImGuiKey key)
+                {
+                    io.AddKeyEvent(key, true); PriceFrame();
+                    io.AddKeyEvent(key, false); PriceFrame();
+                }
+                void TypePrice(string value)
+                {
+                    foreach (char ch in value) { io.AddInputCharacter(ch); PriceFrame(); }
+                }
+                PriceFrame(); PriceFrame();
+                ClickPrice(true); TypePrice("10000");
+                Check(config.Saves == 0 && Read(Get("options"), "DeliveryPriceCap") is 600 &&
+                    Get("deliveryPriceDraft") as string == "10000", "逐位输入只更新草稿，不写配置");
+                PriceKey(ImGuiKey.Enter); ClickPrice(false);
+                Check(config.Saves == 1 && Read(Get("options"), "DeliveryPriceCap") is 10000, "回车保存一次，移开焦点不重复保存");
+                ClickPrice(true); PriceKey(ImGuiKey.Backspace);
+                Check(config.Saves == 1 && Read(Get("options"), "AutoBuyDelivery") is true, "临时清空不关闭采购");
+                TypePrice("4500"); ClickPrice(false);
+                Check(config.Saves == 2 && Read(Get("options"), "DeliveryPriceCap") is 4500 &&
+                    Read(Get("options"), "AutoBuyDelivery") is true, "移开焦点提交一次，保留采购开关");
+                ClickPrice(true); TypePrice("0"); PriceKey(ImGuiKey.Escape); ClickPrice(false);
+                ClickPrice(true); PriceKey(ImGuiKey.Backspace); ClickPrice(false);
+                ClickPrice(true); TypePrice("4500"); ClickPrice(false);
+                Check(config.Saves == 2 && Read(Get("options"), "AutoBuyDelivery") is true, "取消、留空或原价不保存");
+                ClickPrice(true); TypePrice("0"); PriceKey(ImGuiKey.KeypadEnter);
+                Check(config.Saves == 3 && Read(Get("options"), "DeliveryPriceCap") is 0 &&
+                    Read(Get("options"), "AutoBuyDelivery") is false, "小键盘回车确认零价后才关闭采购");
+                Set("options", original);
+                config.Saved = null;
+            }
             var large = Array.CreateInstance(T("CatalogQuest"), 2304);
             for (int i = 0; i < large.Length; ++i)
                 large.SetValue(Activator.CreateInstance(T("CatalogQuest"), all, null,
@@ -581,6 +704,16 @@ internal static unsafe class Program
             var activeQuest = Activator.CreateInstance(T("QuestEntry"), all, null, [42u, "测试", (byte)1], null)!;
             T("Expedition").GetMethod("Start", all)!.Invoke(expedition,
                 [activeQuest, 1UL, (ushort)132, modes.GetValue(0), 1000L, true]);
+            var note=T("Plugin").GetMethod("Note", all)!.CreateDelegate<Action<string,uint?>>(plugin);
+            for(int i=0;i<105;i++) note("步骤"+i, null);
+            Check(((Queue<string>)Get("history")).Count==100, "记录小窗仅保留最近 100 条内存记录");
+            command("/wf","records"); Render(840); Render(840);
+            Check(records.Active && records.DC.ChildWindows[0].ScrollMax.Y>0 &&
+                records.DC.ChildWindows[0].Pos.Y+records.DC.ChildWindows[0].Size.Y <
+                records.Pos.Y+records.Size.Y-2.1f*ImGui.GetFontSize(), "记录独立滚动，停止栏固定在下方");
+            command("/wf","records"); Render(840);
+            Check(!records.Active && T("Expedition").GetProperty("Active",all)!.GetValue(expedition) is true,
+                "关记录小窗不停止行程");
             command("/wf", "settings");
             Render(840);
             var saveColors = T("Plugin").GetMethod("SaveUiColors", all)!
@@ -616,12 +749,43 @@ internal static unsafe class Program
                 Colors(config.Saved!).Count == 0, "清除覆盖后恢复原主题并保存");
             var beforeSpeed = Get("options");
             var speedControl = Render(840).DC.ChildWindows[0].DC.CursorStartPos + new Vector2(8, .55f) * ImGui.GetFontSize();
+            var speedSaves = config.Saves;
+            int LiveSpeed() => (int)T("Plugin").GetProperty("LiveReadingSpeed", all)!.GetValue(plugin)!;
             io.AddMousePosEvent(speedControl.X, speedControl.Y); Render(840); Render(840);
             io.AddMouseButtonEvent(0, true); Render(840);
-            io.AddMouseButtonEvent(0, false); Render(840);
-            Check(config.Saved == Get("options") && Read(Get("options"), "ReadingSpeed") is > 8 and <= 30 &&
+            for (int i = 0; i < 5; ++i)
+            {
+                io.AddMousePosEvent(speedControl.X - i * 6, speedControl.Y); Render(840);
+            }
+            Check(config.Saves == speedSaves && Read(Get("options"), "ReadingSpeed") is 8 && LiveSpeed() > 8,
+                "拖动阅读速度立即预览，不保存中间值");
+            io.AddMouseButtonEvent(0, false); Render(840); Render(840);
+            Check(config.Saves == ++speedSaves && config.Saved == Get("options") &&
+                Read(Get("options"), "ReadingSpeed") is > 8 and <= 30 &&
                 Read(beforeSpeed, "ReadingSpeed") is 8 && T("Expedition").GetProperty("Active", all)!.GetValue(expedition) is true,
                 "任务执行中可调整自动翻页阅读速度，保存新值且不中断行程");
+            void TypeSpeed(string number)
+            {
+                io.AddMousePosEvent(speedControl.X, speedControl.Y); Render(840); Render(840);
+                io.AddKeyEvent(ImGuiKey.ModCtrl, true); Render(840);
+                io.AddMouseButtonEvent(0, true); Render(840);
+                io.AddMouseButtonEvent(0, false); Render(840);
+                io.AddKeyEvent(ImGuiKey.ModCtrl, false); Render(840);
+                foreach (var c in number) { io.AddInputCharacter(c); Render(840); Render(840); }
+            }
+            TypeSpeed("23");
+            Check(config.Saves == speedSaves && LiveSpeed() == 23, "阅读速度逐位输入只改变预览");
+            io.AddKeyEvent(ImGuiKey.Enter, true); Render(840);
+            io.AddKeyEvent(ImGuiKey.Enter, false); Render(840);
+            Check(config.Saves == ++speedSaves && Read(Get("options"), "ReadingSpeed") is 23, "阅读速度回车只保存一次");
+            TypeSpeed("17");
+            io.AddKeyEvent(ImGuiKey.Escape, true); Render(840);
+            io.AddKeyEvent(ImGuiKey.Escape, false); Render(840);
+            Check(config.Saves == speedSaves && LiveSpeed() == 23, "取消调速恢复原值");
+            TypeSpeed("16");
+            command("/wf", "hide"); Render(840);
+            Check(config.Saves == speedSaves + 1 && Read(Get("options"), "ReadingSpeed") is 16, "隐藏时提交未结束的调速");
+            command("/wf", "settings"); Render(840);
             command("/wf", "");
             var isStop = T("Plugin").GetMethod("IsStopCommand", all)!.CreateDelegate<Func<string, string, bool>>();
             Check(isStop("/wayfinder", "stop") && isStop("/wf", " stop ") && isStop("/wf", "STOP") &&
@@ -639,8 +803,8 @@ internal static unsafe class Program
                 var labels = Labels(width);
                 Check(!labels.Contains("[ 隐藏窗口 ]") && labels.Contains("[ 停止执行 ]"),
                     $"执行栏提供停止按钮 {width}");
-                Set("page", Enum.Parse(Get("page").GetType(), "Records"));
-                Check(Labels(width).Contains("点击「停止执行」或输入 /wf stop"), $"记录页提供停止命令 {width}");
+                command("/wf","help");
+                Check(Labels(width).Contains("点击「停止执行」或输入 /wf stop"), $"使用说明提供停止命令 {width}");
                 Set("alias", false);
                 Check(Labels(width).Contains("点击「停止执行」或输入 /wayfinder stop"), $"短命令被占用时显示全名 {width}");
                 Set("alias", true);

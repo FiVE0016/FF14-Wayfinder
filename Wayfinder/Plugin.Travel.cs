@@ -57,6 +57,7 @@ public sealed partial class Plugin
     private Objective[] RouteObjectives(QuestEntry quest, ulong stamp, Vector3 player)
     {
         var sites = run.Remaining(quest, stamp, reader.ReadObjectives(quest, zone, player));
+        sites = ExploreSites(quest, stamp, player, sites);
         if (AreaGate.Next(zone, sites, options.CrossZones) is not { } gate) return sites;
         if (gate.From == 896 && FactoryLink.SalvageFloor(player)) gate = AreaGate.ReturnToFirst;
         if (data.GetExcelSheet<EObjName>().GetRowOrDefault(gate.Actor)?.Singular.ToString() != gate.Title) return sites;
@@ -236,6 +237,7 @@ public sealed partial class Plugin
             {
                 if (!nav.Exhausted) { Recover(nav.Status); return; }
                 fieldGates?.Failed(gate, now);
+                if (TryPathfinderFallback(trip.Target, now, offer)) return;
                 Recover("该地图出口不可达，改查其他出口。");
                 return;
             }
@@ -302,6 +304,45 @@ public sealed partial class Plugin
         internal int Adjustments;
         internal Vector3 Point = goal.Position;
         internal Vector3? HuntPoint;
+        internal NpcLanding? Npc;
+        internal long SettledSince, ProbeWait;
+        internal long NextCenterCheck;
+        internal bool WasAirborne;
+        internal FlightRecovery? ReturnFlight;
+    }
+
+    private bool ResumeFlight(SpatialTrip trip, long now)
+    {
+        if (trip.ReturnFlight is not { } retry) return false;
+        if (!options.PreferFlight || !options.Flight || !options.Mount || !ride.Stable || ride.InWater ||
+            ride.Flying || ride.Pending || ride.Diving || flags[ConditionFlag.InCombat] ||
+            objects.LocalPlayer is not { IsDead: false, IsCasting: false } || !ride.MayFly ||
+            !retry.Check(position, trip.Target.Position, now, LandingGeometry.ClearLaunch))
+        {
+            if (retry.Pending) retry.Finish(false);
+            return false;
+        }
+        if (nav.Running || nav.GroundLeg)
+        {
+            if (!nav.CanReleaseAtGoal(position, now, retarget: true)) return false;
+            retry.Releasing();
+            nav.StopForInteraction(now);
+            return true;
+        }
+        if (!nav.FreeForInteraction(now) || !nav.CanMoveSpatial(now, true))
+        {
+            retry.Finish(false);
+            return false;
+        }
+        retry.Finish(true);
+        trip.Ground = trip.WasAirborne = false;
+        trip.Riding = true;
+        trip.Point = trip.Target.Position;
+#if JOURNAL
+        WayJournal.Motion("途中着陆后恢复飞行", $"地面绕离后剩余 {Vector3.Distance(position, trip.Point):F1} 米");
+#endif
+        Note("已从地面绕开原落点，重新规划余下的飞行路线。");
+        return true;
     }
 
     private bool TryLocalPath(Objective goal, long now, bool wet, bool flight, bool realm, bool offer)
@@ -352,6 +393,7 @@ public sealed partial class Plugin
         if (ChangeLayer(trip, now, offer)) return;
         var wet = trip.Water;
         var target = trip.Target;
+        if (!wet && ride.Flying) trip.WasAirborne = true;
         if (wet && trip.BeforeTransfer && trip.Ground)
         {
             if (ride.Diving || ride.Flying) { Recover("水面状态变化，重新核对通路。"); return; }
@@ -371,14 +413,19 @@ public sealed partial class Plugin
         if (!offer && !wet && !trip.BeforeTransfer && !trip.RealmLeg && target.RoamingHunt &&
             !trip.Landing && trip.Adjustments == 0 && HuntApproach(target, now) is { } enemy)
         {
-            // Keep the navigation endpoint fixed while the mob wanders.
-            // A closer confirmed mob may allow us to land earlier. Never
-            // replace the quest marker used for credit or target validation.
-            var nearby = FieldCombatPolicy.NearHunt(position, enemy);
-            if (trip.HuntPoint == null || nearby)
+            // Keep the quest marker for credit. Approach the live enemy's
+            // elevation before descending, ignoring small changes in position.
+            var land = FieldCombatPolicy.HuntLanding(position, enemy);
+            if (trip.HuntPoint is not { } previous || land ||
+                FieldCombatPolicy.RefreshHuntPoint(position, previous, enemy))
             {
                 trip.HuntPoint = trip.Point = enemy;
-                if (nearby)
+#if JOURNAL
+                var delta = position - enemy;
+                WayJournal.Note(land ? "准备在讨伐目标附近降落" : "更新讨伐接近点",
+                    $"任务 {chosen} 水平 {new Vector2(delta.X, delta.Z).Length():F1} 米 高差 {delta.Y:F1} 米");
+#endif
+                if (land)
                 {
                     trip.Landing = true;
                     Note("已接近本阶段讨伐目标，结束本段飞行，落地后重新核实。");
@@ -416,6 +463,25 @@ public sealed partial class Plugin
             trip.Landing = !ride.Flying || WayRoute.NearLanding(position, target.Position);
             return;
         }
+        if (!offer && !wet && !trip.BeforeTransfer && !trip.Ground && !trip.Landing &&
+            ride.Flying && !ride.InWater && now >= trip.NextCenterCheck &&
+            target is { Kind: GoalKind.Unknown, Probe: false } &&
+            Vector3.DistanceSquared(position, target.Position) <= 32 * 32 &&
+            liveSearch is { Focus.Center: true } search && searchOwner == identity.ContentId &&
+            selected != null && run.Current(selected, reader.ReadProgress(selected)))
+        {
+            trip.NextCenterCheck = now + 700;
+            if ((!nav.Running || nav.CanReleaseAtGoal(position, now, retarget: true)) &&
+                search.ProjectCenter(target, position, LandingGeometry.SearchSurface))
+            {
+#if JOURNAL
+                WayJournal.Note("搜索圈地面复核", $"任务 {chosen} 标记 {target.Marker}，观察点高于标记 {search.Focus!.Value.Position.Y - target.Position.Y:F1} 米");
+#endif
+                ReplanFromHere(now);
+                return;
+            }
+        }
+        if (PrepareNpcLanding(trip, now, offer)) return;
         if (trip.Landing && wet && ride.InWater && !trip.Ground)
         {
             if (Vector3.Distance(position, target.Position) <= Expedition.Tolerance(target)) FinishLocal();
@@ -424,7 +490,9 @@ public sealed partial class Plugin
         }
         if (trip.Landing)
         {
-            if (!wet && ride.Flying && ride.Stable && !ride.InWater &&
+            // Use the exact live column before requesting a descent. A projected
+            // lower floor must not replace a previously verified NPC platform.
+            if (trip.Npc == null && !wet && ride.Flying && ride.Stable && !ride.InWater &&
                 objects.LocalPlayer is { IsCasting: false, IsDead: false } && (!trip.TriedDescent || nav.Descending))
             {
                 trip.TriedDescent = true;
@@ -444,7 +512,7 @@ public sealed partial class Plugin
                     if (down == TravelState.Blocked) { Recover(ride.Status); return; }
                     if (down != TravelState.Arrived) { Note(ride.Status); return; }
                 }
-                FinishLocal();
+                if (VerifyNpcTouchdown(trip, now)) FinishLocal();
                 return;
             }
             if (trip.LandingSince == 0) trip.LandingSince = now;
@@ -452,10 +520,20 @@ public sealed partial class Plugin
             {
                 if (now - trip.LastAction >= 1200)
                 {
+                    if (trip.Npc is { } plan && !plan.Aligned(position, LandingGeometry.Probe))
+                    {
+                        RejectLanding(trip, "实际悬停点下方没有确认同层支撑", landed: false);
+                        return;
+                    }
                     trip.LastAction = now;
                     RequestLanding();
                     Note("已到目标附近，等待游戏确认着地。");
                 }
+                return;
+            }
+            if (trip.Npc != null)
+            {
+                RejectLanding(trip, "该位置无法降落", landed: false);
                 return;
             }
             if (WayRoute.LandingPoint(position, target.Position, trip.Adjustments++) is not { } offset)
@@ -475,9 +553,14 @@ public sealed partial class Plugin
         }
         if (trip.Ground)
         {
-            var walk = nav.Move(position, target, now);
+            if (!wet && !trip.BeforeTransfer && trip.HuntPoint == null && !trip.Landing &&
+                trip.Adjustments == 0 && ResumeFlight(trip, now)) return;
+            var walk = wet || trip.BeforeTransfer || trip.HuntPoint.HasValue
+                ? nav.Move(position, target, now, liveHunt: trip.HuntPoint.HasValue)
+                : MoveQuestGround(target, now, offer);
             if (walk == TravelState.Arrived) trip.Landing = true;
-            else if (walk == TravelState.Blocked) Fail(nav.Status);
+            else if (walk == TravelState.Blocked && nav.Exhausted) Fail(nav.Status);
+            else if (walk == TravelState.Blocked) Recover(nav.Status, failure: false);
             else Note(nav.Status);
             return;
         }
@@ -492,6 +575,7 @@ public sealed partial class Plugin
                 if (ride.Mounted || ride.Flying || ride.InWater) { Recover(ride.Status); return; }
                 ride.Reset();
                 trip.Ground = true;
+                trip.Npc = null;
                 Note("当前无法上马，改走地面。");
                 return;
             }
@@ -501,12 +585,15 @@ public sealed partial class Plugin
         if (!wet && !ride.Stable && !ride.Flying)
         {
             if (nav.Running || nav.GroundLeg) nav.StopForInteraction(now);
-            trip.Ground = !WayRoute.NearLanding(position, target.Position);
+            trip.Ground = trip.Npc == null && !WayRoute.NearLanding(position, target.Position);
             trip.Landing = !trip.Ground;
             return;
         }
-        var tolerance = wet ? Expedition.Tolerance(target) : trip.Adjustments == 0 ? 2.85f : 1.4f;
-        var move = nav.MoveSpatial(position, trip.Point, tolerance, now, wet, !wet || ride.Diving, ride.Flying);
+        var tolerance = wet ? Expedition.Tolerance(target) : trip.Npc != null ? NpcLanding.Tolerance :
+            trip.Adjustments != 0 ? 1.4f :
+            trip.HuntPoint.HasValue ? 2f : 2.85f;
+        var move = nav.MoveSpatial(position, trip.Point, tolerance, now, wet, !wet || ride.Diving,
+            ride.Flying, liveHunt: trip.HuntPoint.HasValue);
         if (move == TravelState.Arrived)
         {
             if (wet && ride.InWater) FinishLocal();
@@ -516,7 +603,13 @@ public sealed partial class Plugin
         }
         if (move != TravelState.Blocked) { Note(nav.Status); return; }
         if (!nav.Exhausted) { Recover(nav.Status); return; }
-        if (!wet && ride.Flying && WayRoute.NearLanding(position, target.Position))
+        if (trip.Npc != null)
+        {
+            RejectLanding(trip, "飞行路线无法接近该落点", landed: !ride.Flying);
+            return;
+        }
+        if (!wet && ride.Flying && (trip.HuntPoint.HasValue
+            ? FieldCombatPolicy.HuntLanding(position, target.Position) : WayRoute.NearLanding(position, target.Position)))
         { trip.Landing = true; return; }
         if (!trip.RealmFailed && nav.Launch(target, true, FareMode.FreeOnly, !wet, !wet, false, now,
             swim: wet && nav.Layer(zone, target.Position, now) == WaterLayer.Open))
@@ -528,6 +621,8 @@ public sealed partial class Plugin
         if (!wet && !ride.Flying && !ride.InWater)
         {
             trip.Ground = true;
+            if (trip.WasAirborne && trip.Adjustments == 0 && trip.HuntPoint == null && !trip.BeforeTransfer)
+                (trip.ReturnFlight ??= new()).Touchdown(position, now);
             nav.AvoidRealmForWalk();
             Note("三维路线未能抵达，已在地面，改走地面路线。");
             return;
@@ -536,6 +631,8 @@ public sealed partial class Plugin
 
         void Fail(string reason)
         {
+            if (!offer && !wet && !trip.BeforeTransfer && RefineSearchLanding(target, now)) return;
+            if (!wet && !trip.BeforeTransfer && TryPathfinderFallback(target, now, offer)) return;
             if (offer) DeferOffer(reason);
             else RouteFailure(now, reason, exhausted: true);
         }
@@ -554,6 +651,11 @@ public sealed partial class Plugin
         }
     }
 
+    private bool OnSearchGround(Objective goal) =>
+        run.Mode != RouteMode.Lead && (options.AutoFieldCombat || goal.Kind == GoalKind.Unknown) &&
+        !ride.Flying && !ride.InWater && !ride.Transition && !ride.Restricted &&
+        (Expedition.AtSearchArea(goal, zone, position) || Expedition.AboveHuntMarker(goal, zone, position));
+
     private void Travel(Objective goal, long now)
     {
         if (zone == 896 && !ride.Mounted && !ride.InWater && !ride.Flying &&
@@ -565,21 +667,35 @@ public sealed partial class Plugin
         }
         var remote = goal.Territory != zone;
         if (remote && !options.CrossZones) { Recover("当前设置不允许自动换区，等待同图路线。"); return; }
+        // A mounted arrival still needs a dismount. Do not start a second
+        // navigation request to reach the marker's estimated altitude.
+        if (!remote && OnSearchGround(goal) && (ride.Mounted || ride.Pending))
+        {
+            if (nav.Running || nav.GroundLeg) nav.StopForInteraction(now);
+            if (!ReadyAfterStop(now) || !nav.FreeForInteraction(now)) return;
+            var state = ride.Dismount(now);
+            if (state == TravelState.Blocked) Recover(ride.Status);
+            else Note(ride.Status);
+            return;
+        }
+        var contact = !remote && goal.RoamingHunt && !ride.Pending ? FindHunt(goal, now, 0) : null;
+        var hunt = contact?.Point;
+        var distance = Vector3.Distance(position, goal.Position);
+        var layer = !remote && !nav.Running ? nav.Layer(zone, hunt ?? goal.Position, now) : WaterLayer.Unknown;
+        var wet = WaterRouting.NeedsGraph(ride.InWater, layer);
+        if (!remote && !wet && !nav.Running && !nav.GroundLeg && RefineSearchLanding(goal, now)) return;
+        if (TryPathfinder(goal, now, distance, layer, offer: false, contact: contact)) return;
         // On foot, finish a short approach on the actual ground. Do not
         // take off again because the quest marker's height is inaccurate.
-        if (!remote && goal.RoamingHunt && !ride.Flying && !ride.Mounted && !ride.Pending &&
-            HuntApproach(goal, now) is { } live && Vector3.DistanceSquared(position, live) <= 45 * 45)
+        if (!ride.Flying && !ride.Mounted && hunt is { } live && Vector3.DistanceSquared(position, live) <= 45 * 45)
         {
-            var walk = nav.Move(position, live, 3f, now, approach: true);
+            var walk = nav.Move(position, live, 3f, now, approach: true, liveHunt: true);
+            if (walk == TravelState.Blocked && nav.Exhausted && TryPathfinderFallback(goal, now, false)) return;
             if (walk == TravelState.Blocked) RouteFailure(now, nav.Status, nav.Exhausted);
             else Note(walk == TravelState.Arrived ? "已靠近讨伐目标，复核可攻击状态。" : nav.Status);
             return;
         }
         var continuingRide = initialMount != 0 && ride.CurrentMount == initialMount;
-        var distance = Vector3.Distance(position, goal.Position);
-        var layer = !remote && !nav.Running ? nav.Layer(zone, goal.Position, now) : WaterLayer.Unknown;
-        var wet = WaterRouting.NeedsGraph(ride.InWater, layer);
-        if (TryPathfinder(goal, now, distance, wet, offer: false)) return;
         if (ride.InWater && nav.Running)
         {
             nav.StopForInteraction(now);
@@ -608,13 +724,14 @@ public sealed partial class Plugin
             // SPARROW uses native transport even if an idle MTR is installed.
             // With older providers retain the incompatible-MTR fare guard.
             if (!realm && remote && ground &&
-                TryFieldRoute(goal, now, false, WayRoute.NativeTransfer(state))) return;
+                (TryFieldRoute(goal, now, false, WayRoute.NativeTransfer(state)) ||
+                 TryPathfinderFallback(goal, now, false))) return;
             if (!realm && remote && !WayRoute.NativeTransfer(state))
             { Recover("当前无法核实跨区接口，也未找到可用免费出口。"); return; }
             if (!remote && TryLocalPath(goal, now, wet, preferFlight, realm, false)) return;
             // MTR or a ground-only ride can be the only local provider.
             // Change only its local destination, never the expedition lock.
-            if (!remote && !wet && HuntApproach(goal, now) is { } approach)
+            if (!remote && !wet && hunt is { } approach)
             {
                 goal = goal with { Position = approach };
                 distance = Vector3.Distance(position, approach);
@@ -729,7 +846,10 @@ public sealed partial class Plugin
             }
         }
 
-        var result = nav.Move(position, goal, now);
+        var result = hunt is { } enemy && !wet
+            ? nav.Move(position, goal with { Position = enemy }, now, liveHunt: true)
+            : MoveQuestGround(goal, now);
+        if (result == TravelState.Blocked && nav.Exhausted && TryPathfinderFallback(goal, now, false)) return;
         if (result == TravelState.Blocked && nav.Exhausted && TryTicket(goal, now, false, failedWalk: true)) return;
         if (result == TravelState.Blocked) RouteFailure(now, nav.Status, nav.Exhausted);
         else Note(nav.Status);
@@ -1151,13 +1271,14 @@ public sealed partial class Plugin
             trip.ContinueOnFoot();
             Note("已确认下马，继续步行至当前目标。");
         }
-        if (run.Mode != RouteMode.Lead && trip.NearInteraction(zone, position))
+        if (run.Mode != RouteMode.Lead && (trip.NearInteraction(zone, position) || OnSearchGround(trip.Target)))
         {
             if (!nav.CanReleaseAtGoal(position, now)) { Recover("导航已取消、暂停或被接管，已让出控制。"); return false; }
             if (nav.Running) nav.StopForInteraction(now);
             return ReadyAfterStop(now);
         }
-        var travel = nav.Move(position, trip.Target, now);
+        var travel = MoveQuestGround(trip.Target, now);
+        if (travel == TravelState.Blocked && nav.Exhausted && TryPathfinderFallback(trip.Target, now, false)) return false;
         if (travel == TravelState.Blocked && nav.Exhausted && TryTicket(trip.Target, now, false, failedWalk: true)) return false;
         if (travel == TravelState.Blocked) { RouteFailure(now, nav.Status, nav.Exhausted); return false; }
         if (travel == TravelState.Arrived) return true;

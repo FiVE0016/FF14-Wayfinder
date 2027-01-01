@@ -137,5 +137,7 @@ internal class Passage(Transport mode, ulong character, ushort origin, Objective
 
     internal bool CanResume(ushort area, Vector3 player) =>
         area == Target.Territory && LastArea == area && Expedition.Valid(player) &&
-        (Mode == Transport.Direct || Vector3.Distance(player, Target.Position) <= Expedition.Tolerance(Target) + 1f);
+        (Mode == Transport.Direct || Vector3.Distance(player, Target.Position) <= Expedition.Tolerance(Target) + 1f ||
+         Mode == Transport.Ride && (Expedition.AtSearchArea(Target, area, player) ||
+             Expedition.AboveHuntMarker(Target, area, player)));
 }

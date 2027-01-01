@@ -22,7 +22,7 @@ public sealed partial class Plugin
         }
         if (!requiresDuty || run.Active && (dialog.Active || dialog.InEvent || dialog.RecoveryWindow ||
             crystals.ConfirmPending || ferry.Occupied)) return false;
-        FinishBatchItem(now, false, $"阶段 {item.Sequence} 需要进入副本或对战区域，保留任务。");
+        FinishBatchItem(now, false, $"阶段 {item.Sequence} 需要进入副本或对战区域，本轮不再重试。", skipRetry: true);
         return true;
     }
 
@@ -80,7 +80,7 @@ public sealed partial class Plugin
 
     // Moving to another item never abandons a quest or resets its game progress.
     // Only a positive game completion is counted. Keep blocked IDs for map mode.
-    private void FinishBatchItem(long now, bool completed, string reason)
+    private void FinishBatchItem(long now, bool completed, string reason, bool skipRetry = false)
     {
         if (batch is not { } queue) return;
         if (!completed && queue.Launched && (run.ReceiptPending || UnsettledTravel || AvoidRebill))
@@ -92,6 +92,9 @@ public sealed partial class Plugin
             return;
         }
         var title = queue.Current.Name;
+        pendingPathfinder = null;
+        EndEmote(now, completed);
+        EndProcurement();
         if (run.Active)
         {
             ResetInputs();
@@ -101,9 +104,13 @@ public sealed partial class Plugin
         var completedId = queue.Current.Id;
         handIns.Ignore(queue.Owner, completedId);
         checkedCompletion = run.Revision;
-        queue.Finish(completed);
+        if (queue.Map && skipRetry && !completed) sweep?.Shelve(completedId);
+        queue.Finish(completed, skipRetry);
 #if JOURNAL
-        WayJournal.Note(completed ? "列表任务完成" : "任务保留待复核", $"任务 {completedId}", !completed);
+        if (!completed && skipRetry)
+            WayJournal.Note("列表任务本轮暂放", $"任务 {completedId} {reason}");
+        else
+            WayJournal.Note(completed ? "列表任务完成" : "任务保留待复核", $"任务 {completedId}", !completed);
 #endif
         Note($"{(completed ? "已完成" : "暂放")}「{title}」 · {reason}", completedId);
         if (completed && BeginFollow(queue.Owner, completedId, now)) return;
@@ -117,9 +124,9 @@ public sealed partial class Plugin
         {
             if (!queue.Map && queue.RetryDeferred())
             {
-                nextBatch = now + 15000;
+                nextBatch = now + queue.RetryDelayMs;
 #if JOURNAL
-                WayJournal.Note("列表保留待重试");
+                WayJournal.Note("列表保留待重试", $"间隔 {queue.RetryDelayMs / 1000} 秒");
 #endif
                 Note("本轮还有未完成的任务，稍后自动复核剩余列表。");
                 return;
@@ -186,6 +193,26 @@ public sealed partial class Plugin
             return true;
         }
         var snapshot = reader.ReadJournal();
+        HashSet<uint>? visible = null;
+        bool Visible(uint id)
+        {
+            if (visible == null)
+            {
+                visible = [];
+                foreach (var obj in objects)
+                    if (obj.IsTargetable && obj.BaseId is >= 1000000 and < 3000000)
+                        visible.Add(obj.BaseId);
+            }
+            return visible.Contains(id);
+        }
+        ulong Stamp(uint id) => snapshot.FirstOrDefault(q => q.Id == id) is { } q ? reader.ReadProgress(q) : 0;
+        if (queue.PreferRetry((ushort)client.TerritoryType, actor.Position, Stamp, Visible))
+        {
+            Note("按任务进度、现场对象和当前位置调整复核顺序。", queue.Current.Id);
+#if JOURNAL
+            WayJournal.Note("调整复核顺序", $"优先任务 {queue.Current.Id}");
+#endif
+        }
         var item = snapshot.FirstOrDefault(q => q.Id == queue.Current.Id);
         if (item == null || reader.ReadProgress(item) == 0)
         {
@@ -224,9 +251,20 @@ public sealed partial class Plugin
 
     private void RouteFailure(long now, string reason, bool exhausted)
     {
+        if (exhausted && procurement is { } purchase && !UnsettledTravel && !AvoidRebill)
+        {
+            if (purchase.CrystalVisit)
+            {
+                VisitFailed(purchase, purchase.Returning ? purchase.Home : purchase.Order!.Quote.World, now);
+                return;
+            }
+            RejectSource(purchase, now, reason, route: true);
+            return;
+        }
 #if JOURNAL
         WayJournal.Note("本段路线未完成", $"任务 {chosen} 类别 {WayJournal.Category(reason)} 路线尝试用尽 {exhausted}", true);
 #endif
+        if (exhausted && AdvanceSearch(now, failedRoute: true)) return;
         if (exhausted && !ride.Flying && !ride.Transition && !dialog.InEvent && !UnsettledTravel &&
             run.TryAnotherSite(goals, now))
         {
@@ -242,20 +280,37 @@ public sealed partial class Plugin
 
     private bool DeferBatchStep(long now, Decision step, ulong stamp)
     {
+        if (procurement != null) return false;
         if (batch is not { } queue || !run.Active) return false;
         if (step.Intent == Intent.Travel && step.Goal is { } target && target.Territory != zone &&
-            data.GetExcelSheet<TerritoryType>().GetRowOrDefault(target.Territory) is { } area &&
-            (area.ContentFinderCondition.RowId != 0 || area.IsPvpZone))
+            QuestReader.IsDutyArea(data.GetExcelSheet<TerritoryType>(), target.Territory))
         {
-            FinishBatchItem(now, false, "目标在副本或对战区域。");
+            // A single marker in an instance does not rule out an outdoor alternative.
+            var onlyDuty = QuestReader.OnlyDutyTargets(data.GetExcelSheet<TerritoryType>(), goals);
+            FinishBatchItem(now, false, onlyDuty ? "当前目标均在副本或对战区域，本轮不再重试。" :
+                "所选目标在副本或对战区域，稍后复核其他地点。", skipRetry: onlyDuty);
             return true;
         }
-        var waiting = step.Intent == Intent.Wait && run.State is (Journey.AwaitProgress or Journey.Planning or Journey.Travelling) &&
+        if (run.DeliveryAttemptsExhausted && selected != null && run.Current(selected, stamp) &&
+            !dialog.Active && !dialog.InEvent && !dialog.RecoveryWindow && !run.ReceiptPending)
+        {
+            FinishBatchItem(now, false, "按计划复核后仍未完成交付，保留任务，继续下一项。");
+            return true;
+        }
+        var waiting = !run.WaitingToReopen(now) && step.Intent == Intent.Wait &&
+            !(emoteAttempt is { Sent: > 0 } action && now - action.Sent < 7000) &&
+            run.State is (Journey.AwaitProgress or Journey.Planning or Journey.Travelling) &&
             selected != null && run.Current(selected, stamp) && !dialog.InEvent && !dialog.OpenDialogue &&
             !nav.Running && !nav.Stopping && !dialog.Active && !ride.Transition &&
             (run.State == Journey.Planning || !ride.Mounted && !ride.Flying) &&
             dialog.AcceptanceBlocker() == null && !crystals.ConfirmPending && !ferry.Occupied;
         if (!queue.Stalled(now, run.Steps, waiting)) return false;
+        if (selected != null) queue.RememberWait(selected, stamp, zone, position, goals, run.Steps > 0);
+        if (emoteAttempt is { } pending)
+        {
+            FinishBatchItem(now, false, $"「{pending.Action.Name}」未完成，{pending.Last}。");
+            return true;
+        }
         FinishBatchItem(now, false, run.State == Journey.AwaitProgress ?
             "到达标记后仍需其他任务条件。" : "暂未找到可以继续的任务目标。");
         return true;

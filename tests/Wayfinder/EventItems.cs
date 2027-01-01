@@ -9,6 +9,7 @@ internal static partial class Program
 {
     private static void EventItemGroups(GameData game)
     {
+        AreaItemChecks(game);
         var levels = game.Excel.GetSheet<Level>();
         var quests = game.Excel.GetSheet<Quest>();
         var areas = game.Excel.GetSheet<TerritoryType>();
@@ -112,7 +113,7 @@ internal static partial class Program
         }) &&
             vents.Select(s => s.BaseId).SequenceEqual([2001500u, 2001501u, 2001502u]) &&
             vents.Select(s => s.CompletionMask).SequenceEqual(new byte[] { 128, 64, 32 }) &&
-            vents[0].LowGate && vents.Skip(1).All(s => !s.LowGate),
+            vents[0].ItemGate == 1 && vents.Skip(1).All(s => s.ItemGate == 0),
             "纯文本指定高纯度土之水晶，三个喷气口按各自真实进度位绑定，保留单独限制");
         Check(QuestReader.EnemyBaseIds(row, 1, 135, levels).Contains(57u) &&
             Read(66021, 255) is [{ Kind: GoalKind.TurnIn, BaseId: 1002658, EventItemId: 0 }],
@@ -236,7 +237,7 @@ internal static partial class Program
             Check(Tick(1500).Intent == Intent.Wait && run.State == Journey.Planning, "窗口收起仍等进度，不提前消耗下一份");
             vars[5] |= site.CompletionMask;
             vars[0] += 16;
-            if (site.LowGate) vars[0] |= 1;
+            if (site.ItemGate == 1) vars[0] |= 1;
             stamp = QuestReader.Progress(1, vars);
             goals = Goals();
             Check(!QuestInteraction.PendingItem(actor, goals) && Tick(200).Intent == Intent.Wait &&

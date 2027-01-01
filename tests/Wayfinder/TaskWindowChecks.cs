@@ -34,6 +34,12 @@ internal static partial class Program
             Check(TaskWindows.Action(name,false,false)!=WindowExit.Keep,name+" 旧窗口");
         }
         Check(TaskWindows.Action("Teleport",false,false)==WindowExit.Panel,"已有传送窗口");
+        foreach (var name in new[] { "Inventory", "InventoryLarge", "InventoryExpansion" })
+        {
+            Check(TaskWindows.Action(name,false,false)==WindowExit.Inventory, name+" 使用库存控制器");
+            Check(TaskWindows.Action(name,true,false)==WindowExit.Keep &&
+                TaskWindows.Action(name,false,true)==WindowExit.Keep, name+" 交互和交通中保留");
+        }
         Check(TaskWindows.Action("AreaMap",false,false)==WindowExit.Panel,"已有地图窗口");
         Check(TaskWindows.Action("Trade",false,false)==WindowExit.DeclineTrade,"交易只取消");
         Check(TaskWindows.Action("SelectYesno",false,false)==WindowExit.No,"旧确认点否");
@@ -42,5 +48,38 @@ internal static partial class Program
         Check(TaskWindows.Action("Talk",false,false)==WindowExit.EndTalk,"结束无关对白");
         Check(TaskWindows.Action("ContentsFinderConfirm",false,false)==WindowExit.Keep,"副本就绪不代选");
         Check(TaskWindows.Action("Unknown",false,false)==WindowExit.Keep,"未知窗口不乱点");
+        Check(TaskWindows.ReceivesInput(true,false,0,false,true) &&
+            !TaskWindows.ReceivesInput(true,false,1,true,true) &&
+            !TaskWindows.ReceivesInput(true,false,1,false,true) &&
+            !TaskWindows.ReceivesInput(true,false,0,true,true) &&
+            !TaskWindows.ReceivesInput(true,false,0,false,false) &&
+            !TaskWindows.ReceivesInput(false,false,0,false,true) &&
+            !TaskWindows.ReceivesInput(true,true,0,false,true),
+            "输入过滤放行不抵消原生单层阻塞，忽略输入、拖动、暂停派发也不能关窗");
+        var exits = new WindowExitWatch();
+        var talk = new ExitPage(100, 0, 10, 2, "Talk", 19, 97);
+        var menu = talk with { Window = "SelectString", Unit = 20, Content = 11 };
+        Check(!exits.Stable(talk, 1000) && !exits.Stable(talk, 1250) &&
+            exits.Stable(talk, 1400) && exits.Claim(talk, 1400), "只处理已稳定的对白");
+        Check(!exits.Claim(menu, 1890) && exits.Claim(menu, 2210) &&
+            !exits.Claim(talk, 3100) && !exits.Claim(menu, 4000),
+            "对白和菜单交替时保留旧页回执，不向同页重复发送");
+        Check(exits.Claim(talk with { Content = 111 }, 5000) &&
+            exits.Claim(menu with { First = 112 }, 6000), "新页与新事件可继续");
+        exits.Observe(false, 7000);
+        exits.Observe(true, 7200);
+        Check(!exits.Claim(talk, 7900), "单帧消失不解除防重");
+        exits.Observe(false, 8000);
+        exits.Observe(false, 8500);
+        Check(!exits.Pending && exits.Claim(talk, 9000), "确认退出后可重新进入同一对白");
+        exits.Reset();
+        Check(!exits.Pending, "停止时清理关窗记录");
+        exits.Stable(menu, 10000);
+        exits.Interrupt();
+        Check(!exits.Stable(menu, 12000) && exits.Stable(menu, 12400) && exits.Claim(menu, 12400),
+            "被盖住的菜单不能累计稳定时间");
+        Check(!exits.Claim(menu, 16000) && exits.Waiting != null &&
+            exits.Claim(menu with { Content = 2 }, 16500) && exits.Waiting == null,
+            "等待退出超时会让出操作而不反复关闭，页面更新即可恢复");
     }
 }

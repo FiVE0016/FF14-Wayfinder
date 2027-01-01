@@ -45,8 +45,10 @@ internal sealed class QuestDialogue
          bound.Contains(second) && cast.Contains(second) && Matches(next, second, first));
     internal bool AfterReply { get; private set; }
 
-    internal static bool AwaitNext(bool afterTalk, bool occupied, long elapsed, bool afterReply = false) =>
-        elapsed >= 0 && elapsed <= (afterTalk || afterReply ? occupied ? 35000 : 12000 : 2800);
+    internal static bool AwaitNext(bool afterTalk, bool occupied, long elapsed, bool afterReply = false,
+        bool afterDeliveryTitle = false) =>
+        elapsed >= 0 && elapsed <= (afterTalk || afterReply ? occupied ? 35000 : 12000 :
+            afterDeliveryTitle ? occupied ? 12000 : 6000 : 2800);
 
     // Keep a gap in the index for metadata, choices, or a different branch.
     internal void Read(string key, string text)

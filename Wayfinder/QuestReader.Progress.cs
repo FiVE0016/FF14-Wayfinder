@@ -10,12 +10,25 @@ internal sealed unsafe partial class QuestReader
     internal static Site[] WithProgressFlags(Quest row, byte sequence, Site[] sites, Func<string, byte[]?> load)
     {
         var itemHunt = sites is [{ RewardItemId: > 0, EventItemId: > 0 }];
-        if (!itemHunt && (sites.Length is < 2 or > 8 || !sites.All(s => s.AllRequired))) return sites;
+        var drops = sites.Length is >= 1 and <= 8 && sites.All(s => s.Drop != null);
+        if (!drops && !itemHunt && (sites.Length is < 2 or > 8 || !sites.All(s => s.AllRequired))) return sites;
         try
         {
             var id = row.Id.ToString();
             var path = $"game_script/quest/{(ushort)row.RowId / 100:000}/{id}.luab".ToLowerInvariant();
             if (load(path) is not { Length: >= 12 and <= 1048576 } bytes) return sites;
+            if (drops)
+            {
+                var counts = Announcement.Read(bytes, id[..id.LastIndexOf('_')], "GetTodoArgs", 3);
+                if (counts == null) return sites;
+                var slots = sites.Select(s => s.Drop!.Value.Slot).Distinct()
+                    .ToDictionary(slot => slot, slot => counts.CountBinding(slot));
+                // A shared nibble cannot prove two independent kills. Retain
+                // the native marker-specific journal counts for those cases.
+                return sites.Select(s => slots[s.Drop!.Value.Slot] is { } bound &&
+                    slots.Values.Count(b => b?.Upper == bound.Upper) == 1
+                    ? s with { HuntTotal = bound.Total, UpperCount = bound.Upper } : s).ToArray();
+            }
             var announce = Announcement.Read(bytes, id[..id.LastIndexOf('_')]);
             if (announce == null) return sites;
             Dictionary<string, uint> actors = new(StringComparer.Ordinal);
@@ -38,17 +51,28 @@ internal sealed unsafe partial class QuestReader
                 return [site with { CompletionMask = mask, HuntTotal = binding.Total, UpperCount = binding.Upper }];
             }
             var masks = announce.Masks(sequence, sites.Length, actors);
-            // Some item groups have an independent counter for the first object and
-            // interleaved enemy listeners. Verify the TODO counter as well as each bit.
-            uint guarded = 0;
-            if (masks.Count == 0 && sites.All(s => s.Kind == GoalKind.Interact && s.EventItemId != 0) &&
-                row.TodoParams[0].ToDoCompleteSeq == sequence &&
-                Announcement.Read(bytes, id[..id.LastIndexOf('_')], "GetTodoArgs", 3)?.CountBinding(0) is { Upper: true } count && count.Total == sites.Length)
-                masks = announce.ItemMasks(sequence, actors, out guarded);
+            // Repeated circles identify neither a total nor its progress slots.
+            // Bind the live counter to the active TODO independently of its map links.
+            Dictionary<uint,byte> gates = [];
+            var upper = false;
+            if (sites.All(s => s.Kind == GoalKind.Interact && s.EventItemId != 0) &&
+                (masks.Count == 0 || sites.All(s => s.LevelId == sites[0].LevelId)))
+            {
+                var slot = SingleTodoSlot(row, sequence);
+                if (slot < 0 || Announcement.Read(bytes, id[..id.LastIndexOf('_')], "GetTodoArgs", 3)
+                        ?.CountBinding(slot) is not { } count || count.Total != sites.Length) return sites;
+                upper = count.Upper;
+                if (upper)
+                {
+                    // The ordinary Masks pattern tests the low nibble as its total.
+                    if (masks.Count != 0) return sites;
+                    masks = announce.ItemMasks(sequence, actors, gates);
+                }
+            }
             if (masks.Count != sites.Length || !sites.All(s => masks.ContainsKey(s.BaseId)) ||
                 masks.Values.Distinct().Count() != sites.Length) return sites;
             return sites.Select(s => s with { CompletionMask = masks[s.BaseId],
-                UpperCount = guarded != 0, LowGate = guarded != 0 && s.BaseId == guarded }).ToArray();
+                UpperCount = upper, ItemGate = gates.GetValueOrDefault(s.BaseId) }).ToArray();
         }
         catch (Exception)
         {
@@ -225,18 +249,22 @@ internal sealed unsafe partial class QuestReader
             return mask;
         }
 
-        // First object has an extra UI8AL < 1 guard. The rest test only their
-        // own bit. Enemy branches must return false and may never stand in for an object.
-        internal Dictionary<uint, byte> ItemMasks(byte sequence, Dictionary<string,uint> actors, out uint guarded)
+        // Each object can have its own UI8xx < 1 guard before the bit check.
+        // AH is the shared total. The last byte is reserved for completion bits.
+        private byte Gate(int pc)
         {
-            guarded = 0;
-            if (!Method(0, 5, 0, "GetQuestId") || !Is(1, Op.Call, 5, 2, 2) ||
-                !Method(2, 6, 1, "GetQuestSequence") || !Is(3, Op.Move, 8, 5, 0) ||
-                !Is(4, Op.Call, 6, 3, 2) || Branch(5, 6) != $"SEQ_{sequence}") return [];
-            var end = Jump(7);
-            if (end <= 8 || end > code.Length) return [];
+            if (At(pc) is not { Kind: Op.Self, A: 8, B: 1 } read ||
+                Literal(read.C) is not string name || name.Length != 13 ||
+                !name.StartsWith("GetQuestUI8", StringComparison.Ordinal) ||
+                name[^2] is < 'A' or > 'E' || name[^1] is not ('H' or 'L')) return 0;
+            return (byte)((name[^2] - 'A') * 2 + (name[^1] == 'L' ? 1 : 0));
+        }
+
+        internal Dictionary<uint, byte> ItemMasks(byte sequence, Dictionary<string,uint> actors, Dictionary<uint,byte> gates)
+        {
+            if (SequenceBlock(sequence) is not (var begin, var end)) return [];
             Dictionary<uint, byte> masks = [];
-            for (var pc = 8; pc < end; pc = Jump(pc + 2))
+            for (var pc = begin; pc < end; pc = Jump(pc + 2))
             {
                 var next = Jump(pc + 2);
                 if (next < pc + 5 || next > end) return [];
@@ -249,13 +277,14 @@ internal sealed unsafe partial class QuestReader
                 if (Branch(pc, 3) is not { } name || !actors.TryGetValue(name, out var actor)) return [];
                 var start = pc + 3;
                 var reg = 7;
-                if (masks.Count == 0)
+                if (tail == start + 17)
                 {
-                    if (Number(start, 7) != 1 || !Method(start + 1, 8, 1, "GetQuestUI8AL") ||
+                    var gate = Gate(start + 1);
+                    if (Number(start, 7) != 1 || gate == 0 || gates.ContainsValue(gate) ||
                         !Is(start + 2, Op.Move, 10, 5, 0) || !Is(start + 3, Op.Call, 8, 3, 2) ||
                         !Is(start + 4, Op.LessEqual, 0, 7, 8) || Jump(start + 5) != start + 8 ||
                         !Is(start + 6, Op.LoadBool, 9, 0, 0) || !Is(start + 7, Op.Return, 9, 2, 0)) return [];
-                    guarded = actor;
+                    gates.Add(actor, gate);
                     start += 8;
                     reg = 9;
                 }

@@ -102,7 +102,8 @@ public sealed partial class Plugin
             Caption(new(start, mid + .65f * em), "任务导航", UiPaint.Ink(UiPart.Muted, 0xFFFFCCDF));
         var cursor = pos.Y + brand + .13f * em;
         var section = compact ? .38f * em : Math.Min(em * 2.14f, size.Y * .046f);
-        var slot = Math.Min(3.42f * em, (size.Y - brand - 2 * section - 2.95f * em) / Pages.Length);
+        var foot = (compact ? 3f : 5.35f) * em;
+        var slot = Math.Min(3.42f * em, (size.Y - brand - 2 * section - foot) / Pages.Length);
         foreach (var (target, label, _, number) in Pages)
         {
             if (target is View.Quests or View.Settings)
@@ -124,7 +125,7 @@ public sealed partial class Plugin
             ImGui.SetCursorScreenPos(lo);
             if (ImGui.InvisibleButton("##view" + number, hi - lo))
             {
-                if (target == View.Guide) OpenGuide();
+                if (target == View.Manual) OpenManual();
                 else page = target;
             }
             var hover = ImGui.IsItemHovered() || ImGui.IsItemFocused();
@@ -134,44 +135,57 @@ public sealed partial class Plugin
                 draw.AddRectFilled(lo, hi, active ? SelectedInk : HoverInk, .24f * em);
             if (active)
                 draw.AddRectFilled(new(left, center - slot * .28f), new(left + .19f * em, center + slot * .28f), AccentInk, .1f * em);
-            var emphasis = target == View.Guide;
-            Mark(target, new(left + 1.3f * em, center), 1.12f * em, active || emphasis ? AccentInk : hover ? TitleInk : LightInk);
+            Mark(target, new(left + 1.3f * em, center), 1.12f * em, active ? AccentInk : hover ? TitleInk : LightInk);
             var labelX = left + 2.49f * em;
             var numberX = right - .38f * em - ImGui.CalcTextSize(number).X;
-            Caption(new(labelX, center), label, active || hover ? TitleInk : emphasis ? AccentInk : LightInk);
+            Caption(new(labelX, center), label, active || hover ? TitleInk : LightInk);
             if (labelX + ImGui.CalcTextSize(label).X + .32f * em <= numberX)
                 Caption(new(numberX, center), number, active ? TitleInk : MutedInk);
             cursor += slot;
         }
-        draw.AddLine(new(left, bottom.Y - 2.2f * em), new(right, bottom.Y - 2.2f * em), RuleInk);
-        Caption(new(left + .55f * em, bottom.Y - .97f * em), BuildLabel, MutedInk);
+        var quick = Pixel(new(left, bottom.Y - foot + .35f * em));
+        var sizeQuick = new Vector2(right - left, (compact ? 1.85f : 2.16f) * em);
+        draw.AddLine(new(left, bottom.Y - foot), new(right, bottom.Y - foot), RuleInk);
+        ImGui.SetCursorScreenPos(quick);
+        if (ImGui.InvisibleButton("##recordsWindow", sizeQuick)) ToggleRecords();
+        var hovered = ImGui.IsItemHovered() || ImGui.IsItemFocused();
+        var tint = recordsOpen ? AccentInk : hovered ? TitleInk : LightInk;
+        draw.AddRectFilled(quick, quick + sizeQuick, hovered ? HoverInk : UiPaint.Ink(UiPart.Button, 0xB7332A27), .22f * em);
+        draw.AddRect(quick, quick + sizeQuick, recordsOpen ? AccentInk : RuleInk, .22f * em);
+        var centerQuick = quick + sizeQuick * .5f;
+        var textWidth = ImGui.CalcTextSize("执行记录").X;
+        ClockIcon(centerQuick - Vector2.UnitX * (.24f * em + .5f * textWidth), em, tint);
+        Caption(centerQuick + Vector2.UnitX * (.76f * em), "执行记录", tint, .5f);
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip($"切换执行记录小窗  {ChatCommand} records");
+        if (!compact) Caption(new(left + .55f * em, bottom.Y - .97f * em), BuildLabel, MutedInk);
     }
 
     private void CompactTabs(Vector2 pos, float width, float height, float em)
     {
         var draw = ImGui.GetWindowDrawList();
-        // The guide gets a dedicated toolbar button on narrow windows.
-        var tabs = Pages.AsSpan(0, (int)View.Guide);
+        var tabs = Pages.AsSpan();
         var step = width / tabs.Length;
         foreach (var (target, label, _, number) in tabs)
         {
             var lo = Pixel(pos + new Vector2(step * (int)target, 0));
             var hi = Pixel(pos + new Vector2(step * ((int)target + 1), height));
             ImGui.SetCursorScreenPos(lo);
-            if (ImGui.InvisibleButton("##view" + number, hi - lo)) page = target;
+            if (ImGui.InvisibleButton("##view" + number, hi - lo))
+            {
+                if (target == View.Manual) OpenManual();
+                else page = target;
+            }
             var active = page == target;
             if (active || ImGui.IsItemHovered())
                 draw.AddRectFilled(lo, hi, active ? SelectedInk : HoverInk, .2f * em);
             var title = step < 4.5f * em ? target switch
             {
-                View.Quests => "已接", View.All => "全部", View.Map => "地图", _ => label
+                View.Quests => "已接", View.All => "全部", View.Map => "地图", View.Manual => "说明", _ => label
             } : label;
             Caption((lo + hi) * .5f, title, active ? AccentInk : LightInk, .5f);
             if (active) draw.AddLine(new(lo.X, hi.Y), hi, AccentInk, 2);
         }
     }
-
-    private static readonly View[] Shortcuts = [View.Settings, View.Records];
 
     private void Toolbar(Vector2 top, float extent, float height, float inset, float em, bool rail)
     {
@@ -216,33 +230,15 @@ public sealed partial class Plugin
         right -= .28f * em;
         if (rail)
         {
-            foreach (var action in Shortcuts)
-            {
-                var at = new Vector2(right - slot * .5f, mid);
-                var settings = action == View.Settings;
-                if (Tool(settings ? "##settingsShortcut" : "##logShortcut", at, settings ? "设置" : "执行记录", page == action))
-                    page = action;
-                var color = page == action ? AccentInk : ImGui.IsItemHovered() ? TitleInk : LightInk;
-                if (settings) Gear(at, 1.08f * em, color);
-                else Mark(action, at, 1.08f * em, color);
-                right -= slot;
-            }
+            var at = new Vector2(right - slot * .5f, mid);
+            if (Tool("##settingsShortcut", at, "设置", page == View.Settings)) page = View.Settings;
+            Gear(at, 1.08f * em, page == View.Settings ? AccentInk : ImGui.IsItemHovered() ? TitleInk : LightInk);
+            right -= slot;
         }
-        else
-        {
-            var label = Pages[(int)View.Guide].Label;
-            var size = new Vector2(ImGui.CalcTextSize(label).X + .82f * em, 1.72f * em);
-            var lo = Pixel(new(right - size.X, mid - size.Y * .5f));
-            ImGui.SetCursorScreenPos(lo);
-            if (ImGui.InvisibleButton("##guideShortcut", size)) OpenGuide();
-            var active = page == View.Guide;
-            var hover = ImGui.IsItemHovered() || ImGui.IsItemFocused();
-            draw.AddRectFilled(lo, lo + size, active ? SelectedInk : hover ? HoverInk :
-                WithOpacity(AccentInk, .12f), .24f * em);
-            draw.AddRect(lo, lo + size, active || hover ? AccentInk : WithOpacity(AccentInk, .55f), .24f * em);
-            Caption(lo + size * .5f, label, active || hover ? TitleInk : AccentInk, .5f);
-            right -= size.X;
-        }
+        var records = new Vector2(right - slot * .5f, mid);
+        if (Tool("##logShortcut", records, "切换执行记录小窗", recordsOpen)) ToggleRecords();
+        ClockIcon(records, 1.08f * em, recordsOpen ? AccentInk : ImGui.IsItemHovered() ? TitleInk : LightInk);
+        right -= slot;
         right -= .38f * em;
         var searchWidth = Math.Min(17f * em, right - left);
         if (searchWidth > 6 * em)
@@ -270,7 +266,7 @@ public sealed partial class Plugin
                     {
                         view.Text = term;
                         view.Restart();
-                        if (page is View.Settings or View.Records or View.Thanks or View.Guide) page = View.All;
+                        if (page is View.Settings or View.Manual) page = View.All;
                     }
                 }
             }
@@ -321,6 +317,7 @@ public sealed partial class Plugin
         var h = b.Y - a.Y;
         var dim = WithOpacity(ink, .39f);
         Span<Vector2> points = stackalloc Vector2[ContourSamples];
+        var first = draw.VtxBuffer.Size;
         for (var row = 0; row < Contours.Length; ++row)
         {
             var profile = Contours[row];
@@ -328,8 +325,7 @@ public sealed partial class Plugin
                 points[i] = new(a.X + w * i / (ContourSamples - 1), a.Y + profile[i] * h);
             draw.AddPolyline(ref points[0], ContourSamples, row % 5 == 0 ? ink : dim, ImDrawFlags.None, 1f);
         }
-        var fade = WithOpacity(UiPaint.Ink(UiPart.Window, 0xF4050403), (ink >> 24) / 255f);
-        draw.AddRectFilledMultiColor(a, new(a.X + w * .38f, b.Y), fade, 0, 0, fade);
+        GuideArt.FadeLeft(draw, first, a.X, w * .38f);
     }
 
     private const int ContourSamples = 65;

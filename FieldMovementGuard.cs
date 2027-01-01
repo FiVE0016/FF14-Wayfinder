@@ -7,6 +7,49 @@ using Dalamud.Plugin.Services;
 
 namespace LocalToolkit;
 
+// .40 may replace Current every frame while a modifier is held. Never cache the
+// returned config or fall back to saved settings when the active host is missing.
+internal sealed class RebornAiSettings
+{
+    private const BindingFlags Private = BindingFlags.NonPublic | BindingFlags.Instance;
+    private readonly FieldInfo source;
+    private readonly PropertyInfo? current;
+    private readonly FieldInfo? movement;
+    private readonly PropertyInfo? effective;
+    internal Type ConfigType { get; }
+    internal Type ModeType { get; }
+    internal bool UsesModules => current != null;
+
+    internal RebornAiSettings(Assembly assembly)
+    {
+        var ai = assembly.GetType("BossMod.AI.AIManager", true)!;
+        ConfigType = assembly.GetType("BossMod.AI.AIConfig", true)!;
+        if (assembly.GetName().Version?.Revision == 40)
+        {
+            if (!BossProvider.IsRebornBuild(assembly)) throw new NotSupportedException("BMR AISettings");
+            var settings = assembly.GetType("BossMod.AI.AISettings", true)!;
+            source = ai.GetField("_settings", Private)!;
+            current = settings.GetProperty("Current")!;
+            movement = ConfigType.GetField("MovementMode")!;
+            if (source?.FieldType != settings || current?.PropertyType != ConfigType ||
+                current.GetMethod is not { IsStatic: false } || movement == null || movement.FieldType != assembly.GetType("BossMod.AI.AIMovementMode", true))
+                throw new NotSupportedException("BMR AISettings.Current");
+            ModeType = movement.FieldType;
+        }
+        else
+        {
+            source = ai.GetField("_config", BindingFlags.NonPublic | BindingFlags.Static)!;
+            effective = ConfigType.GetProperty("EffectiveMovementMode")!;
+            if (source?.FieldType != ConfigType || effective == null) throw new NotSupportedException("BMR AIConfig");
+            ModeType = effective.PropertyType;
+        }
+    }
+
+    internal object? Current(object ai) => current == null ? source.GetValue(null) :
+        source.GetValue(ai) is { } settings ? current.GetValue(settings) : null;
+    internal object? Mode(object config) => movement != null ? movement.GetValue(config) : effective!.GetValue(config);
+}
+
 // No persisted switch in the other plugin. Every decision expires with the frame's
 // input. Restrict this to the final ordinary steering vector, never the executor.
 internal sealed class FieldMovementGuard(IDalamudPluginInterface pi, IClientState client,
@@ -176,7 +219,8 @@ internal sealed class FieldMovementGuard(IDalamudPluginInterface pi, IClientStat
         private const BindingFlags Instance = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
         private readonly FieldInfo movement, hints, source, vector, destination, interact, spin, input, manager, master;
         private readonly FieldInfo[] zones;
-        private readonly FieldInfo? settings, following, useMaps, map, bitmap, actual;
+        private readonly FieldInfo? following, useMaps, map, bitmap, actual;
+        private readonly RebornAiSettings settings;
         private readonly object ordinary, zero;
         internal readonly FieldInfo Direction;
         internal readonly MethodInfo Execute;
@@ -206,9 +250,9 @@ internal sealed class FieldMovementGuard(IDalamudPluginInterface pi, IClientStat
             input = Field(movement.FieldType, "UserMove");
             actual = movement.FieldType.GetField("ActualMove", Instance);
             // Optional metadata. An unknown version cannot opt in to instant filtering.
-            settings = ai.GetField("_config", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
-            following = settings?.FieldType.GetField("FollowTarget", Instance);
-            useMaps = settings?.FieldType.GetField("UseObstacleMaps", Instance);
+            settings = new RebornAiSettings(asm);
+            following = settings.ConfigType.GetField("FollowTarget", Instance);
+            useMaps = settings.ConfigType.GetField("UseObstacleMaps", Instance);
             map = type.GetField("PathfindMapObstacles", Instance);
             bitmap = map?.FieldType.GetField("<Bitmap>k__BackingField", Instance);
             if (manager?.FieldType != ai || master.FieldType != typeof(int) ||
@@ -235,10 +279,11 @@ internal sealed class FieldMovementGuard(IDalamudPluginInterface pi, IClientStat
             bool mechanic = zones[0].GetValue(h) is not ICollection { Count: 0 } ||
                 zones[1].GetValue(h) is not ICollection { Count: 0 } || zones[2].GetValue(h) is not ICollection { Count: 0 };
             if (!self || goal || interaction || mechanic) return false;
-            var cfg = settings?.GetValue(null);
-            if (cfg != null && following?.GetValue(cfg) is true) return false;
+            var cfg = settings.Current(ai);
+            if (cfg == null) return false;
+            if (following?.GetValue(cfg) is true) return false;
             hasInput = !zero.Equals(input.GetValue(m));
-            if (cfg != null && following?.GetValue(cfg) is bool follow && useMaps?.GetValue(cfg) is bool enabled)
+            if (following?.GetValue(cfg) is bool follow && useMaps?.GetValue(cfg) is bool enabled)
                 correction = IsMapCorrection(bitmap?.GetValue(map!.GetValue(h)) != null,
                     enabled, follow, self, goal, interaction, mechanic);
             move = m;

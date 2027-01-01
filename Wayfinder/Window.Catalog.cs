@@ -9,6 +9,7 @@ public sealed partial class Plugin
 {
     private readonly QuestCatalog catalog = new();
     private ushort catalogArea;
+    private ushort reportedArea;
     private ulong catalogOwner;
     private readonly CatalogFilter allView = new(), mapView = new();
     private bool Executing => run.Requested || run.Active || BatchActive || MapActive;
@@ -25,8 +26,14 @@ public sealed partial class Plugin
             allView.Reset();
             mapView.Reset();
         }
-        if (catalogArea != area) { catalogArea = area; mapView.Reset(); }
-        catalog.Update(data, identity, id, area, now, MapActive || open && page is View.All or View.Map);
+        if (catalogArea != area) { catalogArea = area; mapView.Reset(); reportedArea = 0; }
+        if (options.Diagnostics && area != 0 && reportedArea != area && !dialog.InEvent && !InMovie)
+        {
+            reportedArea = area;
+            log.Information("[WAYFINDER] 接取标记核对 {Report}", QuestCatalog.MarkerReport(area));
+        }
+        catalog.Update(data, identity, id, area, now, MapActive || open && page is View.All or View.Map,
+            !dialog.InEvent && !gui.GameUiHidden && !InMovie);
     }
 
     private const ImGuiWindowFlags CatalogFixed = ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse;
@@ -60,7 +67,7 @@ public sealed partial class Plugin
         }
         internal CatalogQuest[] Source = [], Visible = [];
         internal string[] Groups = [];
-        internal int Done, Active, Offered;
+        internal int Done, Active, Offered, Pending;
         internal bool Dirty = true;
 
         internal void Reset()
@@ -81,6 +88,7 @@ public sealed partial class Plugin
             Done = Source.Count(q => q.Completed);
             Active = Source.Count(q => !q.Completed && q.Accepted);
             Offered = Source.Count(q => q.CanOffer && !q.Completed && !q.Accepted);
+            Pending = Source.Count(q => q.PendingOffer);
             Groups = Source.Select(q => q.Category).Where(s => s.Length != 0).Distinct().Order().ToArray();
             if (Group.Length > 0 && !Groups.Contains(Group)) { Group = ""; Restart(); }
             Dirty = true;
@@ -97,7 +105,8 @@ public sealed partial class Plugin
                 (Status switch
                 {
                     1 => !q.Completed, 2 => !q.Completed && q.CanOffer && !q.Accepted,
-                    3 => q.Accepted, 4 => q.Completed, 5 => !q.Completed && !q.Accepted && !q.CanOffer, _ => true,
+                    3 => q.Accepted, 4 => q.Completed, 5 => !q.Completed && !q.Accepted && !q.OfferCandidate,
+                    6 => q.PendingOffer, _ => true,
                 }) && (search.Length == 0 || Match(q.Name) || Match(q.IssuerName) || Match(q.Category) ||
                     Match(q.Id.ToString()) || Match(place(q.Territory))));
             Visible = (sortById ? filtered.OrderBy(q => q.Id) :
@@ -106,7 +115,7 @@ public sealed partial class Plugin
         }
     }
 
-    private static readonly string[] CatalogStates = ["全部状态", "未完成", "可接取", "已接取", "已完成", "暂不可接"];
+    private static readonly string[] CatalogStates = ["全部状态", "未完成", "可接取", "已接取", "已完成", "暂不可接", "待核实"];
 
     private void CatalogPage(bool local, float em)
     {
@@ -126,7 +135,7 @@ public sealed partial class Plugin
         {
             Section(local && catalogArea != 0 ? $"{Region(catalogArea)} · 任务完成情况" :
                 local ? "当前地图 · 任务完成情况" : "全部任务 · 任务完成情况",
-                "按当前角色的完成记录统计，重复任务按任务编号只计一次。地图按任务接取点归属。可接取依据当前条件估算，以游戏现场为准。");
+                "按接取地图和当前角色统计，重复任务只计一次。可接取需有对应的游戏标记。仅符合常规条件、尚未在接取地确认的任务列为待核实。");
         }
         if (catalog?.Ready != true || catalogOwner == 0 || local && catalogArea == 0)
         {
@@ -140,7 +149,7 @@ public sealed partial class Plugin
         ImGui.PushStyleColor(ImGuiCol.PlotHistogram, UiPaint.Color(UiPart.Accent, new(.34f, .25f, .56f, 1)));
         try { ImGui.ProgressBar(ratio, new Vector2(-1, (compact ? 1.2f : 1.42f) * em), $"{view.Done:N0} / {total:N0}    {ratio:P1}"); }
         finally { ImGui.PopStyleColor(); }
-        var summary = $"未完成 {total - view.Done:N0}    已接 {view.Active:N0}    可接 {view.Offered:N0}";
+        var summary = $"未完成 {total - view.Done:N0}    已接 {view.Active:N0}    可接 {view.Offered:N0}    待核实 {view.Pending:N0}";
         if (!compact && ImGui.CalcTextSize(summary).X <= room.X) ImGui.TextColored(Quiet, summary);
         else if (ImGui.IsItemHovered()) ImGui.SetTooltip(summary);
         var wide = ImGui.GetContentRegionAvail().X > 34 * em;
@@ -277,7 +286,8 @@ public sealed partial class Plugin
     private void CatalogRow(CatalogQuest item, bool local, float em, float height)
     {
         var start = ImGui.GetCursorPosY();
-        var state = item.Completed ? "已完成" : item.Accepted ? "已接取" : item.CanOffer ? "可接取" : "暂不可接";
+        var state = item.Completed ? "已完成" : item.Accepted ? "已接取" : item.CanOffer ? "可接取" :
+            item.PendingOffer ? "待核实" : "暂不可接";
         var color = item.Completed ? Teal : item.Accepted ? Violet : item.CanOffer ? Gold : Quiet;
         ImGui.PushID((int)item.Id);
         try
@@ -335,6 +345,6 @@ public sealed partial class Plugin
         }
         finally { ImGui.EndDisabled(); }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("处理这张地图发放的所有未完成普通任务，包括前置完成后解锁的新任务。忽略浏览筛选，沿用传送、费用和交付设置。");
+            ImGui.SetTooltip("处理本地图已接和已确认可接的普通任务。待核实项出现可接标记后再纳入本轮。忽略浏览筛选，沿用传送、费用和交付设置。");
     }
 }

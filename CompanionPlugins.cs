@@ -15,12 +15,17 @@ internal static class CompanionPlugins
         {
             if (thanks)
             {
+                Heading("社区与开发者");
+                ImGui.TextWrapped("感谢卫月、Dalamud、FFXIVClientStructs 和 Lumina 的开发者与维护者，也感谢参与测试、提供复现步骤和反馈的玩家。");
                 Heading("特别感谢  ·  肥肥皇帝与探路者");
-                ImGui.TextWrapped("感谢肥肥皇帝开发探路者，并向其他插件开放寻路接口。WAYFINDER 通过这套接口把任务地点交给探路者，从赶路、换图到抵达目标，让一段段任务能接着走下去。");
+                ImGui.TextWrapped("感谢肥肥皇帝开发探路者并开放寻路接口，让其他插件可以在支持的场景里调用步行、飞行和跨区导航。");
                 Link("查看探路者接口文档", "https://github.com/JackyWilliam/findaway-api");
-            }
-            else if (!ImGui.CollapsingHeader("插件介绍与订阅", ImGuiTreeNodeFlags.DefaultOpen))
                 return;
+            }
+
+            Heading("兼容性公告  ·  Daily Routines（DR）");
+            ImGui.TextWrapped("非常遗憾，我们已下架现有的 Daily Routines（DR）兼容功能。后续开发将不再提供对 DR 的兼容支持，短期内也不会恢复。");
+            ImGui.TextWrapped("DR 把许多会改变游戏正常逻辑的功能和我们认为符合游戏规范的便利功能放在一起。我们担心混用可能增加账号被检测的风险。多个插件同时改变同一行为，也很难判断故障是否由我们的插件引起。为了能复现问题、查明原因并修复自己的缺陷，我们不得不做出这个决定。");
 
             Heading("肥肥皇帝的作品");
             Entry("探路者", "在地图上插旗，自动规划步行、骑乘、飞行和传送，也能前往住宅区。",
@@ -38,6 +43,8 @@ internal static class CompanionPlugins
                 "https://github.com/FiVE0016/FF14-AetherGhost");
             Entry("DREDGEN", "在 PvP 中查看战术地图、追踪资源，赛后按场次复盘或导出匿名战报。",
                 "https://github.com/FiVE0016/FF14-Dredgen");
+            Entry("SPARROW", "按旗标或选中目标导航，预览本区路线，查看行程回放。",
+                "https://github.com/FiVE0016/FF14-Sparrow");
             Copy("复制本系列订阅地址", Home);
             if (Environment.TickCount64 < until && copied != null)
                 ImGui.TextWrapped(copied);
@@ -49,14 +56,17 @@ internal static class CompanionPlugins
     {
         ImGui.Spacing();
         ImGui.Separator();
-        ImGui.TextColored(new Vector4(1f, .79f, .43f, 1f), text);
+        ImGui.PushTextWrapPos(0);
+        try { ImGui.TextColored(ImGui.GetStyle().Colors[(int)ImGuiCol.CheckMark], text); }
+        finally { ImGui.PopTextWrapPos(); }
     }
 
     private static void Entry(string name, string summary, string url)
     {
         ImGui.Spacing();
         ImGui.TextUnformatted(name);
-        ImGui.SameLine();
+        if (ImGui.GetContentRegionAvail().X>ImGui.CalcTextSize(name+"打开主页").X+2*ImGui.GetFontSize())
+            ImGui.SameLine();
         ImGui.PushID(name);
         try { Link("打开主页", url); }
         finally { ImGui.PopID(); }

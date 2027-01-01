@@ -17,7 +17,7 @@ public sealed partial class Plugin
     private static string Kind(GoalKind k) => k switch
     {
         GoalKind.Talk => "对话", GoalKind.Interact => "调查", GoalKind.TurnIn => "交付",
-        GoalKind.Fight => "战斗", GoalKind.Visit => "到达", GoalKind.Special => "特殊", _ => "待确认",
+        GoalKind.Fight => "战斗", GoalKind.Visit => "到达", GoalKind.Emote => "情感动作", GoalKind.Special => "特殊", _ => "待确认",
     };
     private static string Stage(Journey j) => j switch
     {
@@ -55,19 +55,23 @@ public sealed partial class Plugin
     private long hintUntil;
     private string hint = "";
 
+
     private void Draw()
     {
         if (disposed) return;
+        if (options.Diagnostics) SampleHotbarOverlay();
         CaptureTyping(ImGui.GetIO().WantTextInput);
         if (guide?.TryAutoOpen() == true) OpenGuide();
-        if (!open)
+        drewDeliveryPrice = false;
+        readingSpeedActive = false;
+        if (!open && !recordsOpen)
         {
+            CommitReadingSpeed();
+            if (deliveryPriceDraft != null) CommitDeliveryPrice();
             if (Executing || dialog?.Accepting == true || options.FreeEnabled) dialog?.CaptureMouse(ImGui.GetIO().WantCaptureMouse);
             return;
         }
         var em = ImGui.GetFontSize();
-        ImGui.SetNextWindowSize(new Vector2(68 * em, 43 * em), ImGuiCond.FirstUseEver);
-        ImGui.SetNextWindowSizeConstraints(new Vector2(24 * em, 24 * em), new Vector2(10000));
         using var appearance = new UiPaint.Scope(options.UiColors, 0, colorEditor);
         foreach (var (slot, color) in Palette) ImGui.PushStyleColor(slot, UiPaint.Tint(slot, color));
         ImGui.PushStyleVar(ImGuiStyleVar.WindowRounding, 0f);
@@ -78,41 +82,52 @@ public sealed partial class Plugin
         ImGui.PushStyleVar(ImGuiStyleVar.ChildBorderSize, 1f);
         try
         {
-            var visible = ImGui.Begin("WAYFINDER###Wayfinder.Main", ref open, ImGuiWindowFlags.NoCollapse |
-                CatalogFixed | ImGuiWindowFlags.NoTitleBar);
-            try
+            var owned = false;
+            if (open)
             {
-                if (visible) Contents(em);
+                ImGui.SetNextWindowSize(new Vector2(68 * em, 43 * em), ImGuiCond.FirstUseEver);
+                ImGui.SetNextWindowSizeConstraints(new Vector2(24 * em, 24 * em), new Vector2(10000));
+                var visible = ImGui.Begin("WAYFINDER###Wayfinder.Main", ref open, ImGuiWindowFlags.NoCollapse |
+                    CatalogFixed | ImGuiWindowFlags.NoTitleBar);
+                try { if (visible) Contents(em); }
+                finally { owned = FinishWindow(); }
+                if (!open) HideWindow();
             }
-            finally
+            if (recordsOpen) owned |= DrawRecords(em);
+            dialog?.CaptureMouse(owned || ImGui.GetIO().WantCaptureMouse);
+            if (owned && !captured)
             {
-                try
-                {
-                    var owned = WindowCapture.Finish();
-                    dialog?.CaptureMouse(owned || ImGui.GetIO().WantCaptureMouse);
-                    if (owned && !captured)
-                    {
-                        captured = true;
-                        if (options.Diagnostics) log.Information("[WAYFINDER] 已首次接管窗口鼠标，阻止本帧点击传到游戏界面。");
-                    }
-                }
-                finally { ImGui.End(); }
+                captured = true;
+                if (options.Diagnostics) log.Information("[WAYFINDER] 已首次接管窗口鼠标，阻止本帧点击传到游戏界面。");
             }
         }
         catch (Exception error)
         {
-            open = false;
+            open = recordsOpen = false;
             log.Warning("[WAYFINDER] 显示异常，已隐藏窗口并保留执行进度。{Type}", error.GetType().Name);
             return;
         }
-        finally { ImGui.PopStyleVar(6); ImGui.PopStyleColor(Palette.Length); }
-        if (!open) HideWindow();
+        finally
+        {
+            ImGui.PopStyleVar(6);
+            ImGui.PopStyleColor(Palette.Length);
+            // Switching pages or closing the settings window can skip the input's deactivation frame.
+            if (!readingSpeedActive || !open || page != View.Settings) CommitReadingSpeed();
+            if (deliveryPriceDraft != null && (!drewDeliveryPrice || !open || page != View.Settings))
+                CommitDeliveryPrice();
+        }
+    }
+
+    private static bool FinishWindow()
+    {
+        try { return WindowCapture.Finish(); }
+        finally { ImGui.End(); }
     }
 
     private void HideWindow()
     {
         open = false;
-        if (page == View.Guide) page = View.Quests;
+        if (page == View.Manual && manualTab == 1) page = View.Quests;
         if (Executing) Note($"已隐藏窗口，任务继续。输入 {ChatCommand} 重新打开，{ChatCommand} stop 停止。");
     }
 
@@ -128,19 +143,13 @@ public sealed partial class Plugin
             ImGui.BeginChild(page switch
             {
                 View.Settings => "##settings", View.All => "##allQuests",
-                View.Map => "##mapQuests", View.Guide => "##starterGuide",
-                View.Thanks => "##thanks", _ => "##records"
-            }, new Vector2(width,h), true, page is View.All or View.Map ? CatalogFixed : ImGuiWindowFlags.None);
+                View.Map => "##mapQuests", _ => "##manual"
+            }, new Vector2(width,h), true, page == View.Settings ? ImGuiWindowFlags.None : CatalogFixed);
             try
             {
-                if (page == View.Guide)
-                {
-                    if (guide.Draw()) Open();
-                }
-                else if (page == View.Thanks) CompanionPlugins.Draw(thanks: true);
+                if (page == View.Manual) GuideTabs.Draw(ref manualTab, guide, Features, ReleaseHistory);
                 else if (page == View.Settings) SettingsPage(em);
                 else if (page is View.Map or View.All) CatalogPage(page == View.Map, em);
-                else Records();
             }
             finally { ImGui.EndChild(); }
             if (Executing) StopButton(em, width);
@@ -371,18 +380,34 @@ public sealed partial class Plugin
 
     private string StopHelp => $"关窗只隐藏，手动移动时暂时让出控制。点击「停止执行」或输入 {ChatCommand} stop 可停止当前行程并清除待恢复计划。";
 
-    private void Records()
+    private void Features()
     {
-        Section("执行记录");
-        if (history.Count == 0) ImGui.TextDisabled("尚未开始。");
-        foreach (var item in history.Reverse()) ImGui.TextWrapped(item);
-        Section("使用说明");
+        Section("任务与执行");
         ImGui.TextWrapped("已接任务支持按搜索结果批量执行。「当前地图」按接取地统计，自动执行覆盖整张地图，不受浏览筛选影响。");
         ImGui.TextWrapped("选择一项已接任务，查看地点和判断依据。「仅带路」到达后停止，「单步执行」推进一次任务进度，「连续执行」可自动接续后续任务。");
-        ImGui.TextWrapped("查看任务、在目标旁交互无需寻路插件。普通地点优先使用探路者，跨区委托探路者需允许传送和付费且未组队。近距离调整、水面和战斗等仍可使用 SPARROW。手动取消时不切换导航。");
+        Section("导航与交通");
+        ImGui.TextWrapped("查看任务、在目标旁交互无需寻路插件。前往任务地点、接取任务和野外追击优先使用 SPARROW，跨区结合游戏交通。SPARROW 不可用或路线失败时，适合的路段可改用探路者。委托探路者跨区需允许传送和付费且未组队。手动取消时不切换导航。");
         ImGui.TextWrapped("同区可骑乘、飞行或走免费都市传送网。跨区会核对费用、队伍、直达水晶和可用出口。特殊水域、渡船和驿站受当前导航能力与地图限制。野外遇敌和任务战斗可在设置中分别开关。");
+        Section("执行记录与停止");
+        ImGui.TextWrapped($"点击左下角「执行记录」、顶栏时钟按钮或输入 {ChatCommand} records 切换记录小窗。可单独保留小窗查看最近 100 条记录，点击「铺满」扩展到整个游戏区域，再点「还原」回到原位。");
         ImGui.TextWrapped("进度以游戏任务日志为准。接取后默认自动连续执行，可在设置中关闭。" + StopHelp + "已提交的操作仍可能完成。");
         ImGui.TextWrapped($"{ChatCommand} 打开任务，{ChatCommand} guide 新手教程，{ChatCommand} settings 打开设置，{ChatCommand} stop 停止。");
+    }
+
+    private static void ReleaseHistory()
+    {
+        Section("1.0.0.103   ·   阅读速度");
+        ImGui.TextWrapped("自动翻页阅读速度仍会即时生效，松开滑块或结束数字输入后只保存一次。执行任务期间也能调整。");
+        Section("1.0.0.102   ·   采购单价");
+        ImGui.TextWrapped("每件最高价在回车或离开输入框时保存。清空重填时保留原来的自动购买开关，确认填入 0 才关闭。按 Esc 取消修改。");
+        Section("1.0.0.101   ·   执行记录小窗");
+        ImGui.TextWrapped("执行记录可独立开关、拖动和铺满游戏区域。在小窗中也能停止执行。使用说明收录功能介绍、新手教程、更新历史、致谢与插件推荐。每次更新后自动显示一次教程。");
+        Section("1.0.0.100   ·   界面输入恢复");
+        ImGui.TextWrapped("核实任务交互结束后的残留阻塞，确认界面持续空闲后尝试恢复鼠标输入。可在设置里关闭。");
+        Section("1.0.0.93   ·   道具与寻路衔接");
+        ImGui.TextWrapped("对地使用道具前核对施放距离和视线。进入可用范围时停止引导，站稳后再确认。");
+        Section("1.0.0.91   ·   搜索区与战后对话");
+        ImGui.TextWrapped("同一区域有多个调查物件时，按任务进度核对剩余目标。战斗结束后重新确认需要对话的人物。");
     }
 
     private void TravelSettings()

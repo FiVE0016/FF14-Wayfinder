@@ -3,6 +3,16 @@ using LocalToolkit;
 
 namespace Wayfinder
 {
+    // A temporarily busy channel must not send the next frame back through
+    // the route that just failed. Never carry that choice to a different task.
+    internal readonly record struct PathfinderFallback(RecoveryPolicy.Scope Scope, ushort Origin,
+        Objective Goal, ulong Hunt)
+    {
+        internal bool Matches(RecoveryPolicy.Scope scope, ushort origin, Objective goal, ulong hunt) =>
+            scope == Scope && origin == Origin && hunt == Hunt && goal.Marker == Goal.Marker &&
+            Expedition.Same(goal, Goal);
+    }
+
     // MTR's StopAsync acknowledges removal from its queue. A route can still
     // be reported as ours for a frame after the stop request was issued.
     internal sealed class ArrivalStop(Task reply, long started)
@@ -71,12 +81,29 @@ namespace Wayfinder
 
     internal static class WayRoute
     {
-        // The external itinerary chooses its own transport. A near interaction
-        // needs the local approach/standing-point logic, including vertical offsets.
+        // GoTo cannot express a per-request stop radius. Reserve only the
+        // actual final approach for the local controller.
         internal static bool Pathfinder(bool remote, float distance, bool transportAllowed,
-            bool canMount, bool canFly, bool allowMount, bool allowFlight) =>
-            (remote ? transportAllowed : float.IsFinite(distance) && distance >= 10) &&
+            bool canMount, bool canFly, bool allowMount, bool allowFlight, float precision = 4.5f) =>
+            (remote ? transportAllowed : float.IsFinite(distance) && distance > precision) &&
             (allowMount || !remote && !canMount) && (allowFlight || !remote && !canFly);
+
+        internal static float PathfinderPrecision(Objective target) =>
+            target.Kind is GoalKind.Talk or GoalKind.Interact or GoalKind.TurnIn ? 4.5f :
+            Expedition.Tolerance(target) + 1f;
+
+        internal static bool PathfinderHunt(Objective target, float distance, bool liveHunt, bool remote = false) =>
+            target is { Kind: GoalKind.Fight, ObjectId: 0, DataId: 0, GateTo: 0 } &&
+            Expedition.CanAct(target, target.Territory) &&
+            (remote ? !liveHunt : float.IsFinite(distance) && distance > (liveHunt ? 5f : PathfinderPrecision(target)));
+
+        internal static bool PathfinderChase(uint area, uint targetArea, float distance, float radius) =>
+            area != 0 && area == targetArea && float.IsFinite(distance) && distance <= 45 &&
+            radius > 0 && distance > radius + 1;
+
+        internal static bool RetargetDue(Vector3 prior, Vector3 next, long now, long nextChange) =>
+            now >= nextChange && Expedition.Valid(next) && next != default &&
+            Vector3.DistanceSquared(prior, next) > 4;
 
         internal static bool Valid(Vector3 player, Vector3 destination, float tolerance) =>
             float.IsFinite(player.LengthSquared()) && float.IsFinite(destination.LengthSquared()) &&

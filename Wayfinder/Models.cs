@@ -3,11 +3,62 @@ using System.Numerics;
 namespace Wayfinder;
 
 internal sealed record QuestEntry(uint Id, string Name, byte Sequence);
+internal enum EmoteAim { Npc, Scenery, Point }
+internal sealed record EmoteOrder(ushort Id, string Name, EmoteAim Aim, uint LevelId, float Radius)
+{
+    internal string Label => Aim switch { EmoteAim.Npc => "NPC", EmoteAim.Scenery => "场景物", _ => "指定地点" };
+    internal float Tolerance => Aim == EmoteAim.Point ? Math.Min(1.4f, Radius * .85f) : 2.85f;
+    internal bool InRange(Vector3 player, Vector3 target)
+    {
+        var offset = player - target;
+        if (Aim != EmoteAim.Point) return offset.LengthSquared() <= 3.5f * 3.5f;
+        return Radius > 0 && MathF.Abs(offset.Y) <= 2f &&
+            offset.X * offset.X + offset.Z * offset.Z <= Tolerance * Tolerance;
+    }
+}
+// A drop belongs to one TODO and one search marker. The combat selector uses
+// the listener's BNpcBase, not the name macro or the event item to be looted.
+internal readonly record struct HuntDrop(uint Marker, int Slot, uint Enemy, uint Item);
+internal readonly record struct SearchTarget(uint Actor, int Slot, GoalKind Kind, Vector3? Placement, bool Named,
+    uint Enemy = 0, Vector3 Spawn = default, BattleArea? AfterBattle = null);
+// A wide map marker is only a hint. Retain the actual trigger and the enemy
+// placements so a same-ID roaming creature cannot take over a rescue.
+internal sealed record BattleArea(uint Trigger, Vector3 Center, float Radius,
+    (uint Enemy, Vector3 Position)[] Spawns)
+{
+    internal bool Near(Vector3 p, float margin) => MathF.Abs(p.Y - Center.Y) <= 6 &&
+        Vector3.DistanceSquared(Center, p) <= (Radius + margin) * (Radius + margin);
+
+    internal bool Matches(uint enemy, Vector3 position)
+    {
+        foreach (var spawn in Spawns)
+            if (enemy == spawn.Enemy && MathF.Abs(position.Y - spawn.Position.Y) <= 6 &&
+                Vector3.DistanceSquared(position, spawn.Position) <= 16 * 16) return true;
+        return false;
+    }
+}
+internal sealed record GroundItem(uint Quest, byte Stage, uint Action, float Range, Vector3 Point);
 internal sealed record Objective(uint DataId, ulong ObjectId, string Name, ushort Territory, Vector3 Position,
     GoalKind Kind, int Confidence, string Evidence, bool Marked = false, bool AllRequired = false,
     bool ProgressVerified = false, ushort GateTo = 0, string? GatePrompt = null,
-    uint EventItemId = 0, bool Alternatives = false, bool RoamingHunt = false, uint RewardItemId = 0)
+    uint EventItemId = 0, bool Alternatives = false, bool RoamingHunt = false, uint RewardItemId = 0,
+    HuntDrop? Drop = null, float SearchRadius = 0, (int Have, int Need) DropTally = default)
 {
+    internal EmoteOrder? Emote { get; init; }
+    internal GroundItem? GroundUse { get; init; }
+    internal bool GroundTarget => GroundUse is { Quest: > 0x10000 and <= 0x1ffff, Stage: > 0 and < 255,
+        Action: > 0, Range: > 0 } use && use.Point == Position && Position != default && Expedition.Valid(Position) &&
+        DataId is >= 2000000 and < 3000000 && ObjectId == 0 && Marker != 0 && Territory != 0 &&
+        Kind == GoalKind.Interact && Confidence is >= 80 and <= 100 && GateTo == 0 && !Probe &&
+        EventItemId is >= 2000000 and < 3000000 && AllRequired && ProgressVerified;
+    internal bool AmbiguousEmote { get; init; }
+    // Source Level and step survive changes of actor instance and search position.
+    internal uint Marker { get; init; }
+    internal byte InstructionOrder { get; init; }
+    internal bool Probe { get; init; }
+    internal bool Discovered { get; init; }
+    internal uint EncounterEnemy { get; init; }
+    internal SearchTarget[]? Search { get; init; }
     internal static bool UsesNpc(uint dataId, uint item) =>
         item is >= 2000000 and < 3000000 && dataId is >= 1000000 and < 2000000;
 }
@@ -91,7 +142,7 @@ internal readonly record struct FactoryLink(int Index, Vector3 Start, Vector3 En
     internal bool Departed(Vector3 p) => p.Y < Start.Y - 2 || p.Z < End.Z - 1;
 }
 
-internal enum GoalKind { Unknown, Talk, Interact, TurnIn, Fight, Visit, Special }
+internal enum GoalKind { Unknown, Talk, Interact, TurnIn, Fight, Visit, Special, Emote }
 internal enum TravelState { Waiting, Moving, Arrived, Blocked }
 internal enum DialogState { Waiting, Progress, Finished, NeedsUser, NoResponse }
 

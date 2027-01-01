@@ -1,8 +1,14 @@
 <Project>
   <!-- Both offline drivers exercise the production dialogue and quest interaction code. -->
   <ItemGroup>
+    <Compile Include="../../Wayfinder/QuestAutonomy.cs" LinkBase="Wayfinder" />
     <Compile Include="../../PluginActionScope.cs" LinkBase="Shared" />
+    <Compile Include="../../WorldVisitCatalog.cs;../../PinyinOrder.cs" LinkBase="Shared" />
+    <Compile Include="../../Wayfinder/DeliveryRequirements.cs;../../Wayfinder/ProcurementPolicy.cs" LinkBase="Wayfinder" />
     <Compile Include="../../Wayfinder/QuestInteraction.Windows.cs" LinkBase="Wayfinder" />
+    <Compile Include="../../Wayfinder/HudRecovery.cs" LinkBase="Wayfinder" />
+    <Compile Include="../../Wayfinder/QuestInteraction.Offers.cs" LinkBase="Wayfinder" />
+    <Compile Include="../../Wayfinder/QuestInteraction.OfferWindows.cs" LinkBase="Wayfinder" />
     <Compile Include="../../Wayfinder/QuestInteraction.Request.cs" LinkBase="Wayfinder" />
     <Compile Include="../../Wayfinder/TransportCatalog.cs;../../Wayfinder/TransportPolicy.cs" LinkBase="Wayfinder" />
     <Compile Include="../../Wayfinder/QuestReader*.cs;../../Wayfinder/Models.cs;../../Wayfinder/QuestInteraction.cs;../../Wayfinder/QuestInteraction.Unlock.cs;../../Wayfinder/DutyUnlock.cs;../../Wayfinder/QuestRewards.cs;../../Wayfinder/RewardGear.cs;../../Wayfinder/QuestInteraction.Rewards.cs;../../Wayfinder/QuestAnswers*.cs;../../Wayfinder/WayNavigation*.cs;../../Wayfinder/BoardingEvidence.cs;../../Wayfinder/FerryPolicy.cs;../../Wayfinder/TravelGraph*.cs;../../Wayfinder/WaterRouting.cs;../../Wayfinder/WaterPassage.cs;../../Wayfinder/DiveGeometry.cs;../../Wayfinder/Expedition.cs;../../Wayfinder/DirectRoute.cs;../../Wayfinder/AetheryteTravel.cs" LinkBase="Wayfinder" />

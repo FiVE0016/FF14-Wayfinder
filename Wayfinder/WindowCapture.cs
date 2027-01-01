@@ -9,6 +9,19 @@ namespace Wayfinder;
 internal static unsafe class WindowCapture
 {
     private static readonly Action<bool>? inhibit = FindGate();
+    private static readonly Func<bool>? readGate = FindReader();
+    internal static bool? Inhibited => readGate?.Invoke();
+
+    private static Func<bool>? FindReader()
+    {
+        try
+        {
+            return typeof(WindowSystem).GetProperty("ShouldInhibitAtkCollisions",
+                BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)
+                ?.GetGetMethod(true)?.CreateDelegate<Func<bool>>();
+        }
+        catch (Exception) { return null; }
+    }
 
     internal static bool Supported => inhibit != null;
 
