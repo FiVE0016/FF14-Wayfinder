@@ -11,7 +11,8 @@ internal static class WayJournal
     private static int? candidates, decision;
     private static Journey? state;
     private static bool? manual;
-    private static long nextFrame, nextMenuWait;
+    private static long nextFrame, nextMenuWait, lastMotionAt;
+    private static int lastMotion;
 
     internal static void Begin(string action, string detail)
     {
@@ -23,7 +24,7 @@ internal static class WayJournal
             state = null;
             manual = null;
             candidates = decision = null;
-            nextFrame = nextMenuWait = 0;
+            nextFrame = nextMenuWait = lastMotionAt = 0;
         }
         catch (Exception) { }
     }
@@ -32,6 +33,19 @@ internal static class WayJournal
     {
         if (!active) return;
         try { global::JourneyJournal.Note(action, detail, fault, source: source); }
+        catch (Exception) { }
+    }
+
+    // The caller planned this leg. Only the provider can attest to movement.
+    internal static void Motion(string action, string detail)
+    {
+        if (!active) return;
+        var now = Environment.TickCount64;
+        var key = HashCode.Combine(action, detail);
+        if (lastMotionAt != 0 && lastMotion == key && now - lastMotionAt is >= 0 and < 1000) return;
+        lastMotion = key;
+        lastMotionAt = now;
+        try { global::JourneyJournal.Motion(action, detail, false); }
         catch (Exception) { }
     }
 
@@ -105,6 +119,9 @@ internal static class WayJournal
     // handles, free-form evidence, prompts or dialogue.
     private static string Basis(Objective g)
     {
+        if (g.RewardItemId != 0 && g.Kind == GoalKind.Fight) return "引怪后收集";
+        if (g.RewardItemId != 0 && g.EventItemId != 0) return "使用道具引怪";
+        if (Objective.UsesNpc(g.DataId, g.EventItemId)) return "对NPC使用道具";
         if (g.ProgressVerified) return "任务进度";
         if (g.RoamingHunt) return "游走讨伐";
         if (g.EventItemId != 0) return "任务道具";

@@ -90,7 +90,7 @@ public sealed partial class Plugin
     private void OnAcceptWindow(AddonEvent evt, AddonArgs args)
     {
         if (disposed || run.Active || !options.WatchOffers || !acceptance.Watching) return;
-        // Daily can close the window before a framework tick or before the
+        // The window can close before a framework tick or before the
         // global addon lookup returns it. Copy values inside the callback.
         var now = Environment.TickCount64;
         if (evt == AddonEvent.PostSetup)
@@ -152,7 +152,6 @@ public sealed partial class Plugin
         ForgetOffer();
         cutscene.Reset();
         dialog.BindAcceptance(intro.Quest, intro.Issuer, title.Length != 0, now);
-        daily.Poll(now, options.CoordinateDaily, options.Diagnostics);
         if (options.Diagnostics)
             log.Information("[WAYFINDER] 接取剧情 {Quest} 在任务登记前开始，标题 {Title}，事件 {Event}，发放人 {Actor}。",
                 intro.Quest.Id, title.Length != 0, native != 0, intro.Issuer.ObjectId != 0);
@@ -336,7 +335,6 @@ public sealed partial class Plugin
                 cutscene.Reset();
                 dialog.BindAcceptance(live.Quest, live.Issuer, matched, now);
             }
-            daily.Poll(now, options.CoordinateDaily, options.Diagnostics);
             if (options.Diagnostics)
                 log.Information("[WAYFINDER] 接取剧情 {Quest}，接取窗匹配 {Offer}，现场对象 {Issuer}。",
                     live.Quest.Id, matched, live.Issuer.ObjectId != 0);

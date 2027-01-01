@@ -269,13 +269,23 @@ public sealed partial class Plugin
         }
         // A failed preflight is safe to retry. If the client throws after
         // taking the request, retain the flag for the recovery handler.
+#if JOURNAL
+        if (options.Diagnostics) WayJournal.Motion("请求原生大水晶传送",
+            $"区域 {quote.Origin} → {quote.Territory}，水晶 {quote.Id}，{(leg.Intermediate ? "中转" : "直达")}");
+#endif
         leg.Submitted = true;
         if (!crystals.TryTeleport(quote, leg.Fare == FareMode.FreeOnly ? 0 : quote.Cost, out var reason))
         {
             leg.Submitted = false;
+#if JOURNAL
+            if (options.Diagnostics) WayJournal.Note("原生传送回执", "未受理", true);
+#endif
             Recover(reason);
             return;
         }
+#if JOURNAL
+        if (options.Diagnostics) WayJournal.Note("原生传送回执", "已受理，等待落点");
+#endif
         Note($"{FareName(leg.Fare)} · 水晶 {quote.Id} · {reason}");
     }
 
@@ -800,17 +810,9 @@ public sealed partial class Plugin
         }
         if (trip.Mode == Transport.Direct && crystals.ConfirmPending)
         {
-            if (transportConfirm == 0) transportConfirm = now;
-            if (now - transportConfirm < 1800 &&
-                (daily.Enabled("BetterTeleport") || daily.Enabled("AutoHandleTeleportStuck")))
-            {
-                Note("等待 Daily 传送模块处理，不代选传送券或金额。");
-                return;
-            }
             Recover("等待传送确认窗口关闭，不代选票券或扣费选项。", uncertain: true, failure: false);
             return;
         }
-        transportConfirm = 0;
 
         zone = area;
         position = actor.Position;
@@ -903,6 +905,9 @@ public sealed partial class Plugin
             if (trip.Mode == Transport.Direct)
             {
                 if (!destination) return;
+#if JOURNAL
+                if (options.Diagnostics) WayJournal.Note("原生传送已核实换区", $"区域 {area}");
+#endif
                 if (trip is CrystalTrip { Intermediate: true }) { ReplanFromHere(now); return; }
                 Note("已确认直达水晶换区，将以实际落点重算路线。");
             }
@@ -1057,14 +1062,12 @@ public sealed partial class Plugin
         if (!trip.OwnRide && !(ride.Diving && options.Mount && !ride.Transition) &&
             (ride.Mounted || ride.Flying || ride.Transition))
         {
-            var settle = daily.Enabled("AutoDismount") || daily.Enabled("InstantDismount") ? 2400 : 1200;
-            if (now - trip.FinishedAt > settle) Recover("行程结束后仍在骑乘，未操作玩家的坐骑。");
+            if (now - trip.FinishedAt > 1200) Recover("行程结束后仍在骑乘，未操作玩家的坐骑。");
             return;
         }
         if (trip.OwnRide && (ride.Mounted || ride.Flying || ride.Transition || ride.Pending))
         {
             if (!nav.FreeForInteraction(now)) { Recover("其他导航正在使用角色，未下马。"); return; }
-            if (!ride.Pending && daily.Enabled("AutoDismount") && now - trip.FinishedAt < 1200) return;
             var landing = ride.Dismount(now);
             if (landing == TravelState.Blocked) { Recover(ride.Status); return; }
             if (landing != TravelState.Arrived) { Note(ride.Status); return; }
@@ -1091,12 +1094,6 @@ public sealed partial class Plugin
         if (!trip.Riding && !trip.Walking)
         {
             if (!nav.FreeForInteraction(now)) { Recover("其他寻路正在运行，未发起骑乘。"); return false; }
-            if (daily.Enabled("AutoMount") && !ride.Pending)
-            {
-                if (mountGrace == 0) mountGrace = now;
-                if (now - mountGrace < 1000) { Note("等待 Daily 骑乘状态同步。"); return false; }
-                if (ride.Mounted || ride.Transition) { Note("正在等待骑乘切换结束。"); return false; }
-            }
             var mounted = ride.Mount(now);
             if (mounted == TravelState.Blocked)
             {

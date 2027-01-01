@@ -9,7 +9,8 @@ internal sealed unsafe partial class QuestReader
     // Neither the order of the Level rows nor the suffix of an ACTOR key is a bit index.
     internal static Site[] WithProgressFlags(Quest row, byte sequence, Site[] sites, Func<string, byte[]?> load)
     {
-        if (sites.Length is < 2 or > 8 || !sites.All(s => s.AllRequired)) return sites;
+        var itemHunt = sites is [{ RewardItemId: > 0, EventItemId: > 0 }];
+        if (!itemHunt && (sites.Length is < 2 or > 8 || !sites.All(s => s.AllRequired))) return sites;
         try
         {
             var id = row.Id.ToString();
@@ -18,11 +19,23 @@ internal sealed unsafe partial class QuestReader
             var announce = Announcement.Read(bytes, id[..id.LastIndexOf('_')]);
             if (announce == null) return sites;
             Dictionary<string, uint> actors = new(StringComparer.Ordinal);
+            // A quest item can target an ENpc as well as a scene object.
+            var prefix = sites[0].BaseId is >= 2000000 and < 3000000 ? "EOBJECT" : "ACTOR";
             foreach (var entry in row.QuestParams)
             {
                 var key = entry.ScriptInstruction.ToString();
-                if (key.StartsWith(sites[0].Kind == GoalKind.Interact ? "EOBJECT" : "ACTOR", StringComparison.Ordinal) && !actors.TryAdd(key, entry.ScriptArg))
+                if (key.StartsWith(prefix, StringComparison.Ordinal) && !actors.TryAdd(key, entry.ScriptArg))
                     return sites;
+            }
+            if (itemHunt)
+            {
+                var site = sites[0];
+                var slot = SingleTodoSlot(row, sequence);
+                var mask = announce.TriggerMask(sequence, actors, site.BaseId);
+                if (slot < 0 || mask == 0 ||
+                    Announcement.Read(bytes, id[..id.LastIndexOf('_')], "GetTodoArgs", 3)
+                        ?.CountBinding(slot) is not { } binding) return sites;
+                return [site with { CompletionMask = mask, HuntTotal = binding.Total, UpperCount = binding.Upper }];
             }
             var masks = announce.Masks(sequence, sites.Length, actors);
             // Some item groups have an independent counter for the first object and
@@ -30,7 +43,7 @@ internal sealed unsafe partial class QuestReader
             uint guarded = 0;
             if (masks.Count == 0 && sites.All(s => s.Kind == GoalKind.Interact && s.EventItemId != 0) &&
                 row.TodoParams[0].ToDoCompleteSeq == sequence &&
-                Announcement.Read(bytes, id[..id.LastIndexOf('_')], "GetTodoArgs", 3)?.UpperTotal(sites.Length) == true)
+                Announcement.Read(bytes, id[..id.LastIndexOf('_')], "GetTodoArgs", 3)?.CountBinding(0) is { Upper: true } count && count.Total == sites.Length)
                 masks = announce.ItemMasks(sequence, actors, out guarded);
             if (masks.Count != sites.Length || !sites.All(s => masks.ContainsKey(s.BaseId)) ||
                 masks.Values.Distinct().Count() != sites.Length) return sites;
@@ -151,16 +164,66 @@ internal sealed unsafe partial class QuestReader
             At(pc) is { Kind: Op.GetTable, A: 7, B: 0 } op && Is(pc + 1, Op.Equal, 0, register, 7)
                 ? Literal(op.C) as string : null;
 
-        // Slot zero must return (GetQuestUI8AH(questId), numberOfObjects) directly.
-        internal bool UpperTotal(int count) =>
-            code.Length >= 19 && Method(0, 3, 0, "GetQuestId") && Is(1, Op.Call, 3, 2, 2) &&
-            Method(2, 4, 1, "GetQuestSequence") && Is(3, Op.Move, 6, 3, 0) && Is(4, Op.Call, 4, 3, 2) &&
-            At(5) is { Kind: Op.GetTable, A: 5, B: 0 } seq && Literal(seq.C) as string == "SEQ_0" &&
-            Is(6, Op.Equal, 0, 4, 5) && Jump(7) == 11 && Number(8, 5) == 0 && Number(9, 6) == 0 &&
-            Is(10, Op.Return, 5, 3, 0) && At(11) is { Kind: Op.Equal, A: 0, B: 2 } slot &&
-            Literal(slot.C) is 0d && Jump(12) == 19 && Method(13, 5, 1, "GetQuestUI8AH") &&
-            Is(14, Op.Move, 7, 3, 0) && Is(15, Op.Call, 5, 3, 2) && Number(16, 6) == count &&
-            Is(17, Op.Return, 5, 3, 0);
+        // Read the actual counter and total returned for this slot. The number
+        // of map points, the number of spawns and the item stack size can all differ.
+        internal (byte Total, bool Upper)? CountBinding(int slot)
+        {
+            if (code.Length < 18 || !Method(0, 3, 0, "GetQuestId") || !Is(1, Op.Call, 3, 2, 2) ||
+                !Method(2, 4, 1, "GetQuestSequence") || !Is(3, Op.Move, 6, 3, 0) || !Is(4, Op.Call, 4, 3, 2) ||
+                At(5) is not { Kind: Op.GetTable, A: 5, B: 0 } seq || Literal(seq.C) as string != "SEQ_0" ||
+                !Is(6, Op.Equal, 0, 4, 5) || Jump(7) != 11 || Number(8, 5) != 0 || Number(9, 6) != 0 ||
+                !Is(10, Op.Return, 5, 3, 0)) return null;
+            for (var pc = 11; pc + 6 < code.Length; pc = Jump(pc + 1))
+            {
+                var next = Jump(pc + 1);
+                if (At(pc) is not { Kind: Op.Equal, A: 0, B: 2 } test || next <= pc + 1 || next >= code.Length)
+                    return null;
+                if (Literal(test.C) is not double index || index != slot) continue;
+                var upper = Method(pc + 2, 5, 1, "GetQuestUI8AH");
+                if (next < pc + 7 || !upper && !Method(pc + 2, 5, 1, "GetQuestUI8AL") ||
+                    !Is(pc + 3, Op.Move, 7, 3, 0) || !Is(pc + 4, Op.Call, 5, 3, 2) ||
+                    Number(pc + 5, 6) is not double total || total is < 1 or > 15 || (byte)total != total ||
+                    !Is(pc + 6, Op.Return, 5, 3, 0)) return null;
+                return ((byte)total, upper);
+            }
+            return null;
+        }
+
+        private (int Start, int End)? SequenceBlock(byte sequence)
+        {
+            if (!Method(0, 5, 0, "GetQuestId") || !Is(1, Op.Call, 5, 2, 2) ||
+                !Method(2, 6, 1, "GetQuestSequence") || !Is(3, Op.Move, 8, 5, 0) || !Is(4, Op.Call, 6, 3, 2)) return null;
+            for (var step = 5; step + 2 < code.Length; step = Jump(step + 2))
+            {
+                var branch = Branch(step, 6);
+                var end = Jump(step + 2);
+                if (branch?.StartsWith("SEQ_", StringComparison.Ordinal) != true ||
+                    end <= step + 2 || end > code.Length) return null;
+                if (branch == $"SEQ_{sequence}") return (step + 3, end);
+            }
+            return null;
+        }
+
+        // The initial action and subsequent kills have independent journal fields.
+        // Look up the exact actor branch; never infer the bit from the row order.
+        internal byte TriggerMask(byte sequence, Dictionary<string, uint> actors, uint target)
+        {
+            if (SequenceBlock(sequence) is not (var start, var end)) return 0;
+            byte mask = 0;
+            for (var pc = start; pc < end; pc = Jump(pc + 2))
+            {
+                var next = Jump(pc + 2);
+                if (next <= pc + 2 || next > end) return 0;
+                if (Branch(pc, 3) is not { } key)
+                {
+                    if (Branch(pc, 4)?.StartsWith("ENEMY", StringComparison.Ordinal) != true) return 0;
+                    continue;
+                }
+                if (mask != 0 || !actors.TryGetValue(key, out var actor) || actor != target ||
+                    next < pc + 12 || !ClearBit(pc + 3, 7, out mask)) return 0;
+            }
+            return mask;
+        }
 
         // First object has an extra UI8AL < 1 guard. The rest test only their
         // own bit. Enemy branches must return false and may never stand in for an object.
@@ -218,19 +281,9 @@ internal sealed unsafe partial class QuestReader
         // The gate must reject a full count, then announce exactly when this bit is clear.
         internal Dictionary<uint, byte> Masks(byte sequence, int count, Dictionary<string, uint> actors)
         {
-            if (!Method(0, 5, 0, "GetQuestId") || !Is(1, Op.Call, 5, 2, 2) ||
-                !Method(2, 6, 1, "GetQuestSequence") || !Is(3, Op.Move, 8, 5, 0) || !Is(4, Op.Call, 6, 3, 2)) return [];
-            int step = 5;
-            while (Branch(step, 6) != $"SEQ_{sequence}")
-            {
-                if (Branch(step, 6)?.StartsWith("SEQ_", StringComparison.Ordinal) != true ||
-                    Jump(step + 2) <= step + 2) return [];
-                step = Jump(step + 2);
-            }
-            var end = Jump(step + 2);
-            if (end > code.Length) return [];
+            if (SequenceBlock(sequence) is not (var start, var end)) return [];
             Dictionary<uint, byte> masks = [];
-            for (int pc = step + 3; pc < end && masks.Count < count; pc = Jump(pc + 2))
+            for (int pc = start; pc < end && masks.Count < count; pc = Jump(pc + 2))
             {
                 var name = Branch(pc, 3);
                 if (name == null || !actors.TryGetValue(name, out var actor) ||

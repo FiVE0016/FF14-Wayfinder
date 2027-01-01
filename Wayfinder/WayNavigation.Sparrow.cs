@@ -174,7 +174,7 @@ internal sealed partial class WayNavigation
         {
             // Keep the same physical interaction target. A failed query to
             // its centre does not rule out a standing point beside a counter.
-            if (adjust && adjusting && standIndex < 8) return ChangeStand(now);
+            if (adjust && adjusting && standIndex < 8) return ChangeStand(now, "快雀站位路线失败");
             if (!adjust && !spatial && approach && approachIndex < 3)
             {
                 Release();

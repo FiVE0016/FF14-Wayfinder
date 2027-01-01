@@ -12,7 +12,8 @@ internal sealed unsafe partial class QuestReader
     internal readonly record struct Site(uint LevelId, uint BaseId, ushort Territory,
         Vector3 Position, GoalKind Kind, int Confidence, string Reason, bool AllRequired = false,
         byte CompletionMask = 0, bool ProgressVerified = false, uint EventItemId = 0, bool Alternatives = false,
-        bool RoamingHunt = false, bool UpperCount = false, bool LowGate = false);
+        bool RoamingHunt = false, bool UpperCount = false, bool LowGate = false,
+        uint RewardItemId = 0, byte HuntTotal = 0);
 
     // Batch runs can reach a mandatory instance before the route planner has a
     // usable coordinate. Inspect the current objective in the game tables first.

@@ -106,6 +106,10 @@ internal sealed partial class WayNavigation
         issuedBy = provider;
         local = request;
         Observe(local);
+#if JOURNAL
+        if (Diagnostics?.Invoke() == true) WayJournal.Motion("请求 MTR 行程",
+            $"目标区域 {target.Territory}，{(localOnly ? "同区" : "跨区")}，允许传送 {MayTeleport}");
+#endif
         return true;
     }
 

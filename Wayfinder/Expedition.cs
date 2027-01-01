@@ -66,6 +66,8 @@ internal sealed class Expedition
     private (Objective Target, Vector3 Position)? sidestep;
     private int retries, reopened;
     private bool submitted;
+    private Objective? rewardActor;
+    internal bool HandInAlreadySent { get; private set; }
     internal static bool Repeatable(Objective goal) =>
         goal is { Kind: GoalKind.Talk or GoalKind.Interact, GateTo: 0, EventItemId: 0 };
 
@@ -89,6 +91,23 @@ internal sealed class Expedition
         submitted = true;
         Protect(goal);
     }
+    // Reaching the verified reward page acknowledges Request, not quest completion.
+    // Retain the item receipt separately when we later have to reopen this NPC.
+    internal void MarkRewardWindow(bool itemsSubmitted)
+    {
+        if (!Active || Mode == RouteMode.Lead || sequence != byte.MaxValue) return;
+        HandInAlreadySent |= itemsSubmitted;
+        if (State == Journey.Verifying && Locked is { Kind: GoalKind.TurnIn, GateTo: 0, EventItemId: 0 } actor)
+            rewardActor = actor;
+    }
+
+    private void ReleaseTurnIn(Objective actor)
+    {
+        used.RemoveAll(g => Same(g, actor));
+        requested = rewardActor = null;
+        submitted = false;
+    }
+
     private bool interruptedTravel;
     private bool replanAfterLoad;
 
@@ -103,6 +122,16 @@ internal sealed class Expedition
 
     internal Objective[] Remaining(QuestEntry quest, ulong stamp, Objective[] goals)
     {
+        // Release item receipts only after a stable journal change has
+        // established the next hunt or removed that NPC from the verified group.
+        if (Active && Current(quest, stamp) && !submitted && used.Count > 0)
+        {
+            if (goals is [{ Kind: GoalKind.Fight, ProgressVerified: true, RewardItemId: > 0 } hunt])
+                used.RemoveAll(g => g.EventItemId != 0 && g.RewardItemId == hunt.RewardItemId);
+            else if (goals.Length > 0 && goals.All(g => g is { AllRequired: true, ProgressVerified: true, EventItemId: > 0 }))
+                used.RemoveAll(g => g.AllRequired && g.EventItemId == goals[0].EventItemId &&
+                    !goals.Any(live => live.DataId == g.DataId));
+        }
         if (!groups.TryGetValue(quest.Id, out var group)) return goals;
         if (stamp == 0 || quest.Sequence != group.Sequence || stamp != group.Stamp)
         {
@@ -133,6 +162,8 @@ internal sealed class Expedition
     {
         if (Active) return;
         QuestId = quest.Id;
+        rewardActor = null;
+        HandInAlreadySent = false;
         Requested = quest.Id != 0;
         zone = territory;
         Mode = mode;
@@ -158,12 +189,15 @@ internal sealed class Expedition
 
     private void Plan(byte seq, ulong stamp, long now)
     {
+        // Recovery can bypass AfterDialogue when a window disappears during a hold.
+        if (rewardActor is { } actor) ReleaseTurnIn(actor);
         Revision++;
         Locked = null;
         sawDialogue = observed = false;
         sidestep = null;
         if (sequence != seq || progress != stamp)
         {
+            HandInAlreadySent = false;
             reopened = 0;
             requested = null;
             submitted = false;
@@ -196,11 +230,12 @@ internal sealed class Expedition
     internal void ItemUnavailable(long now, string reason, bool batch)
     {
         if (State != Journey.Verifying || submitted || Locked is not { EventItemId: > 0 }) return;
-        if (!batch || reopened < 2) NotSent();
-        else Protect(Locked);
+        // A rejected action has no receipt. After two short retries, leave
+        // enough idle time for a batch to move on, without consuming this NPC.
+        NotSent();
         Recheck(now, reason);
         reopened = Math.Min(5, reopened + 1);
-        next = now + (1500 << (reopened - 1));
+        next = now + (batch && reopened > 2 ? 20_000 : 1500 << (reopened - 1));
     }
 
     internal void ObserveResponse()
@@ -209,6 +244,10 @@ internal sealed class Expedition
         observed = true;
         Protect(goal);
     }
+
+    internal bool NeedsSidestep(Objective target, Vector3 player) =>
+        sidestep is { } previous && SameSite(previous.Target, target) &&
+        Vector3.DistanceSquared(player, previous.Position) < .64f;
 
     internal void NoResponse(long now, Vector3 from)
     {
@@ -222,15 +261,18 @@ internal sealed class Expedition
     // after the UI has closed and a live journal recheck found no progress.
     internal Decision AfterDialogue(long now, bool batch)
     {
-        if (!submitted && State == Journey.Verifying && Mode == RouteMode.Continuous &&
-            Locked is { Kind: GoalKind.TurnIn, GateTo: 0 } actor && (!batch || reopened < 2))
+        if ((!submitted || rewardActor != null) && State == Journey.Verifying && Mode != RouteMode.Lead &&
+            Locked is { Kind: GoalKind.TurnIn, GateTo: 0 } actor)
         {
-            used.RemoveAll(g => Same(g, actor));
+            var rewardClosed = rewardActor != null;
+            ReleaseTurnIn(actor);
             Plan(sequence, progress, now);
             reopened = Math.Min(5, reopened + 1);
-            var seconds = Math.Min(60, 4 << (reopened - 1));
+            var seconds = batch && reopened > 2 ? 20 : Math.Min(60, 4 << (reopened - 1));
             next = now + seconds * 1000;
-            return Wait($"对话已结束，尚未提交交付。{seconds} 秒后重新核实交付人和任务条件。");
+            return Wait(rewardClosed
+                ? $"奖励窗口已关闭，任务仍未完成。{seconds} 秒后重新核实交付人和奖励。"
+                : $"对话已结束，尚未提交交付。{seconds} 秒后重新核实交付人和任务条件。");
         }
         return Recheck(now, submitted ? "已提交操作，等待游戏进度更新。" : "交互已结束，重新核对任务目标。");
     }
@@ -278,6 +320,8 @@ internal sealed class Expedition
             if (QuestId != quest || State == Journey.Idle)
             {
                 QuestId = quest;
+                rewardActor = null;
+                HandInAlreadySent = false;
                 sequence = 0;
                 progress = 0;
                 Steps = retries = reopened = 0;
@@ -325,6 +369,11 @@ internal sealed class Expedition
     internal void Pause(string reason, bool complete = false)
     {
         if (complete) Requested = false;
+        if (!Requested)
+        {
+            rewardActor = null;
+            HandInAlreadySent = false;
+        }
         Revision++;
         Locked = null;
         if (complete) groups.Remove(QuestId);
@@ -350,6 +399,8 @@ internal sealed class Expedition
         if (Active) return;
         Requested = false;
         QuestId = 0;
+        rewardActor = null;
+        HandInAlreadySent = false;
         Steps = 0;
         State = Journey.Idle;
         Status = "仅分析 · 等待启动";
@@ -772,8 +823,7 @@ internal sealed class Expedition
         // accept a live target before the path ends, or reject it at arm's length.
         var live = !requireLanding && Mode != RouteMode.Lead && CanAct(current, zone) &&
             current.Kind != GoalKind.Visit && current.ObjectId is not (0 or 0xE0000000 or ulong.MaxValue);
-        var moveAside = sidestep is { } previous && SameSite(previous.Target, current) &&
-            Vector3.DistanceSquared(player, previous.Position) < .64f;
+        var moveAside = NeedsSidestep(current, player);
         if (!moveAside) sidestep = null;
         var near = live && d <= 4.5f;
         var reached = live ? !moveAside && (reachable?.Invoke(current) ?? d <= 3.5f) : d <= Tolerance(current);

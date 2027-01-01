@@ -16,13 +16,20 @@ internal static class JourneyJournal
 {
     private const string Bus="FF14.LocalToolkit.JourneyJournal.Signal.v1";
     private static readonly object gate=new();
+    // Only observed writes to movement axes. Never infer an input from an IPC
+    // request, a busy engine, or proximity to a goal. No plugin objects cross contexts.
+    private const string MotionBus="FF14.LocalToolkit.Movement.Output.v1";
+    private static long[] outputs=new long[5];
+    private static int slot=-1;
+    private static string idleTrip="";
+    private static long idleStart,lastIdle;
     private static long[] signal=new long[4]; // incident time, flush generation, pause, manual mark time
     private static readonly List<JournalRow> page=[];
     private static readonly Queue<JournalRow> recent=[];
     private static string owner="",directory="",trip="",nav="",pageId="",lastText="",lastSource="",tape="";
     private static long lastFrame,lastOrdinary,lastNote,lastTrigger,lastMark,seen,opened,flushed,lastCheck,post;
     private static int attempt;
-    private static bool active,dirty,writing,closing;
+    private static bool active,dirty,writing,closing,passivePage;
     private static (string Path,JournalRow[] Rows)? waiting;
     private static readonly JsonSerializerOptions Json=new(){IncludeFields=true,MaxDepth=16};
     internal static string? Root {get;private set;}
@@ -44,6 +51,11 @@ internal static class JourneyJournal
                 if(app.GetData(Bus) is not long[] found || found.Length<4)
                 { found=new long[4];app.SetData(Bus,found); }
                 signal=found;
+                if(app.GetData(MotionBus) is not long[] stamps || stamps.Length!=5)
+                { stamps=new long[5];app.SetData(MotionBus,stamps); }
+                outputs=stamps;
+                slot=name switch { "LocalToolkit"=>0,"Dredgen"=>1,"Wayfinder"=>2,"Sparrow"=>3,_=>-1 };
+                if(slot>=0) Interlocked.Exchange(ref outputs[slot],0);
             }
             lock(gate)
             {
@@ -78,7 +90,35 @@ internal static class JourneyJournal
     {
         if(Guid.TryParseExact(id,"N",out _)) Event(5,"路线快照","开始记录实际轨迹",false,0,id);
     }
-    private static void Event(int kind,string action,string detail,bool fault,ulong ticket=0,string id="",string source="")
+    internal static long LastIntervention => Volatile.Read(ref outputs[4]);
+    internal static void Intervention(long now) => Interlocked.Exchange(ref outputs[4],now);
+
+    internal static void OutputMotion()
+    {
+        if(slot>=0 && Enabled) Interlocked.Exchange(ref outputs[slot],Environment.TickCount64);
+    }
+
+    internal static int RecentOutputs(long now)
+    {
+        int bits=0;
+        for(int i=0;i<4;i++)
+        {
+            long at=Volatile.Read(ref outputs[i]);
+            if(at>0 && now-at is >=0 and <=180) bits|=1<<i;
+        }
+        return bits;
+    }
+
+    internal static void Motion(string action,string detail,bool output=false,string source="",uint zone=0,Vector3? here=null)
+    {
+        if(!Enabled) return;
+        if(output) OutputMotion();
+        if(here is {} p && !float.IsFinite(p.LengthSquared())) here=null;
+        Event(6,"移动·"+action,detail,false,source:source,zone:zone,here:here);
+    }
+
+    private static void Event(int kind,string action,string detail,bool fault,ulong ticket=0,string id="",string source="",
+        uint zone=0,Vector3? here=null)
     {
         try
         {
@@ -98,11 +138,19 @@ internal static class JourneyJournal
                     var key=kind==3?ticket.ToString("X16"):nav;
                     string label=Short(action,64),desc=Short(detail,220);
                     string input=string.IsNullOrWhiteSpace(source)?owner:Short(source,32);
-                    if(kind==0 && !fault && now-lastNote<400 && lastSource==input && lastText==label+desc) return;
+                    if(kind is 0 or 6 && !fault && now-lastNote<400 && lastSource==input && lastText==label+desc) return;
                     lastText=label+desc;lastSource=input;lastNote=now;
                     if(fault && now-Volatile.Read(ref signal[0])>1000) Interlocked.Exchange(ref signal[0],now);
                     Capture(now);
-                    Add(new(now,owner,trip,attempt,key,label,desc,fault,Tape:tape,Source:input));
+                    // Idle observations never start or end an actual journey.
+                    if(kind==6 && !active)
+                    {
+                        if(idleTrip.Length==0 || now-lastIdle>10000 || now-idleStart>=45000 || now<lastIdle)
+                        { idleTrip=Id();idleStart=now; }
+                        lastIdle=now;
+                        Add(new(now,owner,idleTrip,0,"",label,desc,false,zone,here,Source:input),true);
+                    }
+                    else Add(new(now,owner,trip,attempt,key,label,desc,fault,zone,here,Tape:tape,Source:input));
                     if((kind==2 || fault) && now-flushed>=1200) Flush(now);
                 }
                 if(kind==2)
@@ -144,6 +192,7 @@ internal static class JourneyJournal
     internal static void Pause(bool pause)
     {
         Interlocked.Exchange(ref signal[2],pause?1:0);
+        if(pause) foreach(ref long stamp in outputs.AsSpan()) Interlocked.Exchange(ref stamp,0);
         RequestFlush();
     }
     internal static void RequestFlush()=>Interlocked.Increment(ref signal[1]);
@@ -199,12 +248,14 @@ internal static class JourneyJournal
         catch { Error="回放检查点写入失败"; }
     }
 
-    private static void Add(JournalRow row)
+    private static void Add(JournalRow row,bool passive=false)
     {
-        if(page.Count==0){opened=Now;pageId=Id();}
+        if(page.Count==0){opened=Now;pageId=Id();passivePage=passive;}
+        else if(!passive) passivePage=false;
         page.Add(row);
         dirty=true;
-        if(page.Count>=1200 || Now-opened>90000) Flush(Now,true);
+        // Sparse wall/turn observations must not evict older incident pages every 90 s.
+        if(page.Count>=1200 || Now-opened>(passivePage?600000:90000)) Flush(Now,true);
     }
 
     private static void Flush(long now,bool rotate=false)

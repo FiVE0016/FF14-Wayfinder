@@ -13,6 +13,7 @@ public sealed class PluginEntry : IDalamudPlugin
         IClientState client, IObjectTable objects, ICondition flags, IDataManager data, IGameGui gui, IPluginLog log, ITextureProvider textures, IPlayerState identity,
         IAddonLifecycle lifecycle, IPartyList party, IUnlockState unlocks, ITargetManager targets)
     {
+        log.Information("[卫月环境] {Runtime}", DalamudRuntime.Current);
         gate = new LicenseGate(pi, framework, commands, log, flags, ["/wf", "/wayfinder"],
             () => new Plugin(pi, framework, commands, client, objects, flags, data,
                 gui, log, textures, identity, lifecycle, party, unlocks, targets));

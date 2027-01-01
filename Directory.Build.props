@@ -15,4 +15,18 @@
   <ItemGroup Condition="'$(Configuration)' == 'Release'">
     <SourceRoot Include="$(MSBuildThisFileDirectory)" />
   </ItemGroup>
+  <!-- Some CN hosts lack Harmony. Keep it out of the normal runtime dependency
+       graph so both plugins reuse the host or one verified default-context load. -->
+  <ItemGroup Condition="'$(MSBuildProjectName)' == 'LocalToolkit' Or '$(MSBuildProjectName)' == 'Dredgen'">
+    <PackageDownload Include="Lib.Harmony" Version="[2.4.2]" />
+  </ItemGroup>
+  <Target Name="EmbedHarmonyFallback" BeforeTargets="PrepareForBuild"
+          Condition="'$(MSBuildProjectName)' == 'LocalToolkit' Or '$(MSBuildProjectName)' == 'Dredgen'">
+    <ItemGroup>
+      <EmbeddedResource Include="$(NuGetPackageRoot)/lib.harmony/2.4.2/lib/net10.0/0Harmony.dll"
+                        LogicalName="LocalToolkit.Harmony.dll" WithCulture="false" />
+      <EmbeddedResource Include="$(NuGetPackageRoot)/lib.harmony/2.4.2/LICENSE"
+                        LogicalName="LocalToolkit.Harmony.License" WithCulture="false" />
+    </ItemGroup>
+  </Target>
 </Project>

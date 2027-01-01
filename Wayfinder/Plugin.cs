@@ -4,6 +4,7 @@ using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Game.Command;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
+using LocalToolkit.Styling;
 
 namespace Wayfinder;
 
@@ -54,6 +55,7 @@ public sealed class Settings : IPluginConfiguration
     public bool SkipCutscenes { get; set; }
     public bool SelectOptions { get; set; } = true;
     public int AnswerStyle { get; set; }
+    public int RewardPreference { get; set; }
     internal void Upgrade()
     {
         UiColors ??= [];
@@ -61,6 +63,7 @@ public sealed class Settings : IPluginConfiguration
         if (Version < 4) AutoUnlockDuties = FreeChoices;
         Version = Math.Max(4, Version);
         if (AnswerStyle is < 0 or > 2) AnswerStyle = 0;
+        if (RewardPreference is < 0 or > 4) RewardPreference = 0;
         if (FieldRotationPreference is < 0 or > 2) FieldRotationPreference = 0;
         ReadingSpeed = Math.Clamp(ReadingSpeed, QuestInteraction.MinReadingSpeed, QuestInteraction.MaxReadingSpeed);
         if (MountId != 0) UseRoulette = false;
@@ -71,12 +74,12 @@ public sealed class Settings : IPluginConfiguration
     public bool RestoreRotation { get; set; } = true;
     public bool HandIn { get; set; } = true;
     public bool Diagnostics { get; set; } = true;
-    public bool CoordinateDaily { get; set; } = true;
 }
 
 public sealed partial class Plugin : IDisposable
 {
     private readonly IDalamudPluginInterface pi;
+    private readonly StarterGuide guide;
     private readonly IFramework framework;
     private readonly ICommandManager commands;
     private readonly IClientState client;
@@ -90,8 +93,7 @@ public sealed partial class Plugin : IDisposable
     private readonly IPlayerState identity;
     private readonly AetheryteTravel crystals;
     private readonly RideController ride;
-    private readonly DailyCompatibility daily;
-    private long pendingInteraction, transportConfirm, mountGrace;
+    private long pendingInteraction;
     private Passage? passage;
     private readonly QuestReader reader;
     private readonly Expedition run = new();
@@ -133,6 +135,22 @@ public sealed partial class Plugin : IDisposable
         this.gui = gui;
         this.lifecycle = lifecycle;
         this.textures = textures;
+        guide = new StarterGuide(pi, log, "/wf", "从挑选任务到领取奖励。阅读教程不会启动任务。",
+            new StarterGuide.Step("找到要做的任务",
+                "打开「已接任务」，在左侧列表选中一项，查看「下一步」的目标和地点。窄窗用上方的下拉框选任务。",
+                "「全部任务」可查完成情况，「当前地图」按接取地点列出任务。"),
+            new StarterGuide.Step("决定何时出发",
+                "新接普通任务后，默认会在接取剧情结束后连续执行。想自己决定何时出发，可在「设置」关闭「接取任务后立刻开始做接取的任务」。",
+                "跨区前，到「设置」的「传送与换区」查看费用策略。"),
+            new StarterGuide.Step("选一种执行方式",
+                "在「已接任务」底部点「仅带路」，到达目标附近就停。点「单步执行」，任务进度变化一次就停。点「连续执行」可接着做后续步骤。",
+                "第一次可以先试「仅带路」，到达后自己与任务人物对话。"),
+            new StarterGuide.Step("选择剧情回答和奖励",
+                "在「设置」调整「回复偏好」。开启「自动交付任务并选择奖励」后，可在「奖励偏好」选择「金币优先」或「装备优先」等方式。",
+                "想自己挑奖励，可选「手动选择」。你点选奖励后，插件会点「完成」。"),
+            new StarterGuide.Step("查看记录或停止",
+                "关窗只会隐藏界面。输入 /wf 重新打开，在「记录」查看最近的执行情况。要结束行程，点「停止执行」或输入 /wf stop。",
+                "输入 /wf guide 可重看教程。若 /wf 被占用，改用 /wayfinder。"));
         options = pi.GetPluginConfig() as Settings ?? new();
         options.Upgrade();
 #if JOURNAL
@@ -140,26 +158,27 @@ public sealed partial class Plugin : IDisposable
 #endif
         this.identity = identity;
         combatTargets = targets;
-        daily = new(pi, log);
         run.CrossZones = options.CrossZones;
         crystals = new(data, objects, client, flags, gui, party);
         ride = new(flags, objects, client, data);
-        ferry = new(data, objects, client, flags, gui, log) { DailyEnabled = daily.Enabled };
+        ferry = new(data, objects, client, flags, gui, log);
         reader = new(data, objects);
         dialog = new(gui, objects, log)
         {
             Data = data, Conditions = flags, Diagnostics = () => options.Diagnostics,
+            RewardPreference = () => (QuestRewards.Policy)options.RewardPreference,
+            HandInAlreadySent = () => run.HandInAlreadySent,
             Unlocks = unlocks, Targets = targets,
-            DailyEnabled = daily.Enabled, ReadingSpeed = () => options.ReadingSpeed,
+            ReadingSpeed = () => options.ReadingSpeed,
         };
-        cutscene = new(gui, flags, log) { DailyEnabled = daily.Enabled, OwnsInteraction = dialog.OwnsMovie };
+        cutscene = new(gui, flags, log) { OwnsInteraction = dialog.OwnsMovie };
         nav = new(pi, log) { Territory = () => client.TerritoryType, Diagnostics = () => options.Diagnostics };
         nav.CanMeasureMotion = () => objects.LocalPlayer is { IsCasting: false, IsDead: false } &&
             !ride.Transition && Unsafe(false, true) == null;
         movement = new(pi, client, objects, flags, log);
         try
         {
-            const string help = "WAYFINDER · 打开任务列表，settings 设置，hide 隐藏，stop 停止，step 单步，lead 仅带路，start 连续执行所选任务。";
+            const string help = "WAYFINDER · 打开任务列表，guide 新手教程，settings 设置，hide 隐藏，stop 停止，step 单步，lead 仅带路，start 连续执行所选任务。";
             main = commands.AddHandler("/wayfinder", new CommandInfo(Command) { HelpMessage = help });
             if (!main) throw new InvalidOperationException("/wayfinder 已被占用");
             alias = commands.AddHandler("/wf", new CommandInfo(Command) { HelpMessage = help, ShowInHelp = false });
@@ -179,6 +198,13 @@ public sealed partial class Plugin : IDisposable
 
     private void Open() { page = View.Quests; open = true; next = 0; }
     private void OpenSettings() { page = View.Settings; open = true; next = 0; }
+    private void OpenGuide()
+    {
+        if (guide == null) return;
+        page = View.Guide;
+        guide.Restart();
+        open = true;
+    }
 
     internal static bool IsStopCommand(string command, string text) =>
         (command.Equals("/wayfinder", StringComparison.OrdinalIgnoreCase) ||
@@ -192,6 +218,7 @@ public sealed partial class Plugin : IDisposable
         if (IsStopCommand(command, arg)) { Stop("已按指令停止。"); return; }
         switch (arg.ToLowerInvariant())
         {
+            case "guide": case "新手教程": OpenGuide(); return;
             case "settings": case "config": case "设置": OpenSettings(); return;
             case "hide": case "隐藏": HideWindow(); return;
             case "step": Start(RouteMode.OneStep); return;
@@ -415,7 +442,7 @@ public sealed partial class Plugin : IDisposable
         nav.ClearWaterKey();
         initialMount = keepDive && options.Mount && ride.Diving && ride.Stable ? ride.CurrentMount : 0;
         settling = null;
-        pendingInteraction = transportConfirm = mountGrace = waterWait = 0;
+        pendingInteraction = waterWait = 0;
         swimmingRoute = wasDiving = false;
         dockWatch.Reset();
         lastDockInput = 0;
@@ -490,6 +517,7 @@ public sealed partial class Plugin : IDisposable
             options.SelectOptions, options.AnswerStyle, cinematic, trustedCinematic: !cinematic || cutscene.TrustedDialog,
             allowHidden: options.AutoHandleScenes, crossZones: options.CrossZones, reading: playback.Reading);
         if (dialog.Observed) run.ObserveResponse();
+        if (dialog.OptionalRewardOpen) run.MarkRewardWindow(dialog.RequestSent);
         if (dialog.Submitted && run.State == Journey.Verifying) run.MarkSubmitted();
         if (outcome == DialogState.Waiting && (dialog.ReadingPage || dialog.LastProgress == now))
             run.ReadingPage(now);
@@ -747,7 +775,6 @@ public sealed partial class Plugin : IDisposable
             !options.AutoHandleScenes && (InMovie || gui.GameUiHidden) || player.IsCasting ||
             nav.ManualMovement)
         { free.Pause(); dialog.CancelUnlocks(); return; }
-        daily.Poll(now, options.CoordinateDaily, options.Diagnostics);
         if (options.AutoUnlockDuties && identity.IsLoaded && identity.ContentId != 0 &&
             !InMovie && !flags[ConditionFlag.BoundByDuty] && !flags[ConditionFlag.BoundByDuty56] &&
             !flags[ConditionFlag.BoundByDuty95] && registeredStart == default &&
@@ -825,6 +852,7 @@ public sealed partial class Plugin : IDisposable
             if (YieldControl(now)) { ResetCombat(resetRotation: !recovery.Pending); return; }
             if (pathfinderTrip is { } path) { FollowPathfinder(path, now); return; }
             CheckPartyTravel(now);
+            if (owned) ReleaseReachableStand(now);
             if (UpdateCity(now) || UpdateTransport(now) || UpdateCombat(now)) return;
             if (recovery.Pending) return;
             UpdateCatalog(now);
@@ -843,8 +871,6 @@ public sealed partial class Plugin : IDisposable
                 checkedCompletion = run.Revision;
             }
             ObserveHandIns(now);
-            if (!initialized || open || run.Active || BatchActive || MapActive || acceptance.Active)
-                daily.Poll(now, options.CoordinateDaily, options.Diagnostics);
             if (options.FreeEnabled && (Executing || acceptance.Active))
             {
                 dialog.Free.Stop();
@@ -1024,19 +1050,16 @@ public sealed partial class Plugin : IDisposable
                 case Intent.Travel when step.Goal is { } goal:
                     if (step.Adjust && !ride.InWater && !ride.Mounted && !ride.Flying && !ride.Transition)
                     {
-                        if (nav.Move(position, goal, now, adjust: true) == TravelState.Blocked)
+                        var site = run.NeedsSidestep(goal, position)
+                            ? WayNavigation.StandSite.RetryActor : WayNavigation.StandSite.TaskActor;
+                        if (nav.Move(position, goal, now, adjust: true, site: site) == TravelState.Blocked)
                             RouteFailure(now, nav.Status, nav.Exhausted);
                         else Note(nav.Status);
                     }
                     else Travel(goal, now);
                     break;
                 case Intent.Use when step.Goal is { } live && selected != null:
-                    if (daily.Enabled("FastObjectInteract") || daily.Enabled("OptimizedInteraction"))
-                    {
-                        pendingInteraction = now + 500;
-                        Note("等待 Daily 交互模块和任务进度同步。");
-                    }
-                    else Interact(selected, live, now);
+                    Interact(selected, live, now);
                     break;
                 case Intent.Watch:
                     if (pendingInteraction != 0)

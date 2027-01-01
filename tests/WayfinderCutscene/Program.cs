@@ -10,19 +10,6 @@ void Check(bool ok, string why)
     if (!ok) throw new InvalidOperationException(why);
     count++;
 }
-var dailyModules = new DailyModules();
-dailyModules.Refresh(true, key => key switch { "AutoTalkSkip" => true, "AutoQuestComplete" => null, "m_b781f96a" => true, _ => false });
-Check(dailyModules.Enabled("AutoTalkSkip") && dailyModules.Enabled("AutoQuestComplete") &&
-    !dailyModules.Enabled("AutoCutsceneSkip"), "Daily 名称、ID 回退和独立开关");
-dailyModules.Refresh(true, key => key == "AutoMount");
-Check(!dailyModules.Enabled("AutoTalkSkip") && dailyModules.Enabled("AutoMount"), "Daily 运行时开关切换");
-dailyModules.Refresh(true, key => throw new InvalidOperationException());
-Check(!dailyModules.Enabled("AutoMount"), "Daily 重载时清除旧状态");
-dailyModules.Refresh(true, null);
-Check(!dailyModules.Enabled("AutoQuestComplete"), "无 Daily 保持独立流程");
-var reads = 0;
-dailyModules.Refresh(false, key => { reads++; return true; });
-Check(reads == 0 && !dailyModules.Enabled("AutoMount"), "关闭协调不读取 Daily");
 var question = sheet.GetRow(281).Text.ToString();
 var yes = sheet.GetRow(3).Text.ToString();
 var no = sheet.GetRow(4).Text.ToString();
@@ -240,27 +227,4 @@ Check(QuestDialogue.AwaitNext(true, false, 2812) && QuestDialogue.AwaitNext(true
     QuestDialogue.AwaitNext(true, true, 19381) && QuestDialogue.AwaitNext(true, true, 23303), "两次记录中的对白空窗");
 Check(!QuestDialogue.AwaitNext(false, true, 2801) && !QuestDialogue.AwaitNext(true, false, 12001) &&
     !QuestDialogue.AwaitNext(true, true, 35001), "菜单和无事件窗口不延长到过场等待上限");
-var daily = new DailyDialogGate();
-Check(!daily.Wait("Talk", 1, 900, null), "无 Daily 时不增加翻页等待");
-Check(!daily.Wait("Talk", 2, 1000, _ => false), "未启用时不改变推进策略");
-foreach (var (window, module, ms) in new[] {
-    ("Talk", "AutoTalkSkip", 1300), ("JournalResult", "AutoQuestComplete", 1800),
-    ("Request", "AutoRequestItemSubmit", 2500), ("RequestItem", "AutoRequestItemSubmit", 2500),
-    ("JournalAccept", "AutoQuestAccept", 1800), ("SkipPrompt", "AutoCutsceneSkip", 2200) })
-{
-    daily.Reset();
-    int calls = 0;
-    bool Enabled(string current) { calls++; return current == module; }
-    Check(daily.Wait(window, 3, 1000, Enabled) && daily.Wait(window, 3, 999 + ms, Enabled),
-        $"先等待 {module}");
-    Check(!daily.Wait(window, 3, 1000 + ms, Enabled) && calls == 1,
-        $"同一窗口 {module} 不重复延长");
-    Check(daily.Wait(window, 4, 1001 + ms, Enabled) && calls == 2, "新页重新判断");
-}
-Check(!daily.Wait("SelectYesno", 1, 7000, _ => true) && !daily.Wait("SelectString", 1, 8000, _ => true),
-    "普通确认和未知选项不交给无关模块");
-gate.Reset();
-Check(!gate.TryRequest(key, true, 0, true) && !gate.TryRequest(key, true, 1599, true) &&
-    gate.TryRequest(key, true, 1600, true) && !gate.TryRequest(key, true, 1800, true),
-    "等待 Daily 跳过后仍停留的核实过场只申请一次");
 Console.WriteLine($"PASS WayfinderCutscene · {count} 项");

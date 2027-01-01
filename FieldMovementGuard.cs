@@ -19,6 +19,16 @@ internal sealed class FieldMovementGuard(IDalamudPluginInterface pi, IClientStat
     private long next, sampled, nextLog;
     private bool exclusive, yielding, disposed, reported;
     private uint territory, player;
+    private long nextDetail, nextAxes;
+    private Disposition lastDisposition;
+    private Vector3 lastWish;
+    private enum Disposition { None, Pass, Navigation, MapCorrection, Stalled }
+
+    // Only suppress the final unowned correction. Never zero input, cancel
+    // a path, or change BMR's follow/movement options.
+    internal static bool IsMapCorrection(bool hasMap, bool mapsEnabled, bool followingTarget,
+        bool self, bool hasGoal, bool interaction, bool mechanic) =>
+        hasMap && mapsEnabled && !followingTarget && self && !hasGoal && !interaction && !mechanic;
 
     internal sealed class IdleWatch
     {
@@ -99,24 +109,66 @@ internal sealed class FieldMovementGuard(IDalamudPluginInterface pi, IClientStat
             flags[ConditionFlag.BetweenAreas] || flags[ConditionFlag.BetweenAreas51] ||
             flags[ConditionFlag.BoundByDuty] || flags[ConditionFlag.BoundByDuty56] ||
             flags[ConditionFlag.BoundByDuty95] || flags[ConditionFlag.InDeepDungeon] ||
-            objects.LocalPlayer is not { IsDead: false } self || client.TerritoryType == 0 ||
-            !api.Ordinary(executor, out var move))
+            objects.LocalPlayer is not { IsDead: false } self || client.TerritoryType == 0)
         {
-            idle.Reset();
+            Reset();
             return;
         }
         if (territory != client.TerritoryType || player != self.EntityId)
         {
             territory = client.TerritoryType;
             player = self.EntityId;
-            idle.Reset();
+            Reset();
         }
-        if (!idle.Block(now, self.Position, exclusive)) return;
-        api.Direction.SetValue(move, null);
-        if (now < nextLog) return;
+        if (!api.ReadSteering(executor, out var move, out var wish, out var correction, out var input))
+        {
+            idle.Reset();
+            lastDisposition = Disposition.None;
+            return;
+        }
+        // BMR reads its original axes independently of DesiredDirection. Its
+        // cached UserMove can still be nonzero on the exact frame of key-up.
+        // Filter only the extra suggestion, even on that frame.
+        var decision = correction ? (exclusive ? Disposition.Navigation : Disposition.MapCorrection)
+            : input ? Disposition.Pass
+            : exclusive ? Disposition.Navigation
+            : idle.Block(now, self.Position, false) ? Disposition.Stalled : Disposition.Pass;
+        if (correction || exclusive || input) idle.Reset();
+        if (decision != Disposition.Pass) api.Direction.SetValue(move, null);
+#if JOURNAL
+        if (JourneyJournal.Enabled && now >= nextDetail &&
+            (decision != lastDisposition || Vector3.Dot(wish, lastWish) < 0 || now >= nextAxes))
+        {
+            nextDetail = now + 350;
+            nextAxes = now + 15000;
+            lastWish = wish;
+            lastDisposition = decision;
+            var why = decision switch
+            {
+                Disposition.MapCorrection => "已清除无目标障碍图纠偏",
+                Disposition.Navigation => "已让出导航",
+                Disposition.Stalled => "无进展已让出",
+                _ => "未拦截"
+            };
+            var angle = MathF.Atan2(wish.X, wish.Z) - self.Rotation;
+            var turn = MathF.IEEERemainder(angle, MathF.Tau) * 180 / MathF.PI;
+            if (decision != Disposition.Pass) JourneyJournal.Intervention(now);
+            JourneyJournal.Motion("BMR 建议", $"相对朝向 {turn:+0;-0;0}°，方向 X {wish.X:F2} Z {wish.Z:F2}，{why}。{api.AxisSnapshot(move)}",
+                source:"BMR",zone:territory,here:self.Position);
+        }
+#endif
+        if (decision == Disposition.Pass || now < nextLog) return;
         nextLog = now + 15000;
-        log.Information(exclusive ? "野外移动协调，普通自动移动让出任务或导航控制。" :
+        log.Information(decision == Disposition.Navigation ? "野外移动协调，普通自动移动让出任务或导航控制。" :
+            decision == Disposition.MapCorrection ? "野外移动协调，已拦截 BMR 无目标障碍图纠偏，保留原始输入。" :
             "野外移动协调，持续 1.5 秒没有移出半米，暂停无目标自动移动。");
+    }
+
+    private void Reset()
+    {
+        idle.Reset();
+        lastDisposition = Disposition.None;
+        nextDetail = nextAxes = 0;
     }
 
     private sealed class Binding
@@ -124,6 +176,7 @@ internal sealed class FieldMovementGuard(IDalamudPluginInterface pi, IClientStat
         private const BindingFlags Instance = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
         private readonly FieldInfo movement, hints, source, vector, destination, interact, spin, input, manager, master;
         private readonly FieldInfo[] zones;
+        private readonly FieldInfo? settings, following, useMaps, map, bitmap, actual;
         private readonly object ordinary, zero;
         internal readonly FieldInfo Direction;
         internal readonly MethodInfo Execute;
@@ -151,6 +204,13 @@ internal sealed class FieldMovementGuard(IDalamudPluginInterface pi, IClientStat
             Direction = Field(movement.FieldType, "DesiredDirection");
             spin = Field(movement.FieldType, "DesiredSpinDirection");
             input = Field(movement.FieldType, "UserMove");
+            actual = movement.FieldType.GetField("ActualMove", Instance);
+            // Optional metadata. An unknown version cannot opt in to instant filtering.
+            settings = ai.GetField("_config", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+            following = settings?.FieldType.GetField("FollowTarget", Instance);
+            useMaps = settings?.FieldType.GetField("UseObstacleMaps", Instance);
+            map = type.GetField("PathfindMapObstacles", Instance);
+            bitmap = map?.FieldType.GetField("<Bitmap>k__BackingField", Instance);
             if (manager?.FieldType != ai || master.FieldType != typeof(int) ||
                 Direction.FieldType != typeof(Vector3?) || Direction.IsInitOnly ||
                 vector.FieldType != typeof(Vector3?) || !input.FieldType.IsValueType ||
@@ -159,20 +219,40 @@ internal sealed class FieldMovementGuard(IDalamudPluginInterface pi, IClientStat
             zero = Activator.CreateInstance(input.FieldType)!;
         }
 
-        internal bool Ordinary(object executor, out object? move)
+        internal bool ReadSteering(object executor, out object move, out Vector3 wish, out bool correction, out bool hasInput)
         {
-            move = null;
+            move = null!;
+            wish = default;
+            correction = hasInput = false;
             if (!Execute.DeclaringType!.IsInstanceOfType(executor) ||
                 movement.GetValue(executor) is not { } m || Direction.GetValue(m) is not Vector3 v ||
-                v == Vector3.Zero || hints.GetValue(executor) is not { } h ||
+                !float.IsFinite(v.LengthSquared()) || v.X == 0 && v.Z == 0 || hints.GetValue(executor) is not { } h ||
                 !ordinary.Equals(source.GetValue(h)) || !v.Equals(vector.GetValue(h)) ||
-                spin.GetValue(m) != null || !zero.Equals(input.GetValue(m)) ||
-                destination.GetValue(h) != null || interact.GetValue(h) != null ||
-                manager.GetValue(null) is not { } ai || master.GetValue(ai) is not 0) return false;
-            foreach (var zone in zones)
-                if (zone.GetValue(h) is not ICollection { Count: 0 }) return false;
+                spin.GetValue(m) != null || manager.GetValue(null) is not { } ai) return false;
+            bool self = master.GetValue(ai) is 0;
+            bool interaction = interact.GetValue(h) != null;
+            bool goal = destination.GetValue(h) != null || zones[3].GetValue(h) is not ICollection { Count: 0 };
+            bool mechanic = zones[0].GetValue(h) is not ICollection { Count: 0 } ||
+                zones[1].GetValue(h) is not ICollection { Count: 0 } || zones[2].GetValue(h) is not ICollection { Count: 0 };
+            if (!self || goal || interaction || mechanic) return false;
+            var cfg = settings?.GetValue(null);
+            if (cfg != null && following?.GetValue(cfg) is true) return false;
+            hasInput = !zero.Equals(input.GetValue(m));
+            if (cfg != null && following?.GetValue(cfg) is bool follow && useMaps?.GetValue(cfg) is bool enabled)
+                correction = IsMapCorrection(bitmap?.GetValue(map!.GetValue(h)) != null,
+                    enabled, follow, self, goal, interaction, mechanic);
             move = m;
+            wish = v;
             return true;
+        }
+
+        internal string AxisSnapshot(object move)
+        {
+            if (actual?.GetValue(move) is not { } after || input.GetValue(move) is not { } before)
+                return "轴读数不可用";
+            // Last sampled by MovementOverride, not necessarily this frame.
+            return "最近轴快照 " + (zero.Equals(before) ? "原轴零" : "原轴非零") +
+                (zero.Equals(after) ? "，结果零" : before.Equals(after) ? "，结果相同" : "，结果非零且不同");
         }
     }
 

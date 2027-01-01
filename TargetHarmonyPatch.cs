@@ -13,30 +13,55 @@ internal sealed class TargetHarmonyPatch(MethodBase target, MethodInfo callback,
     private const string HarmonyHash = "FD77B88724F4104440DF0CF979A851D35EEC75EA3A7E86297D04ABE47C71AFF6";
     private static Assembly? verifiedHarmony;
 
+    // Both plugins and their replacement instances share the non-collectible
+    // default context. Never put plugin callbacks or types into the shared cache.
+    private const string SharedKey = "LocalToolkit.Harmony.Verified." + HarmonyHash;
+
     internal static Assembly LoadVerifiedHarmony()
     {
-        // The default context is not collectible. Verify this same runtime assembly only once.
         if (Volatile.Read(ref verifiedHarmony) is { } cached) return cached;
-        var context = AssemblyLoadContext.Default;
-        var assembly = context.Assemblies.SingleOrDefault(item => item.GetName().Name == "0Harmony");
-        var directory = Path.GetDirectoryName(typeof(IDalamudPlugin).Assembly.Location);
-        var path = assembly?.Location;
-        if (string.IsNullOrEmpty(path))
+        lock (string.Intern(SharedKey))
         {
-            if (string.IsNullOrEmpty(directory))
-                throw new InvalidOperationException("无法找到卫月提供的 Harmony 组件。");
-            path = Path.Combine(directory, "0Harmony.dll");
+            if (verifiedHarmony != null) return verifiedHarmony;
+            var context = AssemblyLoadContext.Default;
+            var assembly = context.Assemblies.SingleOrDefault(item => item.GetName().Name == "0Harmony");
+            var domain = AppDomain.CurrentDomain;
+            if (assembly != null && ReferenceEquals(domain.GetData(SharedKey), assembly) &&
+                assembly.ManifestModule.ModuleVersionId == HarmonyModule)
+                return verifiedHarmony = assembly;
+
+            var directory = Path.GetDirectoryName(typeof(IDalamudPlugin).Assembly.Location);
+            var path = assembly?.Location ?? (string.IsNullOrEmpty(directory) ? null : Path.Combine(directory, "0Harmony.dll"));
+            if (assembly != null && string.IsNullOrEmpty(path))
+                throw new InvalidOperationException("已加载的 Harmony 组件无法核对来源。");
+            // Only fall back when absent. Never replace a different host version.
+            if (assembly != null || File.Exists(path))
+            {
+                using var stream = File.OpenRead(path!);
+                VerifyImage(stream);
+                assembly ??= context.LoadFromAssemblyPath(path!);
+            }
+            else
+            {
+                using var stream = typeof(TargetHarmonyPatch).Assembly.GetManifestResourceStream("LocalToolkit.Harmony.dll")
+                    ?? throw new InvalidOperationException("未找到兼容的 Harmony 组件。");
+                VerifyImage(stream);
+                stream.Position = 0;
+                assembly = context.LoadFromStream(stream);
+            }
+            if (assembly.GetName().Name != "0Harmony" || assembly.ManifestModule.ModuleVersionId != HarmonyModule ||
+                AssemblyLoadContext.GetLoadContext(assembly) != context)
+                throw new InvalidOperationException("Harmony 加载标识与已验证的版本不一致。");
+            domain.SetData(SharedKey, assembly);
+            Volatile.Write(ref verifiedHarmony, assembly);
+            return assembly;
         }
-        using (var stream = File.OpenRead(path))
-        {
-            if (Convert.ToHexString(SHA256.HashData(stream)) != HarmonyHash)
-                throw new InvalidOperationException("Harmony 文件与已验证的版本不一致。");
-        }
-        assembly ??= context.LoadFromAssemblyPath(path);
-        if (assembly.ManifestModule.ModuleVersionId != HarmonyModule)
-            throw new InvalidOperationException("Harmony 加载标识与已验证的版本不一致。");
-        Volatile.Write(ref verifiedHarmony, assembly);
-        return assembly;
+    }
+
+    private static void VerifyImage(Stream stream)
+    {
+        if (Convert.ToHexString(SHA256.HashData(stream)) != HarmonyHash)
+            throw new InvalidOperationException("Harmony 文件与已验证的版本不一致。");
     }
 
     internal Assembly Assembly => target.DeclaringType!.Assembly;

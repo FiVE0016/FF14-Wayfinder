@@ -82,7 +82,7 @@ internal sealed class CutsceneGate
         choice = -1;
     }
 
-    internal bool TryRequest(MovieKey current, bool enabled, long now, bool defer = false)
+    internal bool TryRequest(MovieKey current, bool enabled, long now)
     {
         if (!enabled || current.Callback == 0 || current.Quest is <= 0x10000 or >= 0x20000) return false;
         if (manual is { } prompt && prompt.Quest == current.Quest && prompt.Scene == current.Scene &&
@@ -95,7 +95,7 @@ internal sealed class CutsceneGate
             since = now;
             return false;
         }
-        if (Requested || now - since < (defer ? 1600 : 350)) return false;
+        if (Requested || now - since < 350) return false;
         Requested = true;
         since = now;
         return true;
@@ -158,9 +158,6 @@ internal sealed class CutsceneGate
 internal sealed unsafe class QuestCutscene(IGameGui gui, ICondition flags, IPluginLog log)
 {
     private readonly CutsceneGate gate = new();
-    private readonly DailyDialogGate daily = new();
-    private bool defer;
-    internal Func<string, bool>? DailyEnabled { get; set; }
     internal Func<uint, long, bool>? OwnsInteraction { get; init; }
     internal bool TrustedDialog { get; private set; }
     internal bool Active => task != 0;
@@ -175,8 +172,6 @@ internal sealed unsafe class QuestCutscene(IGameGui gui, ICondition flags, IPlug
     internal void Reset()
     {
         gate.Reset();
-        daily.Reset();
-        defer = false;
         task = 0;
         started = next = answeredAt = 0;
         TrustedDialog = false;
@@ -309,8 +304,7 @@ internal sealed unsafe class QuestCutscene(IGameGui gui, ICondition flags, IPlug
         if (modal != null)
         {
             gate.Refuse();
-            return daily.Wait(modal, 0, now, DailyEnabled) ? Report("等待 Daily Routines 处理任务窗口。") :
-                Report("等待当前任务窗口关闭，随后继续剧情。");
+            return Report("等待当前任务窗口关闭，随后继续剧情。");
         }
 
         var box = Find("SelectString");
@@ -347,9 +341,7 @@ internal sealed unsafe class QuestCutscene(IGameGui gui, ICondition flags, IPlug
             if (gate.ManualPrompt(heading, skipEnabled))
             {
                 gate.YieldPrompt(quest, scene, MovieId());
-                return daily.Wait("SkipPrompt", box->Id, now, DailyEnabled)
-                    ? Report("已有跳过提示，等待 Daily Routines 处理，WAYFINDER 不代为确认。")
-                    : Report("等待手动处理过场提示，随后继续任务。");
+                return Report("等待手动处理过场提示，随后继续任务。");
             }
             if (heading != CutsceneGate.Prompt && !pending && (agent == null || agent->SkipDialogAddonId == 0))
             {
@@ -385,8 +377,7 @@ internal sealed unsafe class QuestCutscene(IGameGui gui, ICondition flags, IPlug
         if (skipEnabled && canRequest && CutsceneGate.Permitted(source, nativeOnly))
         {
             var key = new MovieKey(quest, scene, MovieId(), (nint)entry);
-            if (gate.Key != key) defer = DailyEnabled?.Invoke("AutoCutsceneSkip") == true;
-            if (gate.TryRequest(key, true, now, defer))
+            if (gate.TryRequest(key, true, now))
             {
                 if (!agent->OpenSkipDialog(entry))
                 {
@@ -395,8 +386,7 @@ internal sealed unsafe class QuestCutscene(IGameGui gui, ICondition flags, IPlug
                 }
                 return Report("已请求游戏显示跳过提示，等待确认窗口。");
             }
-            if (!gate.Answered && !gate.Refused) return Report(defer ?
-                "等待 Daily Routines 跳过当前过场，未推进时将复核游戏入口。" : "已发现游戏提供的跳过入口，等待过场稳定。");
+            if (!gate.Answered && !gate.Refused) return Report("已发现游戏提供的跳过入口，等待过场稳定。");
         }
         else gate.LostEntry();
         // Cutscene subtitles share the ordinary Talk addon. Let the game

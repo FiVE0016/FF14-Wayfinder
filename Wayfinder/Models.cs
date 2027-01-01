@@ -6,7 +6,11 @@ internal sealed record QuestEntry(uint Id, string Name, byte Sequence);
 internal sealed record Objective(uint DataId, ulong ObjectId, string Name, ushort Territory, Vector3 Position,
     GoalKind Kind, int Confidence, string Evidence, bool Marked = false, bool AllRequired = false,
     bool ProgressVerified = false, ushort GateTo = 0, string? GatePrompt = null,
-    uint EventItemId = 0, bool Alternatives = false, bool RoamingHunt = false);
+    uint EventItemId = 0, bool Alternatives = false, bool RoamingHunt = false, uint RewardItemId = 0)
+{
+    internal static bool UsesNpc(uint dataId, uint item) =>
+        item is >= 2000000 and < 3000000 && dataId is >= 1000000 and < 2000000;
+}
 
 // Free event-area connections. Use the client's own Level rows for the
 // coordinates. These links describe geography, independent of quest IDs.

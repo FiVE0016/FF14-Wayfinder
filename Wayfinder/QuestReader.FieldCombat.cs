@@ -6,6 +6,24 @@ namespace Wayfinder;
 
 internal sealed unsafe partial class QuestReader
 {
+    private static int SingleTodoSlot(Quest row, byte sequence)
+    {
+        var slot = -1;
+        for (var i = 0; i < row.TodoParams.Count; ++i)
+        {
+            if (row.TodoParams[i].ToDoCompleteSeq != sequence) continue;
+            if (slot >= 0) return -1;
+            slot = i;
+        }
+        return slot;
+    }
+
+    internal ItemSpawn[] ItemSpawns(QuestEntry quest, ushort territory)
+    {
+        if (data.GetExcelSheet<Quest>().GetRowOrDefault(quest.Id) is not { } row) return [];
+        return ItemSpawns(row, quest.Sequence, SingleTodoSlot(row, quest.Sequence), territory, data.GetExcelSheet<Level>());
+    }
+
     internal uint[] EnemyBaseIds(QuestEntry quest, ushort territory)
     {
         if (quest.Id is <= 0x10000 or > 0x1FFFF || quest.Sequence == 0 || territory == 0 ||

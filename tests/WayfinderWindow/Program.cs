@@ -307,6 +307,7 @@ internal static unsafe class Program
             command("/wf", "");
             io.AddMousePosEvent(-100,-100);
             Render(840);
+            var pageCount = ((Array)T("Plugin").GetField("Pages", all)!.GetValue(null)!).Length;
             foreach (var width in new[] { 840f, 350f })
             {
                 var wide = width > 600;
@@ -336,18 +337,20 @@ internal static unsafe class Program
                 }
                 Vector2 Tab(int index)
                 {
+                    // In compact mode the guide lives in the top toolbar.
                     if (!wide)
-                        return root.Pos + new Vector2(pad + (index + .5f) * (root.Size.X - pad * 2) / 5,
+                        return root.Pos + new Vector2(pad + (index + .5f) * (root.Size.X - pad * 2) / (pageCount - 1),
                             (2.55f + 1.07f) * em);
                     var brand = Math.Clamp(root.Size.Y * .117f, 2.6f * em, 5.3f * em);
                     var section = Math.Min(root.Size.Y * .046f, 2.14f * em);
-                    var slot = Math.Min(3.42f * em, (root.Size.Y - brand - 2 * section - 2.95f * em) / 5);
+                    var slot = Math.Min(3.42f * em, (root.Size.Y - brand - 2 * section - 2.95f * em) / pageCount);
                     return root.Pos + new Vector2(rail * .5f,
                         brand + .13f * em + section * (index >= 3 ? 2 : 1) + slot * (index + .5f));
                 }
                 foreach (var (index, name, marker) in new[]
                     { (1,"All","任务完成情况"), (2,"Map","自动完成当前地图所有任务"),
-                        (3,"Settings","自动跳过所有对话"), (4,"Records","使用说明"), (0,"Quests","下一步") })
+                        (3,"Settings","自动跳过所有对话"), (4,"Records","使用说明"),
+                        (5,"Thanks","特别感谢"), (0,"Quests","下一步") })
                 {
                     var point = Tab(index);
                     io.AddMousePosEvent(point.X, point.Y); Render(width); Render(width);
@@ -375,6 +378,12 @@ internal static unsafe class Program
                             lastText.Contains("自动选择选项") && lastText.Contains("传送与换区") &&
                             lastText.Contains("自动处理寻路途中遭遇的敌人") && lastText.Contains("自动完成野外战斗任务") &&
                             lastText.Contains("战斗结束后恢复原有循环设置") && lastText.Contains("坐骑与飞行"), $"设置页两组控件均可见 {width}");
+                    if (name == "Thanks")
+                        Check(lastText.Contains("肥肥皇帝") && lastText.Contains("查看探路者接口文档") &&
+                            lastText.Contains("DACT") && lastText.Contains("FFUI") && lastText.Contains("WAYFINDER") &&
+                            lastText.Contains("AETHER GHOST") && lastText.Contains("DREDGEN") &&
+                            !lastText.Contains("SPARROW") && !lastText.Contains("快雀"),
+                            $"致谢页单列探路者并展示两组插件 {width}");
                     if (name == "Records")
                         Check(lastText.Contains("普通地点优先使用探路者") && lastText.Contains("近距离调整、水面和战斗等仍可使用 SPARROW") &&
                             lastText.Contains("跨区委托探路者需允许传送和付费且未组队") && lastText.Contains("直达水晶") &&

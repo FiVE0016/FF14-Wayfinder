@@ -135,16 +135,15 @@ var legacy = new FerryWatch();
 legacy.Window(613, true);
 legacy.EnterArea(628);
 Check(legacy.Vetoed, "旧版超时后已接管的船票保护也不解除");
-foreach (var daily in new[] { false, true })
 {
-    var ready = 1200 + (daily ? 1300 : 700);
+    var ready = 1200 + 700;
     long issued = 0;
-    Check(!FerryPolicy.TryConsume(ref issued, 1200, ready - 1, daily, true) &&
-        !FerryPolicy.TryConsume(ref issued, 1200, ready, daily, false) && issued == 0,
-        "窗口未稳定、按钮不可用或 Daily 仍在处理均不点是");
-    Check(FerryPolicy.TryConsume(ref issued, 1200, ready, daily, true) && issued == ready &&
-        !FerryPolicy.TryConsume(ref issued, 1200, ready, daily, true) &&
-        !FerryPolicy.TryConsume(ref issued, 1200, ready + 3000, daily, true),
+    Check(!FerryPolicy.TryConsume(ref issued, 1200, ready - 1, true) &&
+        !FerryPolicy.TryConsume(ref issued, 1200, ready, false) && issued == 0,
+        "窗口未稳定或按钮不可用均不点是");
+    Check(FerryPolicy.TryConsume(ref issued, 1200, ready, true) && issued == ready &&
+        !FerryPolicy.TryConsume(ref issued, 1200, ready, true) &&
+        !FerryPolicy.TryConsume(ref issued, 1200, ready + 3000, true),
         "船票确认回调重入、窗口关闭晚均只发送一次");
 }
 var unsafeTrip = new FerryWatch();

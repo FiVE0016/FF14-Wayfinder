@@ -1,30 +1,5 @@
 namespace Wayfinder;
 
-// One grace period per visible page. Repeated polling must never extend it.
-// Expiry only returns control to the ordinary, independently verified policy.
-internal sealed class DailyDialogGate
-{
-    private (string Name, int Fingerprint)? page;
-    private long until;
-    internal void Reset() { page = null; until = 0; }
-    internal bool Wait(string name, int fingerprint, long now, Func<string, bool>? enabled)
-    {
-        if (page == (name, fingerprint)) return now < until;
-        page = (name, fingerprint);
-        var (module, delay) = name switch
-        {
-            "Talk" => ("AutoTalkSkip", 1300),
-            "JournalResult" => ("AutoQuestComplete", 1800),
-            "JournalAccept" => ("AutoQuestAccept", 1800),
-            "Request" or "RequestItem" => ("AutoRequestItemSubmit", 2500),
-            "SkipPrompt" => ("AutoCutsceneSkip", 2200),
-            _ => ("", 0),
-        };
-        until = now + (delay > 0 && enabled?.Invoke(module) == true ? delay : 0);
-        return now < until;
-    }
-}
-
 // A continuation requires a previously verified Talk page and a real page
 // transition. Only a submitted, script-matched reply may bridge a question.
 internal sealed class QuestDialogue

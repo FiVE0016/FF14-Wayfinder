@@ -59,6 +59,7 @@ public sealed partial class Plugin
     {
         if (disposed) return;
         CaptureTyping(ImGui.GetIO().WantTextInput);
+        if (guide?.TryAutoOpen() == true) OpenGuide();
         if (!open)
         {
             if (Executing || dialog?.Accepting == true || options.FreeEnabled) dialog?.CaptureMouse(ImGui.GetIO().WantCaptureMouse);
@@ -105,12 +106,13 @@ public sealed partial class Plugin
             return;
         }
         finally { ImGui.PopStyleVar(6); ImGui.PopStyleColor(Palette.Length); }
-        if (!open && Executing) HideWindow();
+        if (!open) HideWindow();
     }
 
     private void HideWindow()
     {
         open = false;
+        if (page == View.Guide) page = View.Quests;
         if (Executing) Note($"已隐藏窗口，任务继续。输入 {ChatCommand} 重新打开，{ChatCommand} stop 停止。");
     }
 
@@ -126,11 +128,17 @@ public sealed partial class Plugin
             ImGui.BeginChild(page switch
             {
                 View.Settings => "##settings", View.All => "##allQuests",
-                View.Map => "##mapQuests", _ => "##records"
+                View.Map => "##mapQuests", View.Guide => "##starterGuide",
+                View.Thanks => "##thanks", _ => "##records"
             }, new Vector2(width,h), true, page is View.All or View.Map ? CatalogFixed : ImGuiWindowFlags.None);
             try
             {
-                if (page == View.Settings) SettingsPage(em);
+                if (page == View.Guide)
+                {
+                    if (guide.Draw()) Open();
+                }
+                else if (page == View.Thanks) CompanionPlugins.Draw(thanks: true);
+                else if (page == View.Settings) SettingsPage(em);
                 else if (page is View.Map or View.All) CatalogPage(page == View.Map, em);
                 else Records();
             }
@@ -374,7 +382,7 @@ public sealed partial class Plugin
         ImGui.TextWrapped("查看任务、在目标旁交互无需寻路插件。普通地点优先使用探路者，跨区委托探路者需允许传送和付费且未组队。近距离调整、水面和战斗等仍可使用 SPARROW。手动取消时不切换导航。");
         ImGui.TextWrapped("同区可骑乘、飞行或走免费都市传送网。跨区会核对费用、队伍、直达水晶和可用出口。特殊水域、渡船和驿站受当前导航能力与地图限制。野外遇敌和任务战斗可在设置中分别开关。");
         ImGui.TextWrapped("进度以游戏任务日志为准。接取后默认自动连续执行，可在设置中关闭。" + StopHelp + "已提交的操作仍可能完成。");
-        ImGui.TextWrapped(alias ? "/wf 打开任务，/wf settings 打开设置，/wf stop 停止。" : "请使用 /wayfinder、/wayfinder settings 或 /wayfinder stop。");
+        ImGui.TextWrapped($"{ChatCommand} 打开任务，{ChatCommand} guide 新手教程，{ChatCommand} settings 打开设置，{ChatCommand} stop 停止。");
     }
 
     private void TravelSettings()

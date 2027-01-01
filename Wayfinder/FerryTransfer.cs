@@ -43,7 +43,6 @@ internal sealed unsafe class FerryTransfer(IDataManager data, IObjectTable objec
     }
     private string? previousFailure;
     internal bool Diagnostics { get; set; } = true;
-    internal Func<string, bool>? DailyEnabled { get; init; }
     internal Vector3 BoardingPoint { get; private set; }
     internal string Status { get; private set; } = "";
     internal bool Submitted => sent != 0;
@@ -342,8 +341,7 @@ internal sealed unsafe class FerryTransfer(IDataManager data, IObjectTable objec
         }
         var yes = dialog->YesButton;
         var enabled = yes != null && yes->IsEnabled && yes->OwnerNode != null && yes->OwnerNode->AtkResNode.IsVisible();
-        if (!FerryPolicy.TryConsume(ref confirmed, asked, now,
-            DailyEnabled?.Invoke("FasterTerritoryTransport") == true, enabled)) return TravelState.Waiting;
+        if (!FerryPolicy.TryConsume(ref confirmed, asked, now, enabled)) return TravelState.Waiting;
         // Same SelectYesno callback as the local route provider.
         unit->FireCallbackInt(0);
         Note($"已提交一次前往{fare.Destination}的确认，报价 {fare.Gil} 金币，等待实际抵达。");

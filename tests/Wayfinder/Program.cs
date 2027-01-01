@@ -63,6 +63,41 @@ internal static partial class Program
 
     private static int Main(string[] args)
     {
+        if (args is ["--dialogue-compat"])
+        {
+            Run("跨版本对白参数", ScriptBodyCompatibility);
+            return 0;
+        }
+        if (args is ["--reward-flow", var rewardPath])
+        {
+            using var game = new Lumina.GameData(rewardPath, new Lumina.LuminaOptions
+                { DefaultExcelLanguage = Lumina.Data.Language.ChineseSimplified });
+            Run("可选奖励与交付回执", () => RewardFlow(game));
+            Run("交付窗口关闭后接续", InitialNpcMenus);
+            return 0;
+        }
+        if (args is ["--turn-in", var turnInPath])
+        {
+            using var game = new Lumina.GameData(turnInPath, new Lumina.LuminaOptions
+                { DefaultExcelLanguage = Lumina.Data.Language.ChineseSimplified });
+            Run("交付清单与对白衔接", () => TurnInRequests(game));
+            return 0;
+        }
+        if (args is ["--quest-request"])
+        {
+            Run("任务物品交付格", RequestItems);
+            return 0;
+        }
+        if (args is ["--quest-actions", var dataPath])
+        {
+            using var game = new Lumina.GameData(dataPath, new Lumina.LuminaOptions
+                { DefaultExcelLanguage = Lumina.Data.Language.ChineseSimplified });
+            Run("道具、分组进度和引怪收集", () => EventItemGroups(game));
+            Run("交付清单与对白衔接", () => TurnInRequests(game));
+            Run("交付菜单和重试", InitialNpcMenus);
+            Run("任务物品交付格", RequestItems);
+            return 0;
+        }
         if (args is ["--dual-navigation"])
         {
             Run("探路者、快雀与移动归属", Sparrow);

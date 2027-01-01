@@ -185,8 +185,20 @@ foreach (var m in new[] { RouteMode.Lead, RouteMode.OneStep, RouteMode.Continuou
             At(24600).Intent == Intent.Use, "第二次未交付延长核对间隔");
         turn.MarkRequested(24600);
         turn.AfterDialogue(30000, true);
-        Check(At(40000).Intent == Intent.Wait && At(55000).Intent == Intent.Wait &&
-            turn.Locked == null, "批量执行留给队列暂放，不无限重复联系");
+        // The batch polls Stalled every frame. A single tick 25 seconds later
+        // skips the entire deferral window and simulates a suspended client.
+        var queue = new AcceptedBatch(7, [hand, new QuestEntry(68310, "下一项", 4)], false);
+        for (var now = 30000; now <= 45000; now += 1000)
+        {
+            var waiting = At(now).Intent == Intent.Wait && turn.State == Journey.Planning && turn.Locked == null;
+            Check(waiting && queue.Stalled(now, turn.Steps, waiting) == (now == 45000),
+                "重试冷却期间给批次连续 15 秒的暂放机会");
+        }
+        queue.Finish(false);
+        Check(queue.Deferred.SequenceEqual([hand.Id]) && queue.Current.Id == 68310,
+            "批量执行保留未交付任务，继续下一项");
+        Check(At(49999).Intent == Intent.Wait && At(50000).Intent == Intent.Wait &&
+            At(50600).Intent == Intent.Use, "若队列因暂停未暂放，20 秒后才可重新核实");
     }
 
     var absent = npc with { Kind = GoalKind.Interact, ObjectId = 0, DataId = 2013913, Alternatives = true };

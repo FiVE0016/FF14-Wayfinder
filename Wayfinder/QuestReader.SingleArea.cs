@@ -14,7 +14,8 @@ internal sealed unsafe partial class QuestReader
     // task layer, plain listeners, and a unique script key and placement per actor.
     internal static Site[] WithSearchAreas(Quest row, byte sequence, Site[] sites, ExcelSheet<Level> levels,
         ExcelSheet<TerritoryType> zones, Func<string, LgbFile?> load,
-        Func<string, ExcelSheet<RawRow>> script, Func<uint, string?> npcName, Func<uint, string?> objectName)
+        Func<string, ExcelSheet<RawRow>> script, Func<uint, string?> npcName, Func<uint, string?> objectName,
+        ExcelSheet<EventItem>? items = null)
     {
         if (sequence == 0 || sites.Length is 0 or > 8 ||
             zones.GetRowOrDefault(sites[0].Territory) is not { ContentFinderCondition.RowId: 0, IsPvpZone: false } area)
@@ -49,10 +50,15 @@ internal sealed unsafe partial class QuestReader
         }
         if (index < 0 || counts.Values.Contains(0)) return sites;
         HashSet<uint> actors = [];
+        bool? usesItem = null;
         foreach (var l in row.QuestListenerParams)
         {
             if (l.ActorSpawnSeq != sequence || l.Listener == 0 || l.ActorDespawnSeq == 255) continue;
-            if (l.Listener is < 1000000 or >= 3000000 || l.QuestUInt8A != 1 || l.ItemBool ||
+            var itemListener = l.QuestUInt8A == 8;
+            if (usesItem.HasValue && usesItem.Value != itemListener) return sites;
+            usesItem = itemListener;
+            if (itemListener && (sequence == 255 || l.ActorDespawnSeq != index || l.Listener >= 2000000)) return sites;
+            if (l.Listener is < 1000000 or >= 3000000 || l.QuestUInt8A is not (1 or 8) || l.ItemBool ||
                 l.AcceptBool || l.BehaviorBool || l.QualifiedBool || l.ConditionType != 0 || l.ConditionValue != 0 ||
                 l.Behavior != 0) return sites;
             if (!actors.Add(l.Listener)) return sites;
@@ -69,7 +75,8 @@ internal sealed unsafe partial class QuestReader
         {
             if (quantity != actors.Count || actors.Any(id => id >= 2000000)) return sites;
             foreach (var l in row.QuestListenerParams)
-                if (l.ActorSpawnSeq == sequence && actors.Contains(l.Listener) && l.ActorDespawnSeq != index)
+                if (l.ActorSpawnSeq == sequence && actors.Contains(l.Listener) && l.ActorDespawnSeq != index &&
+                    !(usesItem == true && l.ActorDespawnSeq == 255 && l.QuestUInt8A == 1))
                     return sites;
         }
         var prefix = talk ? "ACTOR" : "EOBJECT";
@@ -89,6 +96,18 @@ internal sealed unsafe partial class QuestReader
             var end = name.LastIndexOf('_');
             if (end < 1) return sites;
             var expected = "QST_" + name[..end];
+            if (usesItem == true)
+            {
+                // A spawn listener (slot 255) may accompany each item listener.
+                // Use only the active TODO's targets and resolve their real quest-layer positions.
+                if (items == null || quantity != actors.Count || locations != actors.Count) return sites;
+                var first = actors.First();
+                var title = npcName(first);
+                if (string.IsNullOrWhiteSpace(title) || actors.Any(id => npcName(id) != title)) return sites;
+                var (tool, reward) = TaskItem(row, index, first, script, actors, title, items);
+                if (tool == 0 || reward != 0) return sites;
+                return PlaceActors(expected, false, tool);
+            }
             var label = $"TEXT_{name}_TODO_{index:00}";
             var sheet = script($"quest/{(ushort)row.RowId / 100:000}/{name}");
             if (sheet.Count is 0 or > 2000) return sites;
@@ -147,7 +166,12 @@ internal sealed unsafe partial class QuestReader
                 }
                 match = true;
             }
-            if (!match) return sites;
+            return match ? PlaceActors(expected, alternatives, 0) : sites;
+        }
+        catch (Exception) { return sites; }
+
+        Site[] PlaceActors(string expected, bool alternatives, uint tool)
+        {
             var bg = area.Bg.ToString();
             if (bg.LastIndexOf('/') < 0) return sites;
             var layout = load("bg/" + bg[..(bg.LastIndexOf('/') + 1)] + "planevent.lgb");
@@ -183,13 +207,14 @@ internal sealed unsafe partial class QuestReader
                     return sites;
                 resolved.Add(nearest with { BaseId = id, Position = point, Confidence = 88,
                     AllRequired = quantity > 1, Alternatives = alternatives,
-                    Kind = final ? GoalKind.TurnIn : talk ? GoalKind.Talk : GoalKind.Interact,
-                    Reason = alternatives ? "依次调查本区域内的线索，任务更新后停止" :
+                    EventItemId = tool,
+                    Kind = final ? GoalKind.TurnIn : talk && tool == 0 ? GoalKind.Talk : GoalKind.Interact,
+                    Reason = tool != 0 ? $"按任务场景中的实际位置使用道具，共 {quantity} 个目标" :
+                        alternatives ? "依次调查本区域内的线索，任务更新后停止" :
                         group ? $"按任务地点逐一交谈，共 {quantity} 人" : quantity > 1 ? $"同一搜索区内需逐件调查，共 {quantity} 件" : "搜索区域、当前任务原文和场景对象一致" });
             }
             return resolved.ToArray();
         }
-        catch (Exception) { return sites; }
     }
 
     private static bool ClueSearch(string instruction)

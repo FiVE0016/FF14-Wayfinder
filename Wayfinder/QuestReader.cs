@@ -100,7 +100,7 @@ internal sealed unsafe partial class QuestReader(IDataManager data, IObjectTable
             // The first read after loading can miss a layout or a quest resource.
             // Re-read incomplete static evidence slowly. Live progress is never cached.
             retrySitesAt = cachedSites.Length == 0 || cachedSites.Any(s =>
-                s.Confidence < 80 || s.AllRequired && s.CompletionMask == 0) ? now + 6000 : long.MaxValue;
+                s.Confidence < 80 || (s.AllRequired || s.RewardItemId != 0) && s.CompletionMask == 0) ? now + 6000 : long.MaxValue;
         }
         var hints = ReadHints(quest);
         var candidates = cachedSites.Length > 0 ? cachedSites :
@@ -132,8 +132,9 @@ internal sealed unsafe partial class QuestReader(IDataManager data, IObjectTable
         sites = WithEventObjects(row, sequence, sites, levels, zone => zones.GetRowOrDefault(zone)?.Bg.ToString(), layout, script);
         sites = WithNamedTalkers(row, sequence, sites, script, npc);
         sites = WithInterviews(row, sequence, sites, levels, zones, layout, script);
-        sites = WithSearchAreas(row, sequence, sites, levels, zones, layout, script, npc, scenery);
-        sites = WithEventItem(row, sequence, sites, levels, script, items, scenery);
+        sites = WithSearchAreas(row, sequence, sites, levels, zones, layout, script, npc, scenery, items);
+        sites = WithEventItem(row, sequence, sites, levels, script, items,
+            id => id is >= 1000000 and < 2000000 ? npc(id) : scenery(id));
         sites = WithDelivery(row, sequence, sites, levels, script, npc);
         gate = FindEntrance(row, sequence, sites, levels, zones, script);
         return WithProgressFlags(row, sequence, sites, load);
@@ -178,7 +179,8 @@ internal sealed unsafe partial class QuestReader(IDataManager data, IObjectTable
         ulong id = 0;
         if (site.Territory == territory && site.Kind is GoalKind.Talk or GoalKind.TurnIn or GoalKind.Interact)
         {
-            var kind = site.Kind == GoalKind.Interact ? ObjectKind.EventObj : ObjectKind.EventNpc;
+            var kind = site.Kind == GoalKind.Interact && !Objective.UsesNpc(site.BaseId, site.EventItemId)
+                ? ObjectKind.EventObj : ObjectKind.EventNpc;
             foreach (var actor in objects)
             {
                 if (actor.ObjectKind != kind || actor.BaseId != site.BaseId || !actor.IsTargetable ||
@@ -203,6 +205,7 @@ internal sealed unsafe partial class QuestReader(IDataManager data, IObjectTable
         }
         return new(site.BaseId, id, title, site.Territory, best, site.Kind, score, evidence,
             source is "任务栏" or "地图标记", site.AllRequired, site.ProgressVerified,
-            EventItemId: site.EventItemId, Alternatives: site.Alternatives, RoamingHunt: site.RoamingHunt);
+            EventItemId: site.EventItemId, Alternatives: site.Alternatives, RoamingHunt: site.RoamingHunt,
+            RewardItemId: site.RewardItemId);
     }
 }

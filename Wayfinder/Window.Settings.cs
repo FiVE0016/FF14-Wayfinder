@@ -34,8 +34,7 @@ public sealed partial class Plugin
         new("跳过动画", c => c.SkipCutscenes ? 1 : 0, (c, v) => c.SkipCutscenes = v != 0, 1),
         new("自动选择选项", c => c.SelectOptions ? 1 : 0, (c, v) => c.SelectOptions = v != 0, 1),
         new("回复偏好", c => c.AnswerStyle, (c, v) => c.AnswerStyle = v, 1, "回答"),
-        new("自动交付", c => c.HandIn ? 1 : 0, (c, v) => c.HandIn = v != 0, 1),
-        new("协调日常插件", c => c.CoordinateDaily ? 1 : 0, (c, v) => c.CoordinateDaily = v != 0, 1));
+        new("自动交付", c => c.HandIn ? 1 : 0, (c, v) => c.HandIn = v != 0, 1));
 
     private void SettingsPage(float em)
     {
@@ -98,6 +97,7 @@ public sealed partial class Plugin
         Persist(updated);
     }
 
+    private static readonly string[] RewardPolicies = ["智能选择", "金币优先", "装备优先", "最高售价", "手动选择"];
     private static readonly string[] AnswerStyles = ["仅唯一选项", "优先剧本首项", "优先剧本末项"];
 
     private void DialogueSettings(float em)
@@ -198,11 +198,36 @@ public sealed partial class Plugin
             "开启时脱战即交还循环。关闭时同一阶段连续交战最多保留 2 秒。停止执行、切换角色或失去有效目标时立即交还。");
         Section("交付与记录");
         Toggle("自动交付任务并选择奖励", options.HandIn, static (s,v) => s.HandIn = v,
-            "确认属于当前任务后，优先当前职业可用的装备，其次为可兑换金币的奖励，最后选首个可领取项。物品交付遵守当前游戏窗口的要求。");
+            "自动交付任务道具。可选奖励按下方偏好处理，固定奖励直接领取。");
+        ImGui.BeginDisabled(!options.HandIn);
+        try
+        {
+            ImGui.SetNextItemWidth(em * 12);
+            if (ImGui.BeginCombo("奖励偏好", RewardPolicies[options.RewardPreference]))
+            {
+                try
+                {
+                    for (var i = 0; i < RewardPolicies.Length; i++)
+                    {
+                        if (!ImGui.Selectable(RewardPolicies[i], i == options.RewardPreference)) continue;
+                        var fresh = options.Copy();
+                        fresh.RewardPreference = i;
+                        Save(fresh);
+                    }
+                }
+                finally { ImGui.EndCombo(); }
+            }
+            Help(options.RewardPreference switch
+            {
+                1 => "优先选择亚拉戈货币，没有货币时按智能选择处理。",
+                2 => "优先当前职业及等级可用的装备，同类优先装等更高的装备。",
+                3 => "比较每组奖励的商店出售单价乘以数量，不使用市场价格。",
+                4 => "由你点击奖励。确认选中后自动点完成，随后继续任务。",
+                _ => "优先当前职业可用且同部位装等更高的装备，其次是亚拉戈货币，再按商店出售总价选择。"
+            });
+        }
+        finally { ImGui.EndDisabled(); }
         Section("插件协作");
-        Toggle("自动适配 Daily Routines", options.CoordinateDaily, static (s,v) => s.CoordinateDaily = v,
-            "按运行中的模块分别处理交互、对话、过场、接交任务、物品、传送、船票和骑乘。先等待对方处理，超时再按本任务规则复核。不会开关 Daily 模块或替你确认其他消费。");
-        ImGui.TextWrapped(daily?.Status ?? "等待 Daily 状态。");
         Toggle("记录步骤诊断", options.Diagnostics, static (s,v) => s.Diagnostics = v,
             "记录任务编号、步骤、交互和等待原因。不写入角色名、完整对白和账号。");
         ImGui.Spacing();

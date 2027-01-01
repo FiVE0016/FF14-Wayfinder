@@ -122,7 +122,11 @@ public sealed partial class Plugin
             var lo = new Vector2(left, cursor);
             var hi = new Vector2(right, cursor + slot * .91f);
             ImGui.SetCursorScreenPos(lo);
-            if (ImGui.InvisibleButton("##view" + number, hi - lo)) page = target;
+            if (ImGui.InvisibleButton("##view" + number, hi - lo))
+            {
+                if (target == View.Guide) OpenGuide();
+                else page = target;
+            }
             var hover = ImGui.IsItemHovered() || ImGui.IsItemFocused();
             var active = page == target;
             var center = (lo.Y + hi.Y) * .5f;
@@ -130,10 +134,11 @@ public sealed partial class Plugin
                 draw.AddRectFilled(lo, hi, active ? SelectedInk : HoverInk, .24f * em);
             if (active)
                 draw.AddRectFilled(new(left, center - slot * .28f), new(left + .19f * em, center + slot * .28f), AccentInk, .1f * em);
-            Mark(target, new(left + 1.3f * em, center), 1.12f * em, active ? AccentInk : hover ? TitleInk : LightInk);
+            var emphasis = target == View.Guide;
+            Mark(target, new(left + 1.3f * em, center), 1.12f * em, active || emphasis ? AccentInk : hover ? TitleInk : LightInk);
             var labelX = left + 2.49f * em;
             var numberX = right - .38f * em - ImGui.CalcTextSize(number).X;
-            Caption(new(labelX, center), label, active || hover ? TitleInk : LightInk);
+            Caption(new(labelX, center), label, active || hover ? TitleInk : emphasis ? AccentInk : LightInk);
             if (labelX + ImGui.CalcTextSize(label).X + .32f * em <= numberX)
                 Caption(new(numberX, center), number, active ? TitleInk : MutedInk);
             cursor += slot;
@@ -145,8 +150,10 @@ public sealed partial class Plugin
     private void CompactTabs(Vector2 pos, float width, float height, float em)
     {
         var draw = ImGui.GetWindowDrawList();
-        var step = width / Pages.Length;
-        foreach (var (target, label, _, number) in Pages)
+        // The guide gets a dedicated toolbar button on narrow windows.
+        var tabs = Pages.AsSpan(0, (int)View.Guide);
+        var step = width / tabs.Length;
+        foreach (var (target, label, _, number) in tabs)
         {
             var lo = Pixel(pos + new Vector2(step * (int)target, 0));
             var hi = Pixel(pos + new Vector2(step * ((int)target + 1), height));
@@ -155,7 +162,11 @@ public sealed partial class Plugin
             var active = page == target;
             if (active || ImGui.IsItemHovered())
                 draw.AddRectFilled(lo, hi, active ? SelectedInk : HoverInk, .2f * em);
-            Caption((lo + hi) * .5f, label, active ? AccentInk : LightInk, .5f);
+            var title = step < 4.5f * em ? target switch
+            {
+                View.Quests => "已接", View.All => "全部", View.Map => "地图", _ => label
+            } : label;
+            Caption((lo + hi) * .5f, title, active ? AccentInk : LightInk, .5f);
             if (active) draw.AddLine(new(lo.X, hi.Y), hi, AccentInk, 2);
         }
     }
@@ -217,6 +228,21 @@ public sealed partial class Plugin
                 right -= slot;
             }
         }
+        else
+        {
+            var label = Pages[(int)View.Guide].Label;
+            var size = new Vector2(ImGui.CalcTextSize(label).X + .82f * em, 1.72f * em);
+            var lo = Pixel(new(right - size.X, mid - size.Y * .5f));
+            ImGui.SetCursorScreenPos(lo);
+            if (ImGui.InvisibleButton("##guideShortcut", size)) OpenGuide();
+            var active = page == View.Guide;
+            var hover = ImGui.IsItemHovered() || ImGui.IsItemFocused();
+            draw.AddRectFilled(lo, lo + size, active ? SelectedInk : hover ? HoverInk :
+                WithOpacity(AccentInk, .12f), .24f * em);
+            draw.AddRect(lo, lo + size, active || hover ? AccentInk : WithOpacity(AccentInk, .55f), .24f * em);
+            Caption(lo + size * .5f, label, active || hover ? TitleInk : AccentInk, .5f);
+            right -= size.X;
+        }
         right -= .38f * em;
         var searchWidth = Math.Min(17f * em, right - left);
         if (searchWidth > 6 * em)
@@ -244,7 +270,7 @@ public sealed partial class Plugin
                     {
                         view.Text = term;
                         view.Restart();
-                        if (page is View.Settings or View.Records) page = View.All;
+                        if (page is View.Settings or View.Records or View.Thanks or View.Guide) page = View.All;
                     }
                 }
             }

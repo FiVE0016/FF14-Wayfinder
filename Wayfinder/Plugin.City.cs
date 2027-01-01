@@ -78,6 +78,9 @@ public sealed partial class Plugin
         var stamp = item == null ? 0 : reader.ReadProgress(item);
         if (offer ? seeking == null : item == null || !run.Current(item, stamp)) return false;
         cityTrip = new(hop, nearby[hop.From], item, stamp, offer ? seeking!.Id : 0, zone, now);
+#if JOURNAL
+        if (options.Diagnostics) WayJournal.Motion("前往都市传送网", $"区域 {zone} → {hop.Area}，水晶 {hop.From} → {hop.To}");
+#endif
         Note($"前往免费都市传送网，水晶 {hop.From} → {hop.To}。");
         return true;
     }
@@ -85,6 +88,13 @@ public sealed partial class Plugin
     private bool EndCity(long now, string reason)
     {
         if (nav.Running || nav.GroundLeg) nav.StopForInteraction(now);
+#if JOURNAL
+        if (options.Diagnostics && cityTrip is { } trip)
+            WayJournal.Note("都市传送观察结束", trip.Submitted
+                ? (client.TerritoryType != trip.Origin || flags[ConditionFlag.BetweenAreas] || flags[ConditionFlag.BetweenAreas51]
+                    ? "已观察到转场" : "尚未观察到转场")
+                : trip.Click == 0 ? "交互前结束" : trip.PickedMenu ? "进入菜单后未提交" : "交互后未提交");
+#endif
         cityTrip = null;
         nextCityTry = now + 30_000;
         next = mapTick = now + 450;
@@ -133,7 +143,8 @@ public sealed partial class Plugin
             if (nav.Stopping) { if (!ReadyAfterStop(now)) return true; }
             if (dist > 12 || !events->CheckInteractRange(src, dest, 1, false))
             {
-                var state = nav.Move(player.Position, crystal.Position, 2f, now, approach: true, adjust: dist < 4);
+                var state = nav.Move(player.Position, crystal.Position, 2f, now, approach: true, adjust: dist < 4,
+                    interaction: new WayNavigation.StandTarget(WayNavigation.StandSite.CityCrystal, trip.Instance, crystal.BaseId));
                 if (state == TravelState.Blocked) return EndCity(now, "城内水晶暂不可达，改查其他路线。");
                 return true;
             }
@@ -143,6 +154,9 @@ public sealed partial class Plugin
             trip.Deadline = now + 7500;
             trip.Due = now + 500;
             target->InteractWithObject(dest, false);
+#if JOURNAL
+            if (options.Diagnostics) WayJournal.Note("都市水晶交互已请求", $"距目标 {dist:F2} 米，等待传送菜单");
+#endif
             return true;
         }
         if (dialog.ReadInput() != QuestInteraction.InputState.Clear || !nav.FreeForInteraction(now)) return true;
@@ -156,11 +170,17 @@ public sealed partial class Plugin
             trip.Submitted = true;
             trip.Deadline = now + 4000;
             agent->TeleportToAetheryte((byte)index);
+#if JOURNAL
+            if (options.Diagnostics) WayJournal.Motion("请求原生都市传送", $"菜单已核实，水晶 {trip.Hop.From} → {trip.Hop.To}");
+#endif
             Note($"已请求免费都市传送至水晶 {trip.Hop.To}，等待落点。");
         }
         else if (!trip.PickedMenu && dialog.OpenCityNetwork())
         {
             trip.PickedMenu = true;
+#if JOURNAL
+            if (options.Diagnostics) WayJournal.Note("都市水晶交互反馈", "已在菜单中选择都市传送网");
+#endif
             trip.Due = now + 500;
         }
         return true;

@@ -6,7 +6,7 @@ namespace Wayfinder;
 
 public sealed partial class Plugin
 {
-    private enum View { Quests, All, Map, Settings, Records }
+    private enum View { Quests, All, Map, Settings, Records, Thanks, Guide }
     private View page;
 
     private static readonly (ImGuiCol Slot, Vector4 Value)[] Palette =
@@ -60,6 +60,8 @@ public sealed partial class Plugin
         (View.Map, "当前地图", "按接取地点查看任务", "03"),
         (View.Settings, "设置", "对话、交付与行程偏好", "04"),
         (View.Records, "记录", "执行记录与使用说明", "05"),
+        (View.Thanks, "致谢", "插件介绍与项目链接", "06"),
+        (View.Guide, "新手教程", "选任务、设偏好与控制行程", "07"),
     ];
 
     private static readonly string BuildLabel = "v" + typeof(Plugin).Assembly.GetName().Version;
@@ -114,6 +116,19 @@ public sealed partial class Plugin
                     Stroke(-9, i * 7, knob - 2, i * 7); Stroke(knob + 2, i * 7, 9, i * 7);
                     d.AddCircle(P(knob, i * 7), em * .115f, ink, 12, weight);
                 }
+                break;
+            case View.Thanks:
+                for (var side = -1; side <= 1; side += 2)
+                {
+                    Stroke(0, -4, side * 3, -7); Stroke(side * 3, -7, side * 7, -7);
+                    Stroke(side * 7, -7, side * 10, -4); Stroke(side * 10, -4, side * 10, -1);
+                    Stroke(side * 10, -1, 0, 9);
+                }
+                break;
+            case View.Guide:
+                Stroke(-10,-3,0,-8); Stroke(0,-8,10,-3); Stroke(10,-3,0,2); Stroke(0,2,-10,-3);
+                Stroke(-6,-1,-6,5); Stroke(-6,5,0,8); Stroke(0,8,6,5); Stroke(6,5,6,-1);
+                Stroke(10,-3,10,5);
                 break;
             case View.Records:
                 d.AddCircle(center, em * .46f, ink, 24, weight);

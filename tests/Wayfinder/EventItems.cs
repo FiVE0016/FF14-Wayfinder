@@ -20,6 +20,84 @@ internal static partial class Program
             file => QuestReader.ValidQuestLayout(game.GetFile(file)?.Data) ? game.GetFile<Lumina.Data.Files.LgbFile>(file) : null,
             file => game.GetFile(file)?.Data, out _);
 
+        Check(QuestReader.ItemInstruction("对受伤的幼鸟使用药剂", "受伤的幼鸟", "药剂") &&
+            QuestReader.ItemInstruction("将诱饵撒在草丛上 获取尾羽", "草丛", "诱饵", "尾羽") &&
+            QuestReader.ItemInstruction("在废墟使用烟雾弹，并收集硬壳。", "废墟", "烟雾弹", "硬壳") &&
+            !QuestReader.ItemInstruction("将诱饵撒在草丛上 获取尾羽", "草丛", "尾羽", "诱饵") &&
+            !QuestReader.ItemInstruction("将诱饵撒在草丛上 获取尾羽", "草丛", "诱饵") &&
+            !QuestReader.ItemInstruction("对受伤的幼鸟使用药剂", "幼鸟", "药剂") &&
+            !QuestReader.ItemInstruction("将药剂交给幼鸟", "幼鸟", "药剂"),
+            "道具、目标和获取物按动作分别匹配，不将交付、缺失的后续条件或部分名称视为使用道具");
+        Check(QuestReader.ItemInstruction("用绳网套住逃走的幼鸟后将其捕获", "逃走的幼鸟", "绳网") &&
+            QuestReader.ItemInstruction("使用诱捕器捕捉走失的松鼠", "走失的松鼠", "诱捕器") &&
+            !QuestReader.ItemInstruction("用绳网套住逃走的幼鸟后将其捕获", "幼鸟", "绳网") &&
+            !QuestReader.ItemInstruction("用绳网套住逃走的幼鸟后将其捕获", "逃走的幼鸟", "装有幼鸟的绳网") &&
+            !QuestReader.ItemInstruction("用绳网套住逃走的幼鸟后交给饲养员", "逃走的幼鸟", "绳网"),
+            "捕获指令需要当前步骤中完整的工具、动作和目标名称");
+        var captures = Read(66016, 2);
+        Check(captures.Length == 3 && captures.All(s => s is
+            { Kind: GoalKind.Interact, AllRequired: true, EventItemId: 2000435, RewardItemId: 0, Confidence: >= 80 }) &&
+            captures.OrderBy(s => s.BaseId).Select(s => (s.BaseId, s.LevelId, s.CompletionMask))
+                .SequenceEqual([(1002661u, 3982029u, (byte)128), (1002687u, 4102364u, (byte)64), (1002688u, 4102369u, (byte)32)]) &&
+            captures.All(s => { var marker = levels.GetRow(s.LevelId);
+                return marker.Type == 51 && marker.Object.RowId == 0 &&
+                    System.Numerics.Vector3.Distance(s.Position, new(marker.X, marker.Y, marker.Z)) > 6; }) &&
+            captures.Any(s => s.BaseId == 1002661 &&
+                System.Numerics.Vector3.Distance(s.Position, new(574.77f,87.50f,-34.42f)) < .1f),
+            "区域用道具保留任务栏标记，导航到任务场景内真实 NPC 的坐标和高度");
+        var captureHints = new QuestReader.Hints();
+        foreach (var s in captures) captureHints.Active.Add(s.LevelId);
+        for (var bits = 0; bits < 8; bits++)
+        {
+            var flags = (byte)(bits << 5);
+            var done = (byte)System.Numerics.BitOperations.PopCount((uint)bits);
+            var pending = QuestReader.Select(captures, captureHints, [done, 0, 0, 0, 0, flags]);
+            Check(pending.Length == 3 - done && pending.All(s => s.ProgressVerified &&
+                (s.CompletionMask & flags) == 0 && s.EventItemId == 2000435), "捕获可乱序完成，重启时从实际进度恢复");
+        }
+        Check(QuestReader.Select(captures, captureHints, [1, 0, 0, 0, 0, 0]).All(s => s.Confidence < 80) &&
+            Read(66016, 255) is [{ Kind: GoalKind.TurnIn, EventItemId: 0 }],
+            "进度尚未同步时不重复使用，交付物不作为捕获道具");
+        var actors = Read(66017, 2);
+        Check(actors.Length == 3 && actors.All(s => s is
+            { Kind: GoalKind.Interact, EventItemId: 2000437, RewardItemId: 0, AllRequired: true }) &&
+            actors.Select(s => s.CompletionMask).SequenceEqual(new byte[] { 128, 64, 32 }) &&
+            QuestReader.Select(actors, new(), [1, 0, 0, 0, 0, 64]) is
+                [{ BaseId: 1002600, ProgressVerified: true }, { BaseId: 1002614, ProgressVerified: true }] &&
+            QuestReader.Select(actors, new(), [3, 0, 0, 0, 0, 224]).Length == 0,
+            "逐个 NPC 使用道具时按 ACTOR 的独立完成位跳过已处理的目标");
+        var hunt = quests.GetRow(66019);
+        var trap = Read(66019, 1);
+        var spawns = QuestReader.ItemSpawns(hunt, 1, 0, 135, levels);
+        Check(trap is [{ Kind: GoalKind.Interact, BaseId: 2001488, EventItemId: 2000438, RewardItemId: 2000439,
+                CompletionMask: 128, HuntTotal: 3, UpperCount: false }] &&
+            spawns.Length == 3 && spawns.All(s => s.Matches(49, trap[0].Position) && !s.Matches(50, s.Center) &&
+                !s.Matches(49, s.Center + new System.Numerics.Vector3(50, 0, 0))) &&
+            QuestReader.ItemSpawns(hunt, 1, 0, 134, levels).Length == 0 &&
+            QuestReader.ItemSpawns(hunt, 1, 1, 135, levels).Length == 0 &&
+            Read(66019, 255) is [{ Kind: GoalKind.TurnIn, EventItemId: 0, RewardItemId: 0 }],
+            "单地点引怪任务区分施用物与收集物，敌人必须匹配目标槽位、触发阶段和区域");
+        var partial = QuestReader.Select(actors, new(), [1, 0, 0, 0, 0, 64]);
+        var live = partial[0];
+        var npc = new Objective(live.BaseId, 18, "", live.Territory, live.Position, live.Kind, live.Confidence,
+            "", AllRequired: true, ProgressVerified: live.ProgressVerified, EventItemId: live.EventItemId);
+        Check(QuestInteraction.VerifiedItemTarget(npc, 2, 1) &&
+            QuestInteraction.Eligible(npc, Dalamud.Game.ClientState.Objects.Enums.ObjectKind.EventNpc, 3, false) &&
+            !QuestInteraction.Eligible(npc, Dalamud.Game.ClientState.Objects.Enums.ObjectKind.EventObj, 2) &&
+            !QuestInteraction.Eligible(npc with { EventItemId = 0 }, Dalamud.Game.ClientState.Objects.Enums.ObjectKind.EventNpc, 1) &&
+            !QuestInteraction.PendingItem(npc, [npc with { ObjectId = 19 }]), "NPC 只接受当前已核实实例的道具动作");
+        var hints = new QuestReader.Hints();
+        Check(QuestReader.Select(trap, hints, new byte[6]) is [{ Kind: GoalKind.Interact, EventItemId: > 0 }],
+            "未触发时先使用任务道具");
+        hints.Done.Add(trap[0].LevelId);
+        for (byte count = 0; count < 3; ++count)
+            Check(QuestReader.Select(trap, hints, [count, 0, 0, 0, 0, 128]) is
+                [{ Kind: GoalKind.Fight, EventItemId: 0, BaseId: 0, ProgressVerified: true, RewardItemId: > 0 }],
+                "中途恢复和逐次击杀均进入任务战斗，原投放标记消失也不重复投放");
+        Check(QuestReader.Select(trap, new(), [3, 0, 0, 0, 0, 128]).Length == 0 &&
+            QuestReader.Select([trap[0] with { CompletionMask = 0 }], new(), new byte[6]) is
+                [{ Kind: GoalKind.Special, EventItemId: 0 }], "收集达标后停止选怪，缺少触发位时不猜测用药");
+        CheckItemTransition(trap[0], npc);
         var row = quests.GetRow(66021);
         var raw = QuestReader.Resolve(row, 1, levels, Script);
         var original = new QuestReader.Hints();
@@ -85,6 +163,44 @@ internal static partial class Program
             Check(QuestReader.Select(vents, new(), bad).All(s => s.Confidence < 80), "未满足独立限制或进度位与数量冲突");
         Check(QuestReader.Select(vents, exact, new byte[6]).All(s => s.Confidence < 80), "任务栏计数落后时等待");
         CheckItemJourney(vents);
+    }
+
+    private static void CheckItemTransition(Site trap, Objective npc)
+    {
+        var run = new Expedition();
+        var quest = new QuestEntry(0x10001, "采集", 1);
+        var item = new Objective(trap.BaseId, 42, "", trap.Territory, trap.Position, GoalKind.Interact, 90,
+            "", EventItemId: trap.EventItemId, RewardItemId: trap.RewardItemId);
+        var fight = item with { Kind = GoalKind.Fight, ProgressVerified = true, DataId = 0, ObjectId = 0, EventItemId = 0 };
+        var stamp = 1UL;
+        Decision Tick(Objective goal, long now) => run.Tick(quest, stamp, false, goal.Territory, goal.Position, [goal], now);
+        run.Start(quest, stamp, item.Territory, RouteMode.Continuous, 0);
+        Tick(item, 500);
+        Check(Tick(item, 1000).Intent == Intent.Use, "核实触发对象后使用道具");
+        run.MarkRequested(1000);
+        run.MarkSubmitted();
+        Check(run.ReceiptPending && Tick(item, 1800).Intent == Intent.Watch, "等待道具受理");
+        stamp++;
+        Tick(fight, 2100);
+        Tick(fight, 2500);
+        run.Remaining(quest, stamp, [fight]);
+        Check(!run.ReceiptPending && Tick(fight, 3100).Intent == Intent.Wait &&
+            run.Locked?.Kind == GoalKind.Fight && run.State == Journey.AwaitProgress,
+            "触发位稳定后移交野外战斗，释放原道具回执");
+        run.Cancel("停止");
+        Check(!run.Requested && !run.Active && Tick(fight, 4000).Goal == null, "停止后不再继续战斗步骤");
+
+        run.Start(quest, stamp, npc.Territory, RouteMode.Continuous, 5000);
+        long start = 5500;
+        foreach (var delay in new[] { 1500, 3000, 20000 })
+        {
+            Tick(npc, start);
+            Check(Tick(npc, start + 500).Intent == Intent.Use, "道具拒绝后可重新核实 NPC");
+            run.ItemUnavailable(start + 500, "动作未受理", true);
+            start += 500 + delay;
+            Check(!run.ReceiptPending && Tick(npc, start - 1).Intent == Intent.Wait,
+                "暂不可用的道具不持有回执，避免阻塞下一项");
+        }
     }
 
     private static void CheckItemJourney(Site[] sites)

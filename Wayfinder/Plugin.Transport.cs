@@ -97,6 +97,10 @@ public sealed partial class Plugin
     private bool EndTicket(TicketTrip trip, long now, bool arrived, string reason)
     {
         if (nav.Running || nav.GroundLeg) nav.StopForInteraction(now);
+#if JOURNAL
+        if (options.Diagnostics) WayJournal.Note("交通站点反馈", arrived ? "已核实落点" :
+            trip.Submitted ? "提交后未确认落点" : trip.Click != 0 ? "交互后未提交" : "交互前结束", !arrived);
+#endif
         ticketTrip = null;
         if (!arrived)
         {
@@ -178,7 +182,9 @@ public sealed partial class Plugin
                 !events->CheckInteractRange((NativeObject*)me.Address, (NativeObject*)npc.Address, 1, false))
             {
                 if (npc == null && distance < 5) return Fail("站点人员当前不在场，改查其他路线。");
-                var step = nav.Move(position, stop, 2, now, approach: true, adjust: distance < 4);
+                var step = nav.Move(position, stop, 2, now, approach: true, adjust: distance < 4,
+                    interaction: npc == null ? null : new WayNavigation.StandTarget(
+                        WayNavigation.StandSite.Station, npc.GameObjectId, npc.BaseId));
                 if (step == TravelState.Blocked) return Fail(nav.Status);
                 Note(nav.Status);
                 return true;
@@ -199,6 +205,9 @@ public sealed partial class Plugin
             trip.Balance = gil;
             trip.Due = now + 500;
             system->InteractWithObject((NativeObject*)npc.Address, false);
+#if JOURNAL
+            if (options.Diagnostics) WayJournal.Note("交通站点交互已请求", $"距目标 {distance:F2} 米");
+#endif
             return true;
         }
         if (!nav.FreeForInteraction(now) || objects.SearchById(trip.Object) is not { } actor ||
@@ -217,6 +226,9 @@ public sealed partial class Plugin
             {
                 trip.Submitted = true;
                 trip.Deadline = now + (row.Taxi ? row.Minutes * 60_000 + 90_000 : 45_000);
+#if JOURNAL
+                if (options.Diagnostics) WayJournal.Motion("提交交通确认", $"{(row.Taxi ? "驿站" : "区域交通")} {row.From} → {row.To}");
+#endif
                 Note($"已核实{row.Destination}和 {row.Cost} 金币报价，提交一次确认后等待实际落点。");
             })) trip.Due = now + 550;
         return true;

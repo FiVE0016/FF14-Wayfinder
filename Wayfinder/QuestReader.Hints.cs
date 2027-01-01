@@ -62,6 +62,18 @@ internal sealed unsafe partial class QuestReader
     internal static Site[] Select(Site[] sites, Hints hints, ReadOnlySpan<byte> variables = default)
     {
         if (sites.Length == 0) return [];
+        if (sites is [{ RewardItemId: > 0, EventItemId: > 0 } hunt])
+        {
+            if (variables.Length != 6 || hunt.CompletionMask == 0 || hunt.HuntTotal == 0)
+                return [hunt with { Kind = GoalKind.Special, Confidence = 75, EventItemId = 0,
+                    Reason = "正在核实引怪道具和收集进度" }];
+            var collected = hunt.UpperCount ? variables[0] >> 4 : variables[0] & 15;
+            if (collected >= hunt.HuntTotal) return [];
+            // The marker for the item may disappear as soon as it is used.
+            if ((variables[5] & hunt.CompletionMask) != 0)
+                return [hunt with { Kind = GoalKind.Fight, ProgressVerified = true, BaseId = 0, EventItemId = 0,
+                    Reason = $"已触发任务怪，收集进度 {collected}/{hunt.HuntTotal}" }];
+        }
         var pending = sites.Where(s => !hints.Done.Contains(s.LevelId)).ToArray();
         var journal = pending.Any(s => hints.Active.Contains(s.LevelId));
         var map = pending.Any(s => hints.Map.Contains(s.LevelId));

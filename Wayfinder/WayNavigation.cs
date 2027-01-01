@@ -32,6 +32,20 @@ internal sealed partial class WayNavigation : IDisposable
     private uint zone;
     private int retries, approachIndex, standIndex;
     private bool adjusting;
+    internal enum StandSite { TaskActor, Issuer, CityCrystal, Station, RetryActor }
+    internal readonly record struct StandTarget(StandSite Site, ulong Instance, uint DataId, Objective? Actor = null)
+    {
+        internal string Label => Site switch
+        {
+            StandSite.CityCrystal => "都市水晶", StandSite.Station => "交通站点",
+            StandSite.Issuer => "发放人", StandSite.RetryActor => "交互无回执",
+            _ => Actor?.EventItemId > 0 ? "任务道具目标" : "任务对象",
+        };
+    }
+    private StandTarget? standTarget;
+    internal StandTarget? ActiveStand => adjusting && !spatial && !Stopping && !Pathfinder.Active &&
+        issuedBy != null && Running && zone == Territory?.Invoke() ? standTarget : null;
+    private string? changeReason;
     private GroundLanding landing;
     private bool skipNavex, skipVnav, skipRealm, transportFailed;
     private NavigationEngine selected;
@@ -459,11 +473,14 @@ internal sealed partial class WayNavigation : IDisposable
         bool airborne) => Move(player, target, tolerance, now, approach: false, threeDimensional: true, water: water,
             allowVnav: allowVnav, airborne: airborne);
 
-    internal TravelState Move(Vector3 player, Objective target, long now, bool adjust = false) =>
-        Move(player, target.Position, Expedition.Tolerance(target), now, WayRoute.CanApproach(target), adjust);
+    internal TravelState Move(Vector3 player, Objective target, long now, bool adjust = false,
+        StandSite site = StandSite.TaskActor) =>
+        Move(player, target.Position, Expedition.Tolerance(target), now, WayRoute.CanApproach(target), adjust,
+            interaction: adjust ? new StandTarget(site, target.ObjectId, target.DataId, target) : null);
 
     internal TravelState Move(Vector3 player, Vector3 destination, float tolerance, long now, bool approach = false,
-        bool adjust = false, bool threeDimensional = false, bool water = false, bool allowVnav = false, bool airborne = false)
+        bool adjust = false, bool threeDimensional = false, bool water = false, bool allowVnav = false,
+        bool airborne = false, StandTarget? interaction = null)
     {
         Exhausted = false;
         if (disposed || Stopping) return TravelState.Blocked;
@@ -612,14 +629,17 @@ internal sealed partial class WayNavigation : IDisposable
                 requested = stand;
             }
             adjusting = adjust;
+            standTarget = adjust ? interaction : null;
             issuedAt = now;
             lastPosition = player;
             if (useSparrow)
             {
                 if (!spatial && (adjust || approach && requested != goal))
                     requested = WayRoute.GroundStand(player, goal, requested, sparrow.Ground(sp!, requested), tolerance);
-                return StartSparrow(requested, requested == goal ? tolerance :
+                var sparrowState = StartSparrow(requested, requested == goal ? tolerance :
                     Math.Clamp(tolerance * .1f, .1f, .45f), now);
+                if (sparrowToken != 0 && adjust) RecordStand("SPARROW", requested);
+                return sparrowState;
             }
             approachIndex = 0;
             selected = preferred;
@@ -641,7 +661,12 @@ internal sealed partial class WayNavigation : IDisposable
                 Observe(query);
                 Status = $"{GroundName} 正在计算{MovementKind}路线";
             }
-            if (adjust) Status = $"{(preferred == NavigationEngine.Realm ? "MTR" : GroundName)} 正在调整交互站位（{standIndex}）";
+            if (adjust)
+            {
+                var engine = preferred == NavigationEngine.Realm ? "MTR" : GroundName;
+                RecordStand(engine, requested);
+                Status = $"{engine} 正在调整交互站位（{standIndex}）";
+            }
             if (Diagnostics?.Invoke() != false) log.Information("[寻路] {Engine} 第 {Attempt} 次规划，距离 {Distance} 米。", preferred, retries + 1, MathF.Round(Vector3.Distance(player, goal), 1));
             return TravelState.Waiting;
         }
@@ -667,7 +692,7 @@ internal sealed partial class WayNavigation : IDisposable
             return TravelState.Waiting;
         }
         if (query.IsCanceled) return Halt("算路已取消");
-        if (query.IsFaulted && adjusting && state.CanSubmit(selected)) return ChangeStand(now);
+        if (query.IsFaulted && adjusting && state.CanSubmit(selected)) return ChangeStand(now, "站位算路失败");
         if (query.IsFaulted) return Retry(now, $"{GroundName} 无可行路线");
         if (landing.Displaced(lastPosition, player, now))
         {
@@ -686,7 +711,7 @@ internal sealed partial class WayNavigation : IDisposable
         }
         var points = query.GetAwaiter().GetResult();
         if (adjusting && (!WayRoute.ValidPath(points, goal, tolerance) ||
-            Vector3.DistanceSquared(player, points[^1]) < .64f)) return ChangeStand(now);
+            Vector3.DistanceSquared(player, points[^1]) < .64f)) return ChangeStand(now, "路径终点无效或过近");
         if (!WayRoute.ValidPath(points, goal, tolerance))
         {
             // Keep one query in flight. All alternatives share the original
@@ -719,8 +744,25 @@ internal sealed partial class WayNavigation : IDisposable
         return TravelState.Moving;
     }
 
-    private TravelState ChangeStand(long now)
+    private void RecordStand(string engine, Vector3 requested)
     {
+#if JOURNAL
+        if (standTarget is not { } target || Diagnostics?.Invoke() != true) { changeReason = null; return; }
+        var initial = standOrigin - goal;
+        var aim = requested - goal;
+        var bearing = MathF.Atan2(initial.X * aim.Z - initial.Z * aim.X,
+            initial.X * aim.X + initial.Z * aim.Z) * (180 / MathF.PI);
+        var reason = changeReason ?? (target.Site == StandSite.RetryActor ? "换位后复核" : "尚不可交互");
+        WayJournal.Motion("请求调整交互站位", $"{target.Label} · {reason} · {engine} 候选 {standIndex}/8 " +
+            $"距目标 {Vector3.Distance(lastPosition, goal):F2} 米，距站位 {Vector3.Distance(lastPosition, requested):F2} 米，" +
+            $"相对起始方位 {bearing:+0;-0;0}°");
+#endif
+        changeReason = null;
+    }
+
+    private TravelState ChangeStand(long now, string reason = "站位到达仍不可交互")
+    {
+        changeReason = reason;
         if (standIndex >= 8) return Retry(now, "已检查附近站位，暂时无法交互");
         Release();
         waitStart = now;
@@ -803,6 +845,7 @@ internal sealed partial class WayNavigation : IDisposable
             query = null;
             route = null;
             sparrowToken = 0;
+            standTarget = null;
             issuedBy = null;
             selected = NavigationEngine.None;
             motion = default;
@@ -853,6 +896,8 @@ internal sealed partial class WayNavigation : IDisposable
         zone = 0;
         approachIndex = retries = standIndex = stalls = 0;
         spatial = waterPath = adjusting = false;
+        standTarget = null;
+        changeReason = null;
         landing = default;
         skipNavex = skipVnav = skipRealm = skipSparrow = transportFailed = false;
         retryAt = waitStart = 0;

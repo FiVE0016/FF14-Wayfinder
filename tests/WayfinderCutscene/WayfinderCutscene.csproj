@@ -11,7 +11,6 @@
   <Import Project="../Wayfinder/QuestSources.props" />
   <ItemGroup>
     <Compile Include="../../Wayfinder/QuestCutscene*.cs" />
-    <Compile Include="../../Wayfinder/DailyCompatibility.cs" />
     <Reference Include="Dalamud" HintPath="$(DALAMUD_HOME)/Dalamud.dll" />
     <Reference Include="Lumina" HintPath="$(DALAMUD_HOME)/Lumina.dll" />
     <Reference Include="Lumina.Excel" HintPath="$(DALAMUD_HOME)/Lumina.Excel.dll" />

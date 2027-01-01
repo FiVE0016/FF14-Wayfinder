@@ -165,9 +165,9 @@ internal static class FerryPolicy
 
     // Latch before calling the native UI, which can synchronously close
     // the addon or trigger another plugin's callback.
-    internal static bool TryConsume(ref long confirmed, long asked, long now, bool daily, bool enabled)
+    internal static bool TryConsume(ref long confirmed, long asked, long now, bool enabled)
     {
-        if (confirmed != 0 || !enabled || asked <= 0 || now - asked < (daily ? 1300 : 700)) return false;
+        if (confirmed != 0 || !enabled || asked <= 0 || now - asked < 700) return false;
         confirmed = now;
         return true;
     }

@@ -227,8 +227,24 @@ internal static partial class Program
             Match("和粗俗的市民对话", hint) == null, "排除否定句、相似名字、其他动作和普通对话");
     }
 
+    private static void ScriptBodyCompatibility()
+    {
+        // Real SeString envelope: string(gstr1), with a one-byte literal on either side.
+        static string Read(string name, params byte[] bytes) =>
+            ScriptBody(new Lumina.Text.ReadOnly.ReadOnlySeStringSpan(bytes), name);
+        byte[] valid = [65, 2, 0x29, 3, 0xEB, 2, 3, 66];
+        Check(Read("冒险者", valid) == "A冒险者B" && Read("", valid) == "", "仅在角色名可用时展开 gstr1");
+        Check(Read("甲", 2, 0x29, 3, 0xEB, 2, 3, 2, 0x29, 3, 0xEB, 2, 3) == "甲甲",
+            "多个角色名宏分别展开");
+        Check(Read("甲", 2, 0x29, 3, 0xEA, 2, 3) == "" && Read("甲", 2, 0x29, 3, 0xEB, 3, 3) == "",
+            "排除局部字符串和其他全局槽位");
+        Check(Read("甲", 2, 0x29, 2, 0xEB, 3) == "" && Read("甲", 2, 0x29, 4, 0xEB, 2, 2, 3) == "",
+            "排除缺少参数或带有额外参数的角色名宏");
+    }
+
     private static void Interaction()
     {
+        ScriptBodyCompatibility();
         Check(Eligible(GoalKind.Talk, 80, ObjectKind.EventNpc, 3.5f), "对话距离和置信度边界");
         Check(Eligible(GoalKind.Talk, 90, ObjectKind.EventNpc, 4, true) &&
             !Eligible(GoalKind.Talk, 90, ObjectKind.EventNpc, 1, false) &&
@@ -254,6 +270,7 @@ internal static partial class Program
         Check(!OwnsScene(66233, 0, 66233, 0, 0), "拒绝空对象");
         Check(!OwnsScene(66233, 0xE0000000, 66233, 0xE0000000, 0), "拒绝占位对象");
         Check(UniqueChoice("任务甲", ["任务甲前置", " 任务甲 ", "选项"]) == 1, "精确匹配标题");
+        InitialNpcMenus();
         Check(UniqueChoice("任务甲", ["任务甲", "任务甲 "]) == -1, "不选择重名选项");
         Check(UniqueChoice("任务甲", ["任务甲前置"]) == -1, "拒绝部分匹配");
         Check(UniqueChoice("", [""]) == -1, "拒绝空标题");
@@ -348,15 +365,15 @@ internal static partial class Program
         Check(flow.Enter(1, 22, true, 1000), "进入日常对话");
         int longPage = ReadingTime(ReadingCharacters(new string('字', 96)), 6);
         int shortPage = ReadingTime(ReadingCharacters("走吧。"), 6);
-        Check(!flow.Ready("Talk", 20, 1000, longPage, null, null) &&
-            !flow.Ready("Talk", 20, 16999, longPage, null, null) &&
-            flow.Ready("Talk", 20, 17000, longPage, null, null) &&
-            !flow.Ready("Talk", 20, 34000, longPage, null, null),
+        Check(!flow.Ready("Talk", 20, 1000, longPage, null) &&
+            !flow.Ready("Talk", 20, 16999, longPage, null) &&
+            flow.Ready("Talk", 20, 17000, longPage, null) &&
+            !flow.Ready("Talk", 20, 34000, longPage, null),
             "长页按正文和速度完整等待读完，停在同页不再次提交");
-        Check(!flow.Ready("Talk", 21, 35000, longPage, null, null) &&
-            !flow.Ready("Talk", 22, 50000, shortPage, null, null) &&
-            !flow.Ready("Talk", 22, 50499, shortPage, null, null) &&
-            flow.Ready("Talk", 22, 50500, shortPage, null, null),
+        Check(!flow.Ready("Talk", 21, 35000, longPage, null) &&
+            !flow.Ready("Talk", 22, 50000, shortPage, null) &&
+            !flow.Ready("Talk", 22, 50499, shortPage, null) &&
+            flow.Ready("Talk", 22, 50500, shortPage, null),
             "玩家提前翻页后，下一页从文字实际出现时独立计时");
         Check(!Stable(false, 499, 500, true) && !Stable(false, 500, 499, true) &&
             Stable(false, 500, 500, true) && !Stable(false, 500, 500) &&
@@ -387,14 +404,14 @@ internal static partial class Program
     {
         var flow = new FreeDialogue();
         Check(flow.Enter(1, 22, true, 1000), "手动打开 NPC 对话，无需先运行任务");
-        Check(!flow.Ready("Talk", 10, 1000, 1800, null, null) &&
-            !flow.Ready("Talk", 10, 2799, 1800, null, null) &&
-            flow.Ready("Talk", 10, 2800, 1800, null, null) &&
-            !flow.Ready("Talk", 10, 6000, 1800, null, null), "留出阅读时间，同页不重复翻页");
+        Check(!flow.Ready("Talk", 10, 1000, 1800, null) &&
+            !flow.Ready("Talk", 10, 2799, 1800, null) &&
+            flow.Ready("Talk", 10, 2800, 1800, null) &&
+            !flow.Ready("Talk", 10, 6000, 1800, null), "留出阅读时间，同页不重复翻页");
         flow.Pause();
-        Check(!flow.Ready("Talk", 11, 6100, 1800, null, null) &&
-            !flow.Ready("Talk", 12, 7900, 1800, null, null) &&
-            flow.Ready("Talk", 12, 9700, 1800, null, null), "手动翻页后只处理稳定的新页");
+        Check(!flow.Ready("Talk", 11, 6100, 1800, null) &&
+            !flow.Ready("Talk", 12, 7900, 1800, null) &&
+            flow.Ready("Talk", 12, 9700, 1800, null), "手动翻页后只处理稳定的新页");
         flow.Stop();
         Check(!flow.Enter(1, 22, true, 10000) && !flow.Enter(1, 22, false, 10050) &&
             !flow.Enter(1, 22, true, 10300), "停止后原对话短暂收起也不恢复");
@@ -417,10 +434,10 @@ internal static partial class Program
         foreach (var risk in new[] { "传送", "参加副本", "需要500金币", "是", "取消", "兑换", "放弃任务", "接受任务", "领取奖励" })
             Check(FreeChoice(sheet, ["你好", risk], prompt, 1, false, false, out _) < 0 &&
                 FreeChoice(sheet, ["你好", risk], "", 1, true, false, out _) < 0, $"日常对话不操作 {risk}");
-        Check(!flow.Ready("SelectString", 1, 12000, 850, null, answer) &&
-            flow.Ready("SelectString", 1, 12850, 850, null, answer) &&
-            !flow.Ready("SelectString", 2, 13200, 850, null, answer) &&
-            !flow.Ready("SelectString", 2, 14700, 850, null, answer), "选项重排不重复提交");
+        Check(!flow.Ready("SelectString", 1, 12000, 850, answer) &&
+            flow.Ready("SelectString", 1, 12850, 850, answer) &&
+            !flow.Ready("SelectString", 2, 13200, 850, answer) &&
+            !flow.Ready("SelectString", 2, 14700, 850, answer), "选项重排不重复提交");
         sheet.Read("TEXT_TEST_00100_Q1_000_100", prompt);
         sheet.Read("TEXT_TEST_00100_A1_000_101", names[0]);
         sheet.Read("TEXT_TEST_00100_A1_000_102", names[1]);
@@ -589,6 +606,149 @@ internal static partial class Program
             Check(movie.Read(0, 0, false, false) == 0 && movie.Read(bit, bit, false, false) == bit,
                 "过场结束松手后同键重新按下，恢复正常手动移动");
         }
+    }
+
+    private static void TurnInRequests(Lumina.GameData game)
+    {
+        var items = game.Excel.GetSheet<Lumina.Excel.Sheets.EventItem>();
+        var quests = game.Excel.GetSheet<Lumina.Excel.Sheets.Quest>();
+        foreach (var (quest, target, item) in new[] { (66019u, 1002659u, 2000439u), (66016u, 1002657u, 2000436u) })
+        {
+            var need = new Need(item, 3, items.GetRow(item).Quest.RowId);
+            Check(quests.GetRow(quest).TargetEnd.RowId == target && need.Quest == quest, "本机国服任务物品与交付人");
+            var plan = MatchRequest(quest, 0, 0, 1, [need], false, true);
+            Check(!OwnsRequest(quest, 0, 0, 1) && plan.Proof == RequestProof.TalkAndItems &&
+                plan.Count == 1 && plan.Step(false, false) == RequestStep.Fill, "对白后事件缺号，按本任务清单填入一格三件");
+            Check(NextKeySlot([new(item, 3, 0, false)]) == 0 && MatchingChoice(0, item, 0, 1, item, 9, 9) &&
+                NextKeySlot([new(item, 3, item, false)]) < 0, "空格、唯一物品菜单和已填状态");
+            Check(plan.Step(true, false) == RequestStep.Submit && plan.Step(true, true) == RequestStep.Wait,
+                "填妥后使用相同依据，仅提交一次");
+            var resumed = MatchRequest(quest, 0, 0, 0, [need], false, false);
+            Check(resumed.Proof == RequestProof.QuestItems && resumed.Step(true, false) == RequestStep.Submit,
+                "从打开的交付窗口接续，按已同步的任务专属清单核验");
+            Check(MatchRequest(quest, 0, 0, 1, [need], true, true).Proof == RequestProof.None &&
+                MatchRequest(quest, quest, quest + 1, 1, [need], false, true).Proof == RequestProof.None &&
+                MatchRequest(quest, 0, 0, 1, [need with { Quest = quest + 1 }], false, true).Proof == RequestProof.None,
+                "交付人、其他事件或物品归属冲突时不沿用对白");
+        }
+        const uint q = 0x10110;
+        var a = new Need(2000100, 2, q);
+        var b = new Need(2000200, 1, q);
+        Check(MatchRequest(q, 0, 0, 2, [a,b], false, false).Step(false, false) == RequestStep.Fill &&
+            MatchRequest(q, 0, 0, 2, [a,b with { Quest = 0 }], false, true).Step(true, false) == RequestStep.Wait,
+            "多格中每一格都须匹配");
+        Check(MatchRequest(q, 0, 0, 1, [a,b], false, true).Proof == RequestProof.None &&
+            MatchRequest(q, 0, 0, 1, [], false, true).Proof == RequestProof.None &&
+            MatchRequest(q, 0, 0, 1, [a with { Quantity = 0 }], false, true).Proof == RequestProof.None,
+            "清单未同步、缺项和空数量不提交");
+        Check(MatchRequest(q, 0, 0, 1, [new(8,1,0)], false, true).Proof == RequestProof.None &&
+            MatchRequest(q, q, 0, 1, [new(8,1,0)], false, false).Step(true, false) == RequestStep.Submit,
+            "普通物品仍需原生事件和游戏确认");
+    }
+
+    private static void RequestItems()
+    {
+        const uint quest = 0x10021, item = 2000123;
+        RequestSlot empty = new(item, 3, 0, false);
+        RequestSlot full = empty with { Placed = item };
+        Check(OwnsRequest(quest, 0, quest, 1) && OwnsRequest(quest, quest, 0, 5) &&
+            !OwnsRequest(quest, 0, 0, 1) && !OwnsRequest(quest, quest, quest + 1, 1) &&
+            !OwnsRequest(quest, quest, 0, 6), "交付清单核对两个事件和格数");
+        Check(!RequiredItems(quest, quest, 0, 1, false) && RequiredItems(quest, quest, 0, 1, true),
+            "填入道具后仍须游戏启用交付按钮");
+        Check(NextKeySlot([empty]) == 0 && NextKeySlot([full]) < 0, "单格需要三件，游戏已放入时不重复选择");
+        for (var n = 1; n <= 5; n++)
+        {
+            var slots = Enumerable.Repeat(full, n).ToArray();
+            for (var i = n - 1; i >= 0; --i)
+            {
+                slots[i] = empty with { Item = item + (uint)i };
+                Check(NextKeySlot(slots) == i, "跳过已填格，按当前窗口重新读数量和顺序");
+            }
+        }
+        Check(NextKeySlot([empty, full with { Placed = item + 1 }]) < 0 && NextKeySlot([]) < 0 &&
+            NextKeySlot([empty with { Quantity = 0 }]) < 0, "异常清单和填入物冲突不能选");
+        Check(NextKeySlot([empty with { Item = 42 }]) < 0 && NextKeySlot([empty, empty with { Special = true }]) < 0,
+            "不选择普通背包物品和特殊品质物品");
+        Check(MatchingChoice(0, item, 0, 1, item, 42, 42) && MatchingChoice(2, item, 2, 1, item, 42, 0),
+            "当前格唯一匹配的任务道具");
+        Check(!MatchingChoice(0, item, 0, 2, item, 42, 42) && !MatchingChoice(0, item, 0, 1, item + 1, 42, 42)
+            && !MatchingChoice(0, item, 1, 1, item, 42, 42) && !MatchingChoice(0, item, 0, 1, item, 42, 43),
+            "多选项、错误物品、错误格与其他窗口均不代选");
+    }
+
+    private static void InitialNpcMenus()
+    {
+        var actor = new Objective(123, 456, "委托人", 42, default, GoalKind.TurnIn, 90, "");
+        const string title = "任务甲";
+        string[] menu = ["任务甲前置", "\uE0BE 任务甲", "取消"];
+        Check(RecentNpcMenu(500, 1200, true, false) && RequestedTitle(title, "", menu, 1) == 1,
+            "缺少事件编号时仅选择刚刚交互的同一 NPC 菜单中唯一可用的任务名");
+        Check(!RecentNpcMenu(0, 1200, true, false) && !RecentNpcMenu(500, 1200, false, false) &&
+            !RecentNpcMenu(500, 1200, true, true) && !RecentNpcMenu(500, 12501, true, false),
+            "旁观、对象变化、事件冲突和过期请求均不能授权菜单");
+        Check(RequestedTitle(title, "要怎么做？", menu, 0) < 0 && RequestedTitle(title, "", menu, 2) < 0 &&
+            RequestedTitle(title, "", [title, title], 1) < 0 && RequestedTitle(title, "", ["任务甲后续"], 0) < 0,
+            "不选剧情问题、禁用项、重复或部分标题");
+        var dialog = new QuestInteraction(null!, null!, null!);
+        dialog.BindMovie(new(0x10009, title, 255), actor, 500);
+        for (var now = 4000; now <= 75000; now += 5000)
+            Check(dialog.WaitForEvidence("等待菜单") == DialogState.Waiting && dialog.LastProgress == 500,
+                "重复等待同一窗口不刷新交互进度");
+        Check(!RetryTurnInMenu(actor, 255, false, 0, 11999) && RetryTurnInMenu(actor, 255, false, 0, 12000) &&
+            !RetryTurnInMenu(actor, 255, true, 0, 72000) && !RetryTurnInMenu(actor, 255, false, 1, 72000) &&
+            RetryTurnInMenu(actor, 255, false, 1, 12000, unchangedTitle: true) &&
+            !RetryTurnInMenu(actor, 255, true, 1, 72000, unchangedTitle: true) &&
+            !RetryTurnInMenu(actor with { Kind = GoalKind.Talk }, 255, false, 0, 72000),
+            "只退回已超时且未提交的交付初始菜单，保留已提交操作及后续剧情");
+        var quest = new QuestEntry(0x10009, title, 255);
+        var npc = actor with { Position = new(2, 1, 1) };
+        var run = new Expedition();
+        run.Start(quest, 1, npc.Territory, RouteMode.Continuous, 0);
+        Decision Tick(long t) => run.Tick(quest, 1, false, npc.Territory, npc.Position, [npc], t);
+        long start = 500;
+        foreach (var delay in new[] { 4000, 8000, 20000 })
+        {
+            Check(Tick(start).Intent == Intent.Wait && Tick(start + 500).Intent == Intent.Use, "复核交付对象后再交互");
+            run.MarkRequested(start + 500);
+            run.ObserveResponse();
+            var closed = start + 16000;
+            run.AfterDialogue(closed, true);
+            Check(!run.ReceiptPending && Tick(closed + delay - 1).Intent == Intent.Wait,
+                "未提交的交付菜单关闭后可重开，也允许批次在空闲期间暂放");
+            start = closed + delay;
+        }
+        Tick(start);
+        Check(Tick(start + 500).Intent == Intent.Use, "延迟后可复核交付");
+        run.MarkRequested(start + 500);
+        run.MarkSubmitted();
+        run.AfterDialogue(start + 5000, true);
+        Check(run.ReceiptPending && Tick(start + 60000).Intent != Intent.Use, "交付已提交时不得重新打开菜单");
+
+        run.Cancel("新一轮");
+        run.Start(quest, 1, npc.Territory, RouteMode.Continuous, 0);
+        Tick(500);
+        Check(Tick(1000).Intent == Intent.Use, "重新核实交付人");
+        run.MarkRequested(1000);
+        run.MarkSubmitted();
+        run.MarkRewardWindow(true);
+        run.MarkSubmitted();
+        Check(run.HandInAlreadySent && run.ReceiptPending && Tick(3000).Intent == Intent.Watch,
+            "进入可选奖励页后只记录已交物，窗口仍开着时不重开交付人");
+        run.AfterDialogue(6000, true);
+        Check(run.HandInAlreadySent && !run.ReceiptPending && Tick(9999).Intent == Intent.Wait,
+            "可选奖励窗口关闭且日志未变时，保留物品回执并释放交付人");
+        Tick(10000);
+        Check(Tick(10500).Intent == Intent.Use && run.HandInAlreadySent, "退避后可重新联系交付人，不重复交物");
+        run.MarkRequested(10500);
+        run.MarkRewardWindow(false);
+        run.MarkSubmitted();
+        run.Hold(quest.Id, RouteMode.Continuous, "窗口中断");
+        Check(run.ResumeHeld(quest, 1, npc.Territory, 16000, false) && run.HandInAlreadySent && !run.ReceiptPending,
+            "领奖中断恢复时不把已核实的交物误当作未收到回执");
+        run.Cancel("手动停止");
+        Check(!run.HandInAlreadySent && !run.Requested && !run.Active && Tick(90000).Intent == Intent.Wait,
+            "停止后不恢复旧的领奖操作");
     }
 
     private static void HiddenResume()

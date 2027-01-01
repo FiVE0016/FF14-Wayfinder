@@ -47,7 +47,8 @@ public sealed partial class Plugin
         catch (Exception e) { log.Warning("[WAYFINDER] 注销野外战斗状态失败。{Error}", e.GetType().Name); }
     }
     private FieldFight? fight;
-    private (uint Id, byte Sequence, ushort Territory) combatStage;
+    private (uint Id, byte Sequence, ushort Territory, uint Reward) combatStage;
+    private QuestReader.ItemSpawn[] itemSpawns = [];
     private uint[] enemyBases = [];
     private long nextCombatScan, skipEnemyUntil, nextHuntReport;
     private ulong skipEnemy;
@@ -88,14 +89,27 @@ public sealed partial class Plugin
             selected is not { } quest || quest.Id != chosen || zone != client.TerritoryType ||
             run.State is not (Journey.Planning or Journey.Travelling or Journey.AwaitProgress or Journey.Verifying)) return null;
         var goal = run.Locked ?? (goals.Length == 1 ? goals[0] : null);
-        if (goal == null || !Expedition.CanAct(goal, zone) || !run.Current(quest, reader.ReadProgress(quest))) return null;
+        if (goal == null || !Expedition.CanAct(goal, zone)) return null;
+        if (!run.Current(quest, reader.ReadProgress(quest)))
+        {
+            // A wave may engage on the frame the use bit changes, before Tick
+            // can advance. Re-read the live stage instead of pulling from a stale site.
+            if (!engaged || goal.RewardItemId == 0 ||
+                reader.ReadObjectives(quest, zone, position) is not [{ Kind: GoalKind.Fight,
+                    ProgressVerified: true } fresh] || fresh.RewardItemId != goal.RewardItemId ||
+                !Expedition.CanAct(fresh, zone)) return null;
+            goal = fresh;
+        }
+        if (goal.RewardItemId != 0 && (goal.Kind != GoalKind.Fight || !goal.ProgressVerified)) return null;
         // Interactions may spawn a second wave, but never authorise a fresh pull.
         if (goal is not { Kind: GoalKind.Fight, DataId: 0, ObjectId: 0 } &&
             !(engaged && goal.Kind is GoalKind.Talk or GoalKind.Interact or GoalKind.Visit)) return null;
-        var key = (quest.Id, quest.Sequence, zone);
+        var key = (quest.Id, quest.Sequence, zone, goal.RewardItemId);
         if (combatStage != key)
         {
-            enemyBases = reader.EnemyBaseIds(quest, zone);
+            itemSpawns = goal.RewardItemId == 0 ? [] : reader.ItemSpawns(quest, zone);
+            enemyBases = goal.RewardItemId == 0 ? reader.EnemyBaseIds(quest, zone) :
+                itemSpawns.Select(s => s.BaseId).Distinct().ToArray();
             combatStage = key;
         }
         return enemyBases.Length != 0 ? goal : null;
@@ -207,7 +221,9 @@ public sealed partial class Plugin
         {
             if (obj is not IBattleNpc { Address: not 0 } npc ||
                 npc.GameObjectId == skipEnemy && now < skipEnemyUntil) continue;
-            var quest = site != null && enemyBases.Contains(npc.BaseId);
+            var quest = site != null && enemyBases.Contains(npc.BaseId) &&
+                (site.RewardItemId == 0 || engaged || fight?.Enemy == npc.GameObjectId ||
+                 itemSpawns.Any(s => s.Matches(npc.BaseId, npc.Position)));
             // Recovery deliberately has no quest site. Check direct attacks
             // before the hostility hint so a passive add can still qualify.
             var aimed = engaged && AimedAtPlayer(npc, player);
@@ -220,7 +236,7 @@ public sealed partial class Plugin
             var attacker = reason == FieldOpponent.Attacker;
             if (reason == FieldOpponent.None || attacker && npc.BattleNpcKind != BattleNpcSubKind.Combatant ||
                 engaged && !CanDefendAgainst(npc, selectedTarget) ||
-                !LiveEnemy(npc, attacker || quest && site!.RoamingHunt)) continue;
+                !LiveEnemy(npc, attacker || quest && (site!.RoamingHunt || site.RewardItemId != 0))) continue;
             // Never switch a healthy target just because another mob moved closer.
             var rank = npc.GameObjectId == fight?.Enemy ? -1 : distance;
             if (rank >= score) continue;
@@ -296,11 +312,11 @@ public sealed partial class Plugin
         var f = fight;
         // FieldEnemy has just rechecked the quest, engagement, and native
         // action target on this frame. Do not retain permission across scans.
-        f.HuntBase = questEnemy && site!.RoamingHunt ? enemy.BaseId : 0;
+        f.HuntBase = questEnemy && (site!.RoamingHunt || site.RewardItemId != 0) ? enemy.BaseId : 0;
 #if JOURNAL
         if (f.Hp == uint.MaxValue || f.Defending != defending)
             WayJournal.Note(defending ? "保护性应战" : "选择讨伐目标",
-                $"任务目标 {questEnemy} 游走怪表号 {f.HuntBase} 已交战 {engaged} 射程内 {inRange}");
+                $"任务目标 {questEnemy} 讨伐表号 {f.HuntBase} 已交战 {engaged} 射程内 {inRange}");
 #endif
         f.Defending = defending;
         if (enemy.CurrentHp < f.Hp) f.Progress = now;

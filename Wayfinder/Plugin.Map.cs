@@ -663,7 +663,7 @@ public sealed partial class Plugin
         }
         if (!local) { DeferOffer("没有可用的跨区行程或直达水晶，未发起额外传送。"); return; }
         if (ride.Flying || ride.InWater) { Recover("需要可用的三维路线才能前往接取地。"); return; }
-        var move = nav.Move(position, goal, now, adjust: live && distance <= 4.5f);
+        var move = nav.Move(position, goal, now, adjust: live && distance <= 4.5f, site: WayNavigation.StandSite.Issuer);
         if (move != TravelState.Blocked) return;
         if (nav.Exhausted && TryTicket(goal, now, true, failedWalk: true)) return;
         if (nav.Exhausted) DeferOffer(nav.Status);
@@ -705,6 +705,9 @@ public sealed partial class Plugin
             return;
         }
         if (!trip.CanResume(zone, position)) return;
+#if JOURNAL
+        if (options.Diagnostics) WayJournal.Note("原生传送已核实换区", $"区域 {zone}");
+#endif
         mapDirect = null;
         triedTransport = false;
         mapStatus = trip.Intermediate ? "已抵达中转地图，核实免费出口。" : $"已抵达接取地，重新核实发放人 · {seeking.Name}";
